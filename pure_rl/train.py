@@ -23,6 +23,9 @@ Phase 2B additions (still ZERO custom SAC / policy subclasses):
   policy's own stochastic transitions, ``learning_starts = 0``) and ``--actor-freeze-steps``
   (``ActorFreezeCallback``: critic-only updates for the first F timesteps).
 - ``--obs-mode privileged``: 91D teacher (``pure_rl_6dof_10hz_obs91_teacher_v1``, never deployable).
+
+Stage B-3 polish: ``--config pure_rl/config_polish.yaml`` + ``--resume``; ``apply_resume_overrides``
+re-applies this run's lr / batch / gradient steps / buffer size to the loaded plain ``SAC`` object.
 """
 
 from __future__ import annotations
@@ -126,6 +129,8 @@ class ActorFreezeCallback(BaseCallback):
 
     Unfreezes at ``num_timesteps >= start_timesteps + freeze_steps`` and always restores
     ``requires_grad`` and the original lrs in ``_on_training_end`` so the saved model is clean.
+    On ``--resume`` the "original" lrs are captured AFTER ``apply_resume_overrides``, i.e. they are
+    this run's lr (e.g. 1e-4 from ``config_polish.yaml``), not the checkpoint's saved optimizer lr.
     Logs ``train/actor_frozen`` (1.0 frozen / 0.0 trainable).
     """
 
@@ -223,6 +228,122 @@ def collect_policy_warmup(model: Any, n_steps: int) -> int:
     return collected
 
 
+def _constant_lr_schedule(learning_rate: float) -> Callable[[float], float]:
+    """Standard SB3 constant schedule (``get_schedule_fn``); pickles/loads with ``custom_objects=None``."""
+    import warnings
+
+    try:
+        from stable_baselines3.common.utils import get_schedule_fn
+    except ImportError:  # pragma: no cover - future SB3 without get_schedule_fn
+        from stable_baselines3.common.utils import FloatSchedule as get_schedule_fn  # type: ignore
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return get_schedule_fn(float(learning_rate))
+
+
+def apply_resume_overrides(
+    model: Any,
+    learning_rate: float,
+    batch_size: int,
+    gradient_steps: int,
+    buffer_size: int,
+    train_freq: Optional[int] = None,
+    learning_starts: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Make a ``SAC.load``-ed model follow THIS run's config (call BEFORE ``collect_policy_warmup``).
+
+    ``SAC.load`` restores the checkpoint's ``learning_rate`` / ``lr_schedule`` (e.g. 3e-4 from a prior
+    run or ``distill.py``) unless overridden, and ``set_parameters`` reloads the saved optimizer
+    ``state_dict``s, whose ``param_groups[*]["lr"]`` carry the OLD lr. ``ActorFreezeCallback`` captures
+    those group lrs at training start, so they must be updated here too.
+
+    - ``model.learning_rate`` / ``model.lr_schedule`` -> standard SB3 constant ``get_schedule_fn(lr)``;
+    - ``group["lr"] = lr`` on the actor / critic optimizers and (if present) ``ent_coef_optimizer``;
+    - ``batch_size``, ``gradient_steps`` (and optionally ``train_freq`` in steps, ``learning_starts``);
+    - replay buffer re-allocated with ``buffer_size`` if the model's buffer size differs (e.g. a
+      ``distill.py`` student saved with ``buffer_size=1000``) or the existing buffer does not match.
+
+    Only plain attributes of the standard ``SAC`` object change: the saved ``.zip`` still loads with
+    ``SAC.load(path, device="cpu")`` and ``custom_objects=None``. Returns a plain dict summary.
+    """
+    from stable_baselines3.common.buffers import ReplayBuffer
+    from stable_baselines3.common.type_aliases import TrainFreq, TrainFrequencyUnit
+
+    lr = float(learning_rate)
+    if not (math.isfinite(lr) and lr > 0.0):
+        raise ValueError(f"learning_rate must be a positive finite float, got {learning_rate!r}")
+    bs, gs, buf = int(batch_size), int(gradient_steps), int(buffer_size)
+    if bs <= 0 or gs <= 0 or buf <= 0:
+        raise ValueError(f"batch_size / gradient_steps / buffer_size must be positive, got {(bs, gs, buf)}")
+
+    prev_lr = float(model.lr_schedule(1.0)) if getattr(model, "lr_schedule", None) is not None else None
+    prev_buffer_size = int(model.buffer_size)
+    summary: Dict[str, Any] = {
+        "prev_learning_rate": prev_lr,
+        "prev_batch_size": int(model.batch_size),
+        "prev_gradient_steps": int(model.gradient_steps),
+        "prev_buffer_size": prev_buffer_size,
+    }
+
+    # (1) learning rate: attribute + standard schedule (rebuilt identically by SAC.load/_setup_model).
+    model.learning_rate = lr
+    model.lr_schedule = _constant_lr_schedule(lr)
+    # (2) live optimizer param groups (restored from the checkpoint's optimizer state_dict).
+    optimizers = [model.policy.actor.optimizer, model.policy.critic.optimizer]
+    ent_opt = getattr(model, "ent_coef_optimizer", None)
+    if ent_opt is not None:
+        optimizers.append(ent_opt)
+    for opt in optimizers:
+        for group in opt.param_groups:
+            group["lr"] = lr
+
+    # (3) update bookkeeping.
+    model.batch_size = bs
+    model.gradient_steps = gs
+    if train_freq is not None:
+        if int(train_freq) <= 0:
+            raise ValueError("train_freq must be positive")
+        model.train_freq = TrainFreq(int(train_freq), TrainFrequencyUnit.STEP)
+    if learning_starts is not None:
+        model.learning_starts = max(0, int(learning_starts))
+
+    # (4) replay buffer capacity (SB3 ReplayBuffer stores max(buffer_size // n_envs, 1) per env).
+    n_envs = int(model.n_envs)
+    rb = getattr(model, "replay_buffer", None)
+    per_env = max(buf // n_envs, 1)
+    reallocated = (
+        prev_buffer_size != buf
+        or rb is None
+        or int(rb.buffer_size) != per_env
+        or int(getattr(rb, "n_envs", n_envs)) != n_envs
+    )
+    if reallocated:
+        model.buffer_size = buf
+        model.replay_buffer = None  # release the old storage before allocating the new one
+        rb_class = getattr(model, "replay_buffer_class", None) or ReplayBuffer
+        model.replay_buffer = rb_class(
+            model.buffer_size,
+            model.observation_space,
+            model.action_space,
+            device=model.device,
+            n_envs=n_envs,
+            optimize_memory_usage=bool(getattr(model, "optimize_memory_usage", False)),
+            **dict(getattr(model, "replay_buffer_kwargs", None) or {}),
+        )
+
+    summary.update(
+        learning_rate=lr,
+        batch_size=bs,
+        gradient_steps=gs,
+        buffer_size=int(model.buffer_size),
+        replay_buffer_reallocated=bool(reallocated),
+        train_freq=int(model.train_freq.frequency) if isinstance(model.train_freq, TrainFreq) else None,
+        learning_starts=int(model.learning_starts),
+    )
+    return summary
+
+
 def _make_worker(
     config_path: str | None, seed_offset: int, curriculum_enabled: bool, obs_mode: str = "actor_66d"
 ) -> Callable[[], PureRLPickPlace10HzEnv]:
@@ -301,8 +422,10 @@ def main() -> None:
         "--resume",
         default=None,
         help="Resume from a standard SB3 SAC .zip via SAC.load(path, env=train_env, device=device) "
-        "(custom_objects=None). The replay buffer is NOT restored (it refills from learning_starts "
-        "random actions, or from the resumed policy itself with --warmup-policy-steps).",
+        "(custom_objects=None). This run's lr (--lr or config), batch size, gradient steps, buffer size, "
+        "train_freq and learning_starts override the checkpoint (apply_resume_overrides). The replay "
+        "buffer is NOT restored (it refills from learning_starts random actions, or from the resumed "
+        "policy itself with --warmup-policy-steps).",
     )
     parser.add_argument(
         "--reset-num-timesteps",
@@ -910,29 +1033,43 @@ def main() -> None:
             return self.run_validation()
 
     # Standard SB3 SAC("MlpPolicy", ...) — Week 11 5-API pattern
+    resume_overrides: Optional[Dict[str, Any]] = None
     if resume_path is not None:
         # Standard SAC.load (custom_objects=None). Saved policy/arch/ent_coef/target_entropy are kept;
-        # only rollout/update bookkeeping (and the lr schedule, with --lr) is overridden for this run.
-        load_overrides: Dict[str, Any] = {}
-        if args.lr is not None:
-            # SB3 rebuilds lr_schedule from ``learning_rate`` in _setup_model(); _update_learning_rate
-            # then applies it to every optimizer at each train() call.
-            load_overrides["learning_rate"] = learning_rate
+        # this run's lr (--lr or config training.learning_rate), batch/grad steps, buffer size,
+        # train_freq and learning_starts ALWAYS override the checkpoint's values.
         model = SAC.load(
             str(resume_path),
             env=environment,
             device=device,
+            learning_rate=learning_rate,
             batch_size=batch_size,
             gradient_steps=gradient_steps,
             learning_starts=learning_starts,
             buffer_size=int(training["buffer_size"]),
             tensorboard_log=str(tensorboard),
             verbose=1,
-            **load_overrides,
         )
         saved_ver = getattr(model, "environment_version", None)
         if saved_ver is not None and saved_ver != env_version:
             raise ValueError(f"--resume policy environment_version={saved_ver!r} != {env_version!r}")
+        # set_parameters() reloaded the checkpoint's optimizer state_dicts (old param_group lrs);
+        # re-assert everything BEFORE collect_policy_warmup / ActorFreezeCallback capture the lr.
+        resume_overrides = apply_resume_overrides(
+            model,
+            learning_rate=learning_rate,
+            batch_size=batch_size,
+            gradient_steps=gradient_steps,
+            buffer_size=int(training["buffer_size"]),
+            train_freq=int(training["train_freq"]),
+            learning_starts=learning_starts,
+        )
+        print(
+            f"[RESUME] lr={resume_overrides['learning_rate']:g} batch={resume_overrides['batch_size']} "
+            f"grad_steps={resume_overrides['gradient_steps']} buffer={resume_overrides['buffer_size']} "
+            f"(buffer re-allocated={resume_overrides['replay_buffer_reallocated']})",
+            flush=True,
+        )
         model.set_random_seed(seed)
     else:
         model = SAC(
@@ -1044,6 +1181,7 @@ def main() -> None:
             "obs_mode": obs_mode,
             "eval_workers": eval_workers,
             "warmup_policy_transitions": int(warmup_collected),
+            "resume_overrides": resume_overrides,
             "actor_freeze_steps": int(actor_freeze_steps),
             "actor_unfrozen_at": None if actor_freeze_callback is None else actor_freeze_callback.unfrozen_at,
             "curriculum_mode": curriculum_mode,

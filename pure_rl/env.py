@@ -187,6 +187,18 @@ def _closing_q4(
     return best
 
 
+def _as_range2(value: Any, name: str = "range") -> tuple[float, float]:
+    """Convert any 2-element sequence (tuple / YAML list) into a clean ``(float, float)`` tuple."""
+    try:
+        lo, hi = value
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a 2-element [lo, hi] sequence, got {value!r}") from exc
+    out = (float(lo), float(hi))
+    if not (np.isfinite(out[0]) and np.isfinite(out[1])) or out[0] > out[1]:
+        raise ValueError(f"{name} must be finite with lo <= hi, got {out}")
+    return out
+
+
 @dataclass
 class DRConfig:
     """Domain randomization configuration. ``enabled=False`` disables all perturbations."""
@@ -266,16 +278,24 @@ class DRConfig:
         zero_bias_deg: float = 0.75,
         empty_grip_prob: float = 0.15,
         rigid_q5_aug_prob: float = 0.50,
+        xy_bias_max_m: float = 0.006,
+        xy_jitter_std_m: float = 0.0015,
+        yaw_bias_max_deg: float = 12.0,
+        friction_scale_range: tuple[float, float] = (0.65, 1.35),
+        mass_scale_range: tuple[float, float] = (0.85, 1.15),
+        latency_ms_range: tuple[float, float] = (0.0, 100.0),
+        vel_scale_range: tuple[float, float] = (0.70, 1.00),
     ) -> "DRConfig":
+        """Phase C extended Train DR. All defaults == the original hard-coded Phase C values."""
         return DRConfig(
             enabled=True,
-            xy_bias_max_m=0.006,
-            xy_jitter_std_m=0.0015,
-            yaw_bias_max_deg=12.0,
-            friction_scale_range=(0.65, 1.35),
-            mass_scale_range=(0.85, 1.15),
-            latency_ms_range=(0.0, 100.0),
-            vel_scale_range=(0.70, 1.00),
+            xy_bias_max_m=float(xy_bias_max_m),
+            xy_jitter_std_m=float(xy_jitter_std_m),
+            yaw_bias_max_deg=float(yaw_bias_max_deg),
+            friction_scale_range=_as_range2(friction_scale_range, "friction_scale_range"),
+            mass_scale_range=_as_range2(mass_scale_range, "mass_scale_range"),
+            latency_ms_range=_as_range2(latency_ms_range, "latency_ms_range"),
+            vel_scale_range=_as_range2(vel_scale_range, "vel_scale_range"),
             joint_zero_bias_deg=float(zero_bias_deg),
             empty_grip_prob=float(empty_grip_prob),
             rigid_q5_aug_prob=float(rigid_q5_aug_prob),
@@ -307,6 +327,41 @@ class DRConfig:
             vel_scale_range=(0.70, 0.70),
             joint_zero_bias_deg=1.0,
         )
+
+
+# Optional ``curriculum.phase_c_*`` config keys -> ``DRConfig.phase_c_ext`` keyword arguments.
+# Omitted keys fall back to the ``phase_c_ext`` defaults (== the original Phase C values).
+PHASE_C_CONFIG_KEYS: dict[str, str] = {
+    "phase_c_zero_bias_deg": "zero_bias_deg",
+    "phase_c_empty_grip_prob": "empty_grip_prob",
+    "phase_c_rigid_q5_aug_prob": "rigid_q5_aug_prob",
+    "phase_c_xy_bias_max_m": "xy_bias_max_m",
+    "phase_c_xy_jitter_std_m": "xy_jitter_std_m",
+    "phase_c_yaw_bias_max_deg": "yaw_bias_max_deg",
+    "phase_c_friction_scale_range": "friction_scale_range",
+    "phase_c_mass_scale_range": "mass_scale_range",
+    "phase_c_latency_ms_range": "latency_ms_range",
+    "phase_c_vel_scale_range": "vel_scale_range",
+}
+
+
+def phase_c_ext_kwargs_from_config(curriculum_cfg: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """Plain ``DRConfig.phase_c_ext(**kwargs)`` arguments for the ``curriculum.phase_c_*`` keys present."""
+    cur = dict(curriculum_cfg or {})
+    kwargs: dict[str, Any] = {}
+    for cfg_key, arg in PHASE_C_CONFIG_KEYS.items():
+        if cfg_key not in cur or cur[cfg_key] is None:
+            continue
+        if arg.endswith("_range"):
+            kwargs[arg] = _as_range2(cur[cfg_key], cfg_key)
+        else:
+            kwargs[arg] = float(cur[cfg_key])
+    return kwargs
+
+
+def phase_c_dr_from_config(curriculum_cfg: Optional[Mapping[str, Any]]) -> DRConfig:
+    """Phase C extended DR built from optional ``curriculum.phase_c_*`` keys (defaults if omitted)."""
+    return DRConfig.phase_c_ext(**phase_c_ext_kwargs_from_config(curriculum_cfg))
 
 
 def compute_curriculum_schedule(
@@ -346,11 +401,7 @@ def compute_curriculum_schedule(
         return "PhaseB", probs, DRConfig.scaled_train(u), u
     else:
         probs = {k: (1.0 if k == "ready" else 0.0) for k in RESET_STAGES}
-        dr = DRConfig.phase_c_ext(
-            zero_bias_deg=float(curriculum_cfg.get("phase_c_zero_bias_deg", 0.75)),
-            empty_grip_prob=float(curriculum_cfg.get("phase_c_empty_grip_prob", 0.15)),
-            rigid_q5_aug_prob=float(curriculum_cfg.get("phase_c_rigid_q5_aug_prob", 0.50)),
-        )
+        dr = phase_c_dr_from_config(curriculum_cfg)
         return "PhaseC", probs, dr, 1.0
 
 

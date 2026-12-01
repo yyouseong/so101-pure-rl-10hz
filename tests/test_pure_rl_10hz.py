@@ -33,9 +33,10 @@ from pure_rl.reward import (
     compute_potential,
     compute_step_reward,
 )
-from pure_rl.train import ActorFreezeCallback, resolve_gradient_steps
+from pure_rl.train import ActorFreezeCallback, apply_resume_overrides, resolve_gradient_steps
 
 ENV_VERSION = "pure_rl_6dof_10hz_obs66_v1"
+POLISH_CONFIG_PATH = Path(__file__).resolve().parents[1] / "pure_rl" / "config_polish.yaml"
 TERM_KEYS = [
     "prog",
     "milestone",
@@ -331,7 +332,13 @@ def _rsi(
     )
 
 
-def _episode_return(states: list[dict[str, Any]], phi0: float, horizon: int, gamma: float = 1.0) -> float:
+def _episode_return(
+    states: list[dict[str, Any]],
+    phi0: float,
+    horizon: int,
+    gamma: float = 1.0,
+    weights: RewardWeights = _W,
+) -> float:
     """Roll per-step judge states through the reward (the last state is held until ``horizon``)."""
     total, phi_prev, prev_lifted, paid = 0.0, phi0, False, False
     for t in range(horizon):
@@ -348,7 +355,7 @@ def _episode_return(states: list[dict[str, Any]], phi0: float, horizon: int, gam
                 oow=bool(s.get("oow", False)),
                 margin=float(s.get("margin", 0.0)),
             ),
-            _W,
+            weights,
         )
         assert list(terms) == TERM_KEYS and abs(sum(terms.values()) - rew) < 1e-12
         total += gamma**t * rew
@@ -1126,3 +1133,244 @@ def test_dagger_distill_smoke_gate1_compatible(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         run_distillation(teacher_path=out / "policy_final.zip", run_name="dagger_bad", **common)
     assert not (tmp_path / "dagger_bad").exists()
+
+
+# =============================================================================
+# Stage B-3 polish: config_polish.yaml, configurable Phase C DR, --resume overrides
+# =============================================================================
+def _opt_lrs(model: SAC) -> list[float]:
+    opts = [model.policy.actor.optimizer, model.policy.critic.optimizer]
+    if model.ent_coef_optimizer is not None:
+        opts.append(model.ent_coef_optimizer)
+    return [float(g["lr"]) for opt in opts for g in opt.param_groups]
+
+
+def test_config_polish_dr_and_resume_overrides(tmp_path: Path) -> None:
+    base = load_config()
+    polish = load_config(POLISH_CONFIG_PATH)
+
+    # ---- (0) config_polish.yaml == config.yaml except EXACTLY the requested overrides.
+    assert polish["environment_version"] == base["environment_version"] == ENV_VERSION
+    assert polish["task"] == base["task"] and polish["evaluation"] == base["evaluation"]
+
+    def changed(sec: str) -> dict[str, Any]:
+        b, p = base[sec], polish[sec]
+        return {k: p[k] for k in p if k not in b or b[k] != p[k]}
+
+    assert set(polish["reward"]) == set(base["reward"])
+    assert changed("reward") == {
+        "smooth_diff_coef": 0.035,
+        "smooth_mag_coef": 0.003,
+        "floor_collision_penalty": -0.50,
+        "quality_margin_coef": 0.30,
+    }
+    assert set(base["curriculum"]) <= set(polish["curriculum"])
+    assert changed("curriculum") == {
+        "phase_c_xy_bias_max_m": 0.0075,
+        "phase_c_xy_jitter_std_m": 0.0015,
+        "phase_c_yaw_bias_max_deg": 15.0,
+        "phase_c_friction_scale_range": [0.60, 1.40],
+        "phase_c_mass_scale_range": [0.85, 1.15],
+        "phase_c_latency_ms_range": [0.0, 100.0],
+        "phase_c_vel_scale_range": [0.60, 1.00],
+        "phase_c_zero_bias_deg": 1.0,
+        "phase_c_empty_grip_prob": 0.25,
+    }
+    assert float(polish["curriculum"]["phase_c_rigid_q5_aug_prob"]) == 0.50
+    assert set(polish["training"]) == set(base["training"])
+    assert changed("training") == {
+        "total_timesteps": 300000,
+        "learning_rate": 0.0001,
+        "min_ent_coef": 0.01,
+        "min_ent_coef_final": 0.003,
+    }
+    pt = polish["training"]
+    assert (pt["n_envs"], pt["gradient_steps"], pt["batch_size"], pt["eval_workers"]) == (48, 24, 1024, 15)
+    assert (pt["validation_interval"], pt["checkpoint_frequency"], pt["buffer_size"]) == (25000, 50000, 1000000)
+    assert (pt["n_critics"], pt["network_architecture"], pt["ent_coef"]) == (3, [256, 256], "auto_0.2")
+    assert (float(pt["target_entropy"]), float(pt["tau"]), float(pt["gamma"]), int(pt["learning_starts"])) == (
+        -3.0,
+        0.005,
+        0.99,
+        5000,
+    )
+
+    # ---- (1) polish Phase C DR via GatedCurriculum (Level 6) and the legacy schedule.
+    cur6 = GatedCurriculum(polish["curriculum"], start_level=PHASE_C_LEVEL)
+    dr = cur6.dr_config()
+    assert dr.enabled
+    assert dr.vel_scale_range == (0.60, 1.00)
+    assert dr.joint_zero_bias_deg == 1.0
+    assert dr.empty_grip_prob == 0.25
+    assert dr.rigid_q5_aug_prob == 0.50
+    assert dr.xy_bias_max_m == 0.0075
+    assert dr.xy_jitter_std_m == 0.0015
+    assert dr.yaw_bias_max_deg == 15.0
+    assert dr.friction_scale_range == (0.60, 1.40)
+    assert dr.mass_scale_range == (0.85, 1.15)
+    assert dr.latency_ms_range == (0.0, 100.0)
+    assert all(type(v) is float for r in (dr.vel_scale_range, dr.friction_scale_range) for v in r)
+    ov = pickle.loads(pickle.dumps(cur6.override()))
+    assert DRConfig.from_any(ov["dr_cfg"]) == dr and ov["phase"] == "phase_c"
+    assert cur6.dr_config() is not cur6.dr_config()  # fresh instance per call (no aliasing)
+    ph, probs, dr_legacy, _ = compute_curriculum_schedule(0.80, polish["curriculum"])
+    assert ph == "PhaseC" and probs["ready"] == 1.0 and dr_legacy == dr
+    # Levels below Phase C are untouched by the phase_c_* keys.
+    assert GatedCurriculum(polish["curriculum"], start_level=PHASE_B_LEVEL).dr_config() == DRConfig.scaled_train(0.25)
+
+    # ---- (2) default config.yaml (and an empty config) keep the original Phase C defaults.
+    for cfg_cur in (base["curriculum"], {}):
+        d6 = GatedCurriculum(cfg_cur, start_level=PHASE_C_LEVEL).dr_config()
+        assert d6 == DRConfig.phase_c_ext()
+        assert compute_curriculum_schedule(0.80, cfg_cur)[2] == d6
+        assert d6.vel_scale_range == (0.70, 1.00)
+        assert d6.joint_zero_bias_deg == 0.75
+        assert d6.empty_grip_prob == 0.15
+        assert d6.rigid_q5_aug_prob == 0.50
+        assert d6.xy_bias_max_m == 0.006 and d6.yaw_bias_max_deg == 12.0
+        assert d6.friction_scale_range == (0.65, 1.35) and d6.latency_ms_range == (0.0, 100.0)
+    assert DRConfig.phase_c_ext(vel_scale_range=[0.6, 1]).vel_scale_range == (0.6, 1.0)
+    with pytest.raises(ValueError):
+        DRConfig.phase_c_ext(vel_scale_range=(1.0, 0.5))
+    with pytest.raises(ValueError):
+        GatedCurriculum({"phase_c_friction_scale_range": [0.6]}, start_level=0)
+
+    # ---- (3) reward weights + return-ordering invariant under config_polish.yaml.
+    wp = RewardWeights.from_config(polish["reward"])
+    assert (wp.smooth_diff_coef, wp.smooth_mag_coef, wp.floor_collision_penalty, wp.quality_margin_coef) == (
+        0.035,
+        0.003,
+        -0.50,
+        0.30,
+    )
+    assert (wp.prog_gamma, wp.prog_scale, wp.monitor_collision_penalty, wp.obstacle_collision_penalty) == (
+        1.0,
+        4.0,
+        -1.5,
+        -1.5,
+    )
+    rsi = _rsi(0.5, 0.5)
+    rsi.action = np.ones(6)
+    _, terms_s, _ = compute_step_reward(rsi, wp)
+    assert terms_s["smooth_diff"] == pytest.approx(-0.035 * 6.0)
+    assert terms_s["smooth_mag"] == pytest.approx(-0.003 * 6.0)
+    _, terms_f, _ = compute_step_reward(_rsi(0.5, 0.5, floor=True), wp)
+    assert terms_f["collision"] == pytest.approx(-0.50)
+
+    phi_ready = _phi()
+    phi_approach = _phi(d3_eef_cube=0.03, psi_ee=0.0)
+    phi_grasp = _phi(both_jaws=True, h_bottom=0.005, d3_eef_cube=0.015, q_grip=0.10, psi_ee=0.0)
+    phi_lift = _phi(has_lifted=True, both_jaws=True, h_bottom=0.04, psi_ee=0.0, psi_cube=0.1)
+    phi_place = _phi(has_lifted=True, bottom_xy_inside=True, h_bottom=0.005, margin_mm=8.0, dxy_cube_tgt=0.0)
+    phi_rest = _phi(
+        has_lifted=True, resting_inside=True, bottom_xy_inside=True, q_grip=0.30, d3_eef_cube=0.04, margin_mm=8.0
+    )
+    holds = [
+        _phi(
+            has_lifted=True,
+            resting_inside=True,
+            fully_released=True,
+            bottom_xy_inside=True,
+            q_grip=0.40,
+            dxy_eef_cube=0.09,
+            hold_steps=k,
+            margin_mm=8.0,
+        )
+        for k in range(1, 22)
+    ]
+    A = {"phi": phi_approach}
+    Gs = {"phi": phi_grasp, "jaws": True}
+    L = {"phi": phi_lift, "lifted": True, "jaws": True}
+    P = {"phi": phi_place, "lifted": True, "jaws": True}
+    R = {"phi": phi_rest, "lifted": True}
+    H = [{"phi": holds[k - 1], "lifted": True, "success": k == 21, "margin": 8.0} for k in range(1, 22)]
+    episodes = {
+        "success": [A] * 10 + [Gs] * 5 + [L] * 15 + [P] * 10 + [R] * 5 + H,
+        "lifted_fail": [A] * 10 + [Gs] * 5 + [L],
+        "grasp_no_lift": [A] * 10 + [Gs],
+        "approach": [A],
+        "idle": [{"phi": phi_ready}],
+        "out_of_ws": [A] * 10 + [{"phi": phi_ready, "oow": True}],
+    }
+    for horizon, gamma in ((150, 1.0), (180, 1.0), (300, 0.99)):
+        r = {k: _episode_return(v, phi_ready, horizon, gamma, weights=wp) for k, v in episodes.items()}
+        assert r["success"] > 2.0 * r["lifted_fail"] and r["success"] - r["lifted_fail"] > 10.0, r
+        assert r["lifted_fail"] > r["grasp_no_lift"] > r["approach"] > r["idle"] > r["out_of_ws"], r
+
+    # ---- (4) --resume overrides on a plain SB3 SAC .zip (e.g. a distill.py student, buffer_size=1000).
+    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    try:
+        src = SAC(
+            "MlpPolicy",
+            env,
+            learning_rate=3e-4,
+            batch_size=256,
+            buffer_size=1000,
+            learning_starts=10,
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=20321,  # never a sealed Seed 0..9
+            verbose=0,
+        )
+        src.environment_version = ENV_VERSION
+        src.save(str(tmp_path / "student_like"))
+
+        resumed = SAC.load(str(tmp_path / "student_like.zip"), env=env, device="cpu")
+        # Plain SAC.load keeps the checkpoint's lr / batch / tiny buffer (the bug being fixed).
+        assert float(resumed.learning_rate) == pytest.approx(3e-4)
+        assert resumed.batch_size == 256 and resumed.buffer_size == 1000
+        assert resumed.replay_buffer.buffer_size == 1000
+        assert all(lr == pytest.approx(3e-4) for lr in _opt_lrs(resumed))
+        assert resumed.ent_coef_optimizer is not None
+
+        summary = apply_resume_overrides(
+            resumed, learning_rate=1e-4, batch_size=512, gradient_steps=8, buffer_size=50000
+        )
+        assert summary["prev_learning_rate"] == pytest.approx(3e-4) and summary["prev_buffer_size"] == 1000
+        assert summary["replay_buffer_reallocated"] is True
+        assert float(resumed.learning_rate) == pytest.approx(1e-4)
+        assert float(resumed.lr_schedule(1.0)) == pytest.approx(1e-4)
+        assert float(resumed.lr_schedule(0.0)) == pytest.approx(1e-4)  # constant schedule
+        lrs = _opt_lrs(resumed)
+        assert len(lrs) >= 3 and all(lr == pytest.approx(1e-4) for lr in lrs)
+        assert resumed.batch_size == 512 and resumed.gradient_steps == 8
+        assert resumed.buffer_size == 50000
+        assert resumed.replay_buffer.buffer_size == 50000 and resumed.replay_buffer.size() == 0
+        # Idempotent: same sizes -> no re-allocation.
+        rb = resumed.replay_buffer
+        again = apply_resume_overrides(resumed, learning_rate=1e-4, batch_size=512, gradient_steps=8, buffer_size=50000)
+        assert again["replay_buffer_reallocated"] is False and resumed.replay_buffer is rb
+        with pytest.raises(ValueError):
+            apply_resume_overrides(resumed, learning_rate=0.0, batch_size=512, gradient_steps=8, buffer_size=50000)
+
+        # ActorFreezeCallback captures (and restores) the UPDATED lr, not the checkpoint's 3e-4.
+        resumed.set_logger(Logger(folder=None, output_formats=[]))
+        cb = ActorFreezeCallback(10)
+        cb.init_callback(resumed)
+        cb.on_training_start({}, {})
+        assert cb.frozen and cb._saved_lrs == pytest.approx([1e-4] * len(cb._saved_lrs))
+        cb.on_training_end()
+        assert not cb.frozen and all(lr == pytest.approx(1e-4) for lr in _opt_lrs(resumed))
+
+        # A short real SAC.learn() keeps the overridden lr on every optimizer.
+        resumed.learn(total_timesteps=12, reset_num_timesteps=True)
+        assert resumed._n_updates > 0
+        assert all(lr == pytest.approx(1e-4) for lr in _opt_lrs(resumed))
+
+        # Saved artifact: plain SAC .zip, CPU load with custom_objects=None, lr preserved.
+        resumed.save(str(tmp_path / "polished"))
+        reloaded = SAC.load(str(tmp_path / "polished.zip"), env=env, device="cpu", custom_objects=None)
+        assert type(reloaded) is SAC and type(reloaded.policy).__module__.startswith("stable_baselines3.")
+        assert reloaded.environment_version == ENV_VERSION
+        assert float(reloaded.learning_rate) == pytest.approx(1e-4)
+        assert float(reloaded.lr_schedule(1.0)) == pytest.approx(1e-4)
+        assert all(lr == pytest.approx(1e-4) for lr in _opt_lrs(reloaded))
+        assert reloaded.batch_size == 512 and reloaded.gradient_steps == 8 and reloaded.buffer_size == 50000
+        loaded_v = load_policy_cpu(tmp_path / "polished.zip", env)  # version-checked deploy loader
+        obs, _ = env.reset(seed=111)
+        a1, _ = resumed.predict(obs, deterministic=True)
+        a2, _ = reloaded.predict(obs, deterministic=True)
+        a3, _ = loaded_v.predict(obs, deterministic=True)
+        assert np.allclose(a1, a2, atol=1e-6) and np.allclose(a1, a3, atol=1e-6)
+    finally:
+        env.close()

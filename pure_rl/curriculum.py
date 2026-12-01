@@ -14,7 +14,8 @@ L4 ReadyClean    gate: ready >= .75
 L5 PhaseB_DR     (phase_b, 4 sub-steps, dr_scale .25/.50/.75/1.0, ready .75/.85/.92/1.0;
                  the remaining ``1 - ready_p`` is split proportionally to ReadyClean's non-ready mix)
                  sub-step gate: (>= 25k steps AND ready >= .70) OR >= 60k steps
-L6 PhaseC_ExtDR  (phase_c, ready 1.0, DRConfig.phase_c_ext()) — trains to budget.
+L6 PhaseC_ExtDR  (phase_c, ready 1.0, DRConfig.phase_c_ext(**optional curriculum.phase_c_* keys))
+                 — trains to budget.
 
 Entropy floor: ``min_ent_coef`` (0.02) on L0..L5, linearly annealed 0.02 -> 0.005 on L6.
 
@@ -33,7 +34,7 @@ from typing import Any, Mapping, Optional
 
 import numpy as np
 
-from .env import RESET_STAGES, DRConfig
+from .env import RESET_STAGES, DRConfig, phase_c_ext_kwargs_from_config
 
 N_LEVELS = 7
 PHASE_B_LEVEL = 5
@@ -244,9 +245,12 @@ class GatedCurriculum:
         self.phase_b_min_sub_steps = int(pb["min_substep_steps"])
         self.phase_b_max_sub_steps = int(pb["max_substep_steps"])
         self.phase_c_name = str(gcfg["phase_c"]["name"])
-        self.phase_c_zero_bias_deg = float(cur.get("phase_c_zero_bias_deg", 0.75))
-        self.phase_c_empty_grip_prob = float(cur.get("phase_c_empty_grip_prob", 0.15))
-        self.phase_c_rigid_q5_aug_prob = float(cur.get("phase_c_rigid_q5_aug_prob", 0.50))
+        # Optional ``curriculum.phase_c_*`` keys -> DRConfig.phase_c_ext kwargs (defaults if omitted).
+        self.phase_c_dr_kwargs: dict[str, Any] = phase_c_ext_kwargs_from_config(cur)
+        _pc = DRConfig.phase_c_ext(**self.phase_c_dr_kwargs)  # validates the ranges eagerly
+        self.phase_c_zero_bias_deg = float(_pc.joint_zero_bias_deg)
+        self.phase_c_empty_grip_prob = float(_pc.empty_grip_prob)
+        self.phase_c_rigid_q5_aug_prob = float(_pc.rigid_q5_aug_prob)
 
         self.level = int(start_level)
         self.substep = 0
@@ -319,11 +323,7 @@ class GatedCurriculum:
             return DRConfig.clean()
         if self.level == PHASE_B_LEVEL:
             return DRConfig.scaled_train(self.dr_scale())
-        return DRConfig.phase_c_ext(
-            zero_bias_deg=self.phase_c_zero_bias_deg,
-            empty_grip_prob=self.phase_c_empty_grip_prob,
-            rigid_q5_aug_prob=self.phase_c_rigid_q5_aug_prob,
-        )
+        return DRConfig.phase_c_ext(**self.phase_c_dr_kwargs)  # fresh instance (no aliasing)
 
     def override(self) -> dict[str, Any]:
         """Keyword arguments for ``env.set_curriculum_override(**override)`` (all plain types)."""
