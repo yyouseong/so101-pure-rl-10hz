@@ -19,6 +19,14 @@ HISTORY_SNAP_DIM = 13
 OBSERVATION_SIZE = 66  # 40D current frame + 2 * 13D history
 EPISODE_TIME_LIMIT_S = 30.0
 
+# Plan B (Phase 2B): privileged 91D TEACHER observation = 66D actor obs + 25D simulator-only state.
+# The teacher is NEVER deployable (strict version isolation); only the 66D DAgger student is.
+ACTOR_ENV_VERSION = "pure_rl_6dof_10hz_obs66_v1"
+TEACHER_ENV_VERSION = "pure_rl_6dof_10hz_obs91_teacher_v1"
+PRIVILEGED_EXTRA_DIM = 25
+PRIVILEGED_OBS_SIZE = OBSERVATION_SIZE + PRIVILEGED_EXTRA_DIM  # 91
+OBS_MODES = ("actor_66d", "privileged")
+
 WS_LO = np.array([0.15, -0.15, SURFACE_Z], dtype=np.float64)
 WS_HI = np.array([0.45, 0.15, SURFACE_Z + 0.22], dtype=np.float64)
 
@@ -118,6 +126,67 @@ def assemble_actor_obs_66d(
         np.asarray(hist_t2, dtype=np.float32).reshape(HISTORY_SNAP_DIM),
     ])
     return np.clip(obs, -1.0, 1.0).astype(np.float32)
+
+
+def build_privileged_extra_25d(
+    *,
+    cube_pos: np.ndarray,
+    cube_vel: np.ndarray,
+    psi_cube: float,
+    p_pocket: np.ndarray,
+    h_bottom: float,
+    margin_mm: float,
+    contact_fixed_jaw: bool,
+    contact_moving_jaw: bool,
+    contact_cube_floor: bool,
+    contact_robot_floor: bool,
+    has_lifted: bool,
+    resting_inside: bool,
+    fully_released: bool,
+    hold_steps: int,
+    friction_scale: float,
+    latency_ms: float,
+) -> np.ndarray:
+    """Simulator-only 25D privileged state for the 91D TEACHER (indices 66:91 of the teacher obs).
+
+    Every element is clipped to ``[-1, 1]``; output shape ``(25,)``, ``float32``.
+    """
+    cube = np.asarray(cube_pos, dtype=np.float64).reshape(3)
+    vel = np.asarray(cube_vel, dtype=np.float64).reshape(3)
+    pocket = np.asarray(p_pocket, dtype=np.float64).reshape(3)
+    psi = float(psi_cube)
+
+    def _flag(x: bool) -> float:
+        return 2.0 * float(bool(x)) - 1.0
+
+    extra = np.concatenate([
+        lin_norm(cube, WS_LO, WS_HI),                                   # 0:3   (66:69)
+        np.clip(vel / 0.50, -1.0, 1.0),                                 # 3:6   (69:72)
+        [np.cos(4.0 * psi), np.sin(4.0 * psi)],                         # 6:8   (72:74)
+        np.clip((cube - pocket) / 0.15, -1.0, 1.0),                     # 8:11  (74:77)
+        np.clip((np.asarray(TARGET_XY, dtype=np.float64) - cube[:2]) / 0.20, -1.0, 1.0),  # 11:13 (77:79)
+        [float(lin_norm(float(h_bottom), 0.0, 0.10))],                  # 13:14 (79:80)
+        [float(np.clip(float(margin_mm) / 25.0, -1.0, 1.0))],           # 14:15 (80:81)
+        [                                                               # 15:19 (81:85)
+            _flag(contact_fixed_jaw),
+            _flag(contact_moving_jaw),
+            _flag(contact_cube_floor),
+            _flag(contact_robot_floor),
+        ],
+        [                                                               # 19:23 (85:89)
+            _flag(has_lifted),
+            _flag(resting_inside),
+            _flag(fully_released),
+            2.0 * float(np.clip(float(hold_steps) / 21.0, 0.0, 1.0)) - 1.0,
+        ],
+        [                                                               # 23:25 (89:91)
+            float(lin_norm(float(friction_scale), 0.5, 1.5)),
+            float(lin_norm(float(latency_ms), 0.0, 100.0)),
+        ],
+    ])
+    assert extra.shape == (PRIVILEGED_EXTRA_DIM,)
+    extra = np.nan_to_num(extra, nan=0.0, posinf=1.0, neginf=-1.0)
+    return np.clip(extra, -1.0, 1.0).astype(np.float32)
 
 
 class ObservationBuilder:

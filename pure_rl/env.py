@@ -34,7 +34,16 @@ from .kinematics import (
     SO101AnalyticalIK,
     yaw_mod_90,
 )
-from .observation import OBSERVATION_SIZE, WS_HI, WS_LO, ObservationBuilder
+from .observation import (
+    OBS_MODES,
+    OBSERVATION_SIZE,
+    PRIVILEGED_OBS_SIZE,
+    TEACHER_ENV_VERSION,
+    WS_HI,
+    WS_LO,
+    ObservationBuilder,
+    build_privileged_extra_25d,
+)
 from .reward import (
     PotentialInput,
     RewardStepInput,
@@ -326,19 +335,32 @@ class PureRLPickPlace10HzEnv(gym.Env):
         render_mode: Optional[str] = None,
         fixed_latency_ms: Optional[float] = None,
         fixed_vel_scale: Optional[float] = None,
+        obs_mode: str = "actor_66d",
+        override_max_steps: Optional[int] = None,
     ) -> None:
         super().__init__()
         if render_mode not in (None, "rgb_array"):
             raise ValueError("render_mode must be None or 'rgb_array'")
+        if obs_mode not in OBS_MODES:
+            raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
+        if override_max_steps is not None and int(override_max_steps) <= 0:
+            raise ValueError("override_max_steps must be positive")
+        self.obs_mode = str(obs_mode)
+        self.override_max_steps = None if override_max_steps is None else int(override_max_steps)
         self.render_mode = render_mode
+        self.config_path = None if config_path is None else str(Path(config_path).resolve())
         self.full_config = load_config(config_path)
         self.config = self.full_config["task"]
         self.reward_config = self.full_config["reward"]
         self.reward_weights = RewardWeights.from_config(self.reward_config)
         self.curriculum_config = self.full_config.get("curriculum", {})
-        self.environment_version = str(
-            self.full_config.get("environment_version", "pure_rl_6dof_10hz_obs66_v1")
-        )
+        if self.obs_mode == "privileged":
+            # Strict version isolation: a 91D teacher can never be loaded as the 66D deploy policy.
+            self.environment_version = TEACHER_ENV_VERSION
+        else:
+            self.environment_version = str(
+                self.full_config.get("environment_version", "pure_rl_6dof_10hz_obs66_v1")
+            )
 
         xml_rel = self.config.get("model_xml", "models_pick_place/pick_place_scene.xml")
         xml_path = Path(model_xml_path) if model_xml_path is not None else (PROJECT_ROOT / xml_rel)
@@ -417,7 +439,11 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._default_cube_inertia = self.model.body_inertia[self.mon.cube_bid].copy()
 
         self._obs_builder = ObservationBuilder(self.ik, dt=self._dt)
-        self.observation_space = self._obs_builder.space
+        if self.obs_mode == "privileged":
+            self.observation_space = spaces.Box(-1.0, 1.0, shape=(PRIVILEGED_OBS_SIZE,), dtype=np.float32)
+        else:
+            self.observation_space = self._obs_builder.space
+        self._last_actor_obs_66d = np.zeros(OBSERVATION_SIZE, dtype=np.float32)
         self.action_space = spaces.Box(-1.0, 1.0, shape=(ACTION_DIM,), dtype=np.float32)
 
         self._rng = np.random.default_rng([self.seed_offset, 0x5EED])
@@ -508,7 +534,13 @@ class PureRLPickPlace10HzEnv(gym.Env):
         return phase == "phasec" or float(self.dr_config.empty_grip_prob) > 0.0
 
     def compute_episode_max_steps(self, reset_stage: str) -> int:
-        """Eval: ALWAYS ``max_steps`` (300 = 30.0 s). Train: per-reset-stage horizon (<= max_steps)."""
+        """Eval: ALWAYS ``max_steps`` (300 = 30.0 s). Train: per-reset-stage horizon (<= max_steps).
+
+        An explicit ``override_max_steps`` (e.g. DAgger full-horizon ``ready`` rollouts in
+        ``eval_mode=False``) takes precedence in both modes and is capped at ``max_steps``.
+        """
+        if self.override_max_steps is not None:
+            return int(max(1, min(int(self.override_max_steps), int(self.max_steps))))
         if self.eval_mode:
             return int(self.max_steps)
         steps = int(self.train_stage_max_steps.get(reset_stage, self.max_steps))
@@ -974,6 +1006,12 @@ class PureRLPickPlace10HzEnv(gym.Env):
             and self.data.qpos[self._qadr_grip] >= RELEASE_GRIP_RAD
             and geo["d3_eef_cube"] >= RELEASE_DIST_M
         )
+        obs = self._compose_obs(
+            obs,
+            contacts=c,
+            resting_inside=bool(geo["resting_inside"]),
+            fully_released=bool(geo["fully_released"]),
+        )
         self._phi_prev, self._stage_idx = compute_potential(self._potential_input(geo, both_jaws))
         self._max_stage_reached = int(self._stage_idx)
         self._reached_grasp = bool(self._stage_idx >= 1 or both_jaws)
@@ -1021,6 +1059,63 @@ class PureRLPickPlace10HzEnv(gym.Env):
         )
         assert obs.shape == (OBSERVATION_SIZE,)
         return obs
+
+    # ------------------------------------------------- privileged 91D (teacher only)
+    def get_last_actor_obs_66d(self) -> np.ndarray:
+        """Copy of the last 66D real-sensor actor observation (``obs[:66]`` in privileged mode)."""
+        return self._last_actor_obs_66d.copy()
+
+    def _compose_obs(
+        self,
+        obs_66d: np.ndarray,
+        *,
+        contacts: dict[str, bool],
+        resting_inside: bool,
+        fully_released: bool,
+    ) -> np.ndarray:
+        """``actor_66d``: returns ``obs_66d`` unchanged. ``privileged``: ``[obs_66d, extra_25d]`` (91D)."""
+        self._last_actor_obs_66d = np.asarray(obs_66d, dtype=np.float32).copy()
+        if self.obs_mode != "privileged":
+            return obs_66d
+        extra = self._privileged_extra_25d(contacts, resting_inside, fully_released)
+        obs = np.concatenate([self._last_actor_obs_66d, extra]).astype(np.float32)
+        assert obs.shape == (PRIVILEGED_OBS_SIZE,)
+        return obs
+
+    def _privileged_extra_25d(
+        self, contacts: dict[str, bool], resting_inside: bool, fully_released: bool
+    ) -> np.ndarray:
+        cube = self._cube_pos()
+        cube_vel = self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3].copy()
+        return build_privileged_extra_25d(
+            cube_pos=cube,
+            cube_vel=cube_vel,
+            psi_cube=float(self.mon.cube_yaw(self.data)),
+            p_pocket=self._pocket_point(),
+            h_bottom=float(self.mon.cube_bottom_above_surface(self.data)),
+            margin_mm=float(self.mon.target_margin_mm(self.data)),
+            contact_fixed_jaw=bool(contacts.get("fixed", False)),
+            contact_moving_jaw=bool(contacts.get("moving", False)),
+            contact_cube_floor=bool(contacts.get("cube_floor", False)),
+            contact_robot_floor=bool(contacts.get("robot_floor", False)),
+            has_lifted=bool(self._has_lifted),
+            resting_inside=bool(resting_inside),
+            fully_released=bool(fully_released),
+            hold_steps=int(self._hold_steps),
+            friction_scale=float(self._friction_scale),
+            latency_ms=float(self._latency_ms),
+        )
+
+    def _pocket_point(self) -> np.ndarray:
+        """Grasp pocket point between the jaws (reward geometry / privileged teacher state only)."""
+        tcp = self._tcp_gt()
+        q = self.data.qpos[self.ik.qadrs]
+        pitch = float(q[1] + q[2] + q[3])
+        c_axis = self.ik.closing_axis_world(float(q[0]), pitch, float(q[4]))
+        a_axis = self.ik.approach_axis_world(float(q[0]), pitch)
+        c_unit = c_axis / max(float(np.linalg.norm(c_axis)), 1e-9)
+        a_unit = a_axis / max(float(np.linalg.norm(a_axis)), 1e-9)
+        return tcp + POCKET_C_OFFSET_M * c_unit + POCKET_A_OFFSET_M * a_unit
 
     def _judge_geometry(self, c_end: dict[str, bool]) -> dict[str, Any]:
         tcp = self._tcp_gt()
@@ -1219,6 +1314,9 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._prev_action = a.copy()
         obs = self._build_obs(q_obs, q_obs_prev, is_first_step=False)
         self._q_obs_last = q_obs
+        obs = self._compose_obs(
+            obs, contacts=c_end, resting_inside=resting_inside, fully_released=fully_released
+        )
 
         phi_next, stage_idx = compute_potential(self._potential_input(geo, both_jaws))
         final_yaw = float(geo["psi_cube"])

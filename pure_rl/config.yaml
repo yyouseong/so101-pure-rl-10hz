@@ -132,12 +132,12 @@ training:
   seed: 42
   train_seed_base: 20000
   device: auto
-  n_envs: 32
+  n_envs: 48
   threads: 1
   learning_rate: 0.0003
   buffer_size: 1000000
   learning_starts: 5000
-  batch_size: 512
+  batch_size: 1024
   gamma: 0.99
   tau: 0.005
   ent_coef: auto_0.2
@@ -145,9 +145,10 @@ training:
   min_ent_coef: 0.02          # entropy floor for curriculum Levels 0..4
   min_ent_coef_final: 0.005   # floor annealed linearly 0.02 -> 0.005 during Level 5 (Phase C)
   train_freq: 1
-  gradient_steps: 32          # UTD = gradient_steps / n_envs = 1.0
+  gradient_steps: 24          # UTD = gradient_steps / n_envs = 0.5 (batch 1024 -> 2x samples/update)
   network_architecture: [256, 256]
   n_critics: 3
+  eval_workers: 15            # persistent spawn-context [VAL] worker pool (1 = sequential)
   log_interval: 20
   progress_interval: 10000
   checkpoint_frequency: 50000
@@ -162,3 +163,4 @@ evaluation:
   dev_seeds: [100, 130]
   official_seeds: [0, 10]
   default_mode: clean
+  eval_workers: 30            # standalone eval / Gate 0,2,3,4-rigid workers (EGL loopback stays 1)

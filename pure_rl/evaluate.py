@@ -1,11 +1,20 @@
-"""Evaluate a trained 10 Hz pure-RL SAC policy (Week 11 evaluate.py equivalent + Gate 0..5)."""
+"""Evaluate a trained 10 Hz pure-RL SAC policy (Week 11 evaluate.py equivalent + Gate 0..5).
+
+Phase 2B: ``EvalWorkerPool`` runs deterministic evaluation episodes in ``spawn``-context worker
+processes (one env + one CPU SAC policy cache per worker). Results are sorted by seed index
+before aggregation, so ``rows`` / ``summary`` are bit-identical to the sequential path.
+"""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import functools
 import json
 import math
+import multiprocessing as mp
+import os
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -13,10 +22,15 @@ import numpy as np
 
 from . import PROJECT_ROOT
 from .env import DRConfig, PureRLPickPlace10HzEnv, load_config
+from .observation import OBS_MODES
 
 DEV_SEEDS: list[int] = list(range(100, 130))
 OFFICIAL_SEEDS: list[int] = list(range(0, 10))
 GATE3_SEEDS: list[int] = [100, 103, 106, 109, 112, 115, 118, 121, 124]
+
+# Gate 3 descent-perturbation trigger (mirrors env EMPTY_GRIP_* constants).
+_INJECT_Z_MAX = -0.0048495945 + 0.055
+_INJECT_GRIP_MIN = 0.30
 
 
 def _square_yaw_dev_deg(yaw_deg: float) -> float:
@@ -56,136 +70,147 @@ def resolve_policy_path(
     return path
 
 
-def load_policy_cpu(policy_path: Path | str, environment: PureRLPickPlace10HzEnv) -> Any:
-    """Load a standard SB3 SAC policy on CPU and verify ``environment_version``."""
+def load_policy_cpu(
+    policy_path: Path | str,
+    environment: PureRLPickPlace10HzEnv,
+    expected_version: Optional[str] = None,
+) -> Any:
+    """Load a standard SB3 SAC policy on CPU and verify ``environment_version``.
+
+    ``expected_version`` defaults to ``environment.environment_version``. A 91D teacher
+    (``pure_rl_6dof_10hz_obs91_teacher_v1``) is therefore always rejected as a 66D deploy policy.
+    """
     from stable_baselines3 import SAC
 
     path = Path(policy_path).resolve()
     try:
         model = SAC.load(str(path), env=environment, device="cpu")
-    except Exception:
+    except Exception as exc:
         # Cross-NumPy/Python fallback if space metadata fails unpickling
-        model = SAC.load(
-            str(path),
-            env=environment,
-            device="cpu",
-            custom_objects={
-                "observation_space": environment.observation_space,
-                "action_space": environment.action_space,
-            },
-        )
+        try:
+            model = SAC.load(
+                str(path),
+                env=environment,
+                device="cpu",
+                custom_objects={
+                    "observation_space": environment.observation_space,
+                    "action_space": environment.action_space,
+                },
+            )
+        except Exception as exc2:  # noqa: BLE001 - surface both failures
+            raise ValueError(
+                f"Could not load {path} for this environment ({type(exc).__name__}: {exc}; "
+                f"fallback {type(exc2).__name__}: {exc2})"
+            ) from exc
+    want = environment.environment_version if expected_version is None else str(expected_version)
     saved_ver = getattr(model, "environment_version", None)
-    if saved_ver != environment.environment_version:
-        raise ValueError(
-            f"Policy environment_version={saved_ver!r} != {environment.environment_version!r}; retrain required."
-        )
+    if saved_ver != want:
+        raise ValueError(f"Policy environment_version={saved_ver!r} != {want!r}; retrain required.")
     return model
 
 
-def evaluate_policy_on_seeds(
+# ============================================================================ episode core
+def _select_action(model: Any, obs: np.ndarray) -> np.ndarray:
+    if model is None:
+        return np.zeros(6, dtype=np.float32)
+    if callable(model) and not hasattr(model, "predict"):
+        return np.asarray(model(obs), dtype=np.float32)
+    action, _ = model.predict(obs, deterministic=True)
+    return np.asarray(action, dtype=np.float32)
+
+
+def _run_episode(
     *,
     model: Any,
     environment: PureRLPickPlace10HzEnv,
-    seeds: Sequence[int],
+    trial_index: int,
+    seed: int,
     mode_name: str,
-    dr_config: DRConfig,
     empty_grip_disp_m: Optional[float] = None,
     step_callback: Optional[Callable[[int, int, Optional[np.ndarray], Dict[str, Any]], None]] = None,
-    episode_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    """Run deterministic episodes on ``seeds`` (100% ``ready`` start) and return ``(summary, rows)``.
-
-    ``step_callback(trial_index, seed, action_or_None, info)`` is called after reset (action None)
-    and after every step (used by the MP4 recorder); ``episode_callback(row)`` after each episode.
-    """
-    environment.set_dr_config(dr_config)
-    rows: List[Dict[str, Any]] = []
-    for trial_index, seed in enumerate(seeds):
-        obs, info = environment.reset(seed=int(seed), options={"reset_stage": "ready"})
+) -> Dict[str, Any]:
+    """One deterministic ``ready`` episode -> row dict (shared by the sequential and worker paths)."""
+    obs, info = environment.reset(seed=int(seed), options={"reset_stage": "ready"})
+    if step_callback is not None:
+        step_callback(trial_index, int(seed), None, info)
+    q_cmd0 = environment.cmd_state.q_cmd.copy()
+    max_abs_dq_cmd = 0.0
+    prev_a: Optional[np.ndarray] = None
+    sq_diffs: list[float] = []
+    total_reward = 0.0
+    ik_proj_steps = 0
+    mon_clamp_steps = 0
+    injected = False
+    inj_rng = np.random.default_rng([int(seed), 303])
+    terminated = truncated = False
+    steps = 0
+    while not (terminated or truncated):
+        action = _select_action(model, obs)
+        if prev_a is not None:
+            sq_diffs.append(float(np.sum((action - prev_a) ** 2)))
+        prev_a = action.copy()
+        obs, reward, terminated, truncated, info = environment.step(action)
+        total_reward += float(reward)
+        steps += 1
+        max_abs_dq_cmd = max(max_abs_dq_cmd, float(np.max(np.abs(environment.cmd_state.q_cmd - q_cmd0))))
         if step_callback is not None:
-            step_callback(trial_index, int(seed), None, info)
-        prev_a: Optional[np.ndarray] = None
-        sq_diffs: list[float] = []
-        total_reward = 0.0
-        ik_proj_steps = 0
-        mon_clamp_steps = 0
-        injected = False
-        inj_rng = np.random.default_rng([int(seed), 303])
-        terminated = truncated = False
-        steps = 0
-        while not (terminated or truncated):
-            if model is None:
-                action = np.zeros(6, dtype=np.float32)
-            elif callable(model) and not hasattr(model, "predict"):
-                action = np.asarray(model(obs), dtype=np.float32)
-            else:
-                action, _ = model.predict(obs, deterministic=True)
-                action = np.asarray(action, dtype=np.float32)
-            if prev_a is not None:
-                sq_diffs.append(float(np.sum((action - prev_a) ** 2)))
-            prev_a = action.copy()
-            obs, reward, terminated, truncated, info = environment.step(action)
-            total_reward += float(reward)
-            steps += 1
-            if step_callback is not None:
-                step_callback(trial_index, int(seed), action, info)
-            ik_proj_steps += int(bool(info.get("shield_ik_projected", False)))
-            mon_clamp_steps += int(bool(info.get("shield_monitor_clamped", False)))
+            step_callback(trial_index, int(seed), action, info)
+        ik_proj_steps += int(bool(info.get("shield_ik_projected", False)))
+        mon_clamp_steps += int(bool(info.get("shield_monitor_clamped", False)))
 
-            if empty_grip_disp_m is not None and not injected and not info.get("has_lifted", False):
-                q_m = environment.get_q_meas()
-                tcp_m = environment.shield.fk_tcp(q_m)
-                if (
-                    bool(info.get("is_latched", False))
-                    and tcp_m[2] <= -0.0048495945 + 0.055
-                    and not bool(info.get("both_jaws", False))
-                    and q_m[5] >= 0.30
-                ):
-                    injected = environment.inject_cube_displacement(float(empty_grip_disp_m), rng=inj_rng)
+        if empty_grip_disp_m is not None and not injected and not info.get("has_lifted", False):
+            q_m = environment.get_q_meas()
+            tcp_m = environment.shield.fk_tcp(q_m)
+            if (
+                bool(info.get("is_latched", False))
+                and tcp_m[2] <= _INJECT_Z_MAX
+                and not bool(info.get("both_jaws", False))
+                and q_m[5] >= _INJECT_GRIP_MIN
+            ):
+                injected = environment.inject_cube_displacement(float(empty_grip_disp_m), rng=inj_rng)
 
-        n_d = len(sq_diffs)
-        rms_da = math.sqrt(sum(sq_diffs) / (6 * n_d)) if n_d > 0 else 0.0
-        col = bool(
-            info.get("episode_collision", False)
-            or info.get("episode_robot_floor", False)
-            or info.get("episode_monitor_hit", False)
-        )
-        rows.append(
-            {
-                "mode": mode_name,
-                "seed": int(seed),
-                "spawn_x": float(info["spawn_xy"][0]),
-                "spawn_y": float(info["spawn_xy"][1]),
-                "is_success": bool(info.get("is_success", False)),
-                "is_success_rule": bool(info.get("is_success_rule", False)),
-                "failure_reason": str(info.get("failure_reason", "")),
-                "collision": col,
-                "robot_floor": bool(info.get("episode_robot_floor", False)),
-                "monitor_hit": bool(info.get("episode_monitor_hit", False)),
-                "steps": int(steps),
-                "elapsed_time_s": float(info.get("elapsed_time_s", steps * 0.10)),
-                "margin_mm": float(info.get("margin_mm", -999.0)),
-                "yaw_dev_deg": _square_yaw_dev_deg(float(info.get("final_yaw_deg", 45.0))),
-                "min_monitor_clear_mm": float(info.get("min_monitor_clear_mm", 999.0)),
-                "max_stage_reached": int(info.get("max_stage_reached", 0)),
-                "reached_grasp": bool(info.get("reached_grasp", False)),
-                "reached_lift": bool(info.get("reached_lift", False)),
-                "reached_place": bool(info.get("reached_place", False)),
-                "reached_release": bool(info.get("reached_release", False)),
-                "ik_projected_rate": float(ik_proj_steps / max(1, steps)),
-                "monitor_clamped_steps": int(mon_clamp_steps),
-                "rms_da": float(rms_da),
-                "total_reward": float(total_reward),
-                "empty_grip_injected": bool(injected),
-            }
-        )
-        if episode_callback is not None:
-            episode_callback(rows[-1])
+    n_d = len(sq_diffs)
+    rms_da = math.sqrt(sum(sq_diffs) / (6 * n_d)) if n_d > 0 else 0.0
+    col = bool(
+        info.get("episode_collision", False)
+        or info.get("episode_robot_floor", False)
+        or info.get("episode_monitor_hit", False)
+    )
+    return {
+        "mode": mode_name,
+        "seed": int(seed),
+        "spawn_x": float(info["spawn_xy"][0]),
+        "spawn_y": float(info["spawn_xy"][1]),
+        "is_success": bool(info.get("is_success", False)),
+        "is_success_rule": bool(info.get("is_success_rule", False)),
+        "failure_reason": str(info.get("failure_reason", "")),
+        "collision": col,
+        "robot_floor": bool(info.get("episode_robot_floor", False)),
+        "monitor_hit": bool(info.get("episode_monitor_hit", False)),
+        "steps": int(steps),
+        "elapsed_time_s": float(info.get("elapsed_time_s", steps * 0.10)),
+        "margin_mm": float(info.get("margin_mm", -999.0)),
+        "yaw_dev_deg": _square_yaw_dev_deg(float(info.get("final_yaw_deg", 45.0))),
+        "min_monitor_clear_mm": float(info.get("min_monitor_clear_mm", 999.0)),
+        "max_stage_reached": int(info.get("max_stage_reached", 0)),
+        "reached_grasp": bool(info.get("reached_grasp", False)),
+        "reached_lift": bool(info.get("reached_lift", False)),
+        "reached_place": bool(info.get("reached_place", False)),
+        "reached_release": bool(info.get("reached_release", False)),
+        "ik_projected_rate": float(ik_proj_steps / max(1, steps)),
+        "monitor_clamped_steps": int(mon_clamp_steps),
+        "rms_da": float(rms_da),
+        "total_reward": float(total_reward),
+        "empty_grip_injected": bool(injected),
+        "max_abs_dq_cmd": float(max_abs_dq_cmd),
+    }
 
+
+def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     n = max(1, len(rows))
     succ = [r for r in rows if r["is_success"]]
     valid = [r for r in rows if r["margin_mm"] > -50.0]
-    summary = {
+    return {
         "mode": mode_name,
         "episodes": len(rows),
         "successes": len(succ),
@@ -209,7 +234,228 @@ def evaluate_policy_on_seeds(
         "mean_rms_da": float(np.mean([r["rms_da"] for r in rows])),
         "mean_total_reward": float(np.mean([r["total_reward"] for r in rows])),
     }
-    return summary, rows
+
+
+# ============================================================================ worker pool
+_WORKER_STATE: Dict[str, Any] = {}
+
+
+def _limit_worker_threads() -> None:
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[var] = "1"
+    try:
+        import torch
+
+        torch.set_num_threads(1)
+    except Exception:  # noqa: BLE001 - torch is optional for ZeroAction-only workers
+        pass
+
+
+def _eval_worker_init(
+    config_path: Optional[str], eval_mode: bool, allow_official_seeds: bool, obs_mode: str
+) -> None:
+    """Worker initializer: 1 BLAS/torch thread + ONE env per worker process."""
+    _limit_worker_threads()
+    _WORKER_STATE.clear()
+    _WORKER_STATE["env"] = PureRLPickPlace10HzEnv(
+        config_path=config_path,
+        eval_mode=bool(eval_mode),
+        allow_official_seeds=bool(allow_official_seeds),
+        obs_mode=str(obs_mode),
+    )
+    _WORKER_STATE["model_key"] = None
+    _WORKER_STATE["model"] = None
+    _WORKER_STATE["loads"] = 0
+
+
+def policy_cache_key(policy_path: Path | str) -> Tuple[str, int, int]:
+    """``(resolved path, st_mtime_ns, st_size)``: workers reload only when this changes."""
+    path = Path(policy_path).resolve()
+    st = path.stat()
+    return (str(path), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _worker_model(policy_path: Optional[str]) -> Any:
+    if policy_path is None:
+        return None
+    key = policy_cache_key(policy_path)
+    if _WORKER_STATE.get("model_key") != key:
+        _WORKER_STATE["model"] = None
+        _WORKER_STATE["model"] = load_policy_cpu(key[0], _WORKER_STATE["env"])
+        _WORKER_STATE["model_key"] = key
+        _WORKER_STATE["loads"] = int(_WORKER_STATE.get("loads", 0)) + 1
+    return _WORKER_STATE["model"]
+
+
+def _eval_single_seed(task: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """Run ONE deterministic episode in a worker; returns ``(seed_index, row)``."""
+    env: PureRLPickPlace10HzEnv = _WORKER_STATE["env"]
+    model = _worker_model(task.get("policy_path"))
+    env.set_dr_config(DRConfig.from_any(task["dr_config"]))
+    row = _run_episode(
+        model=model,
+        environment=env,
+        trial_index=int(task["seed_index"]),
+        seed=int(task["seed"]),
+        mode_name=str(task["mode_name"]),
+        empty_grip_disp_m=task.get("empty_grip_disp_m"),
+    )
+    return int(task["seed_index"]), row
+
+
+def _worker_load_count(_: int = 0) -> int:
+    return int(_WORKER_STATE.get("loads", 0))
+
+
+class EvalWorkerPool:
+    """Reusable ``spawn``-context process pool for deterministic evaluation episodes.
+
+    Never uses ``fork`` (MuJoCo / PyTorch / CUDA deadlocks). The executor is created lazily on the
+    first evaluation, and workers are spawned on demand, so an unused pool costs nothing.
+    """
+
+    def __init__(
+        self,
+        n_workers: int,
+        config_path: Optional[str | Path] = None,
+        eval_mode: bool = True,
+        allow_official_seeds: bool = False,
+        obs_mode: str = "actor_66d",
+    ) -> None:
+        if obs_mode not in OBS_MODES:
+            raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
+        self.n_workers = max(1, int(n_workers))
+        self.config_path = None if config_path is None else str(Path(config_path).resolve())
+        self.eval_mode = bool(eval_mode)
+        self.allow_official_seeds = bool(allow_official_seeds)
+        self.obs_mode = str(obs_mode)
+        self._executor: Optional[ProcessPoolExecutor] = None
+
+    def _ensure_executor(self) -> ProcessPoolExecutor:
+        if self._executor is None:
+            self._executor = ProcessPoolExecutor(
+                max_workers=self.n_workers,
+                mp_context=mp.get_context("spawn"),
+                initializer=_eval_worker_init,
+                initargs=(self.config_path, self.eval_mode, self.allow_official_seeds, self.obs_mode),
+            )
+        return self._executor
+
+    def run_tasks(self, tasks: Sequence[Dict[str, Any]]) -> List[Tuple[int, Dict[str, Any]]]:
+        """Submit tasks and return ``(seed_index, row)`` pairs sorted by ``seed_index``."""
+        executor = self._ensure_executor()
+        futures = [executor.submit(_eval_single_seed, dict(t)) for t in tasks]
+        results = [f.result() for f in futures]
+        results.sort(key=lambda item: item[0])
+        return results
+
+    def close(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None
+
+    def __enter__(self) -> "EvalWorkerPool":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+# ============================================================================ public API
+def evaluate_policy_on_seeds(
+    *,
+    model: Any,
+    environment: PureRLPickPlace10HzEnv,
+    seeds: Sequence[int],
+    mode_name: str,
+    dr_config: DRConfig,
+    empty_grip_disp_m: Optional[float] = None,
+    step_callback: Optional[Callable[[int, int, Optional[np.ndarray], Dict[str, Any]], None]] = None,
+    episode_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    eval_workers: int = 1,
+    policy_path: Optional[Path | str] = None,
+    eval_pool: Optional[EvalWorkerPool] = None,
+    obs_mode: str = "actor_66d",
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Run deterministic episodes on ``seeds`` (100% ``ready`` start) and return ``(summary, rows)``.
+
+    ``step_callback(trial_index, seed, action_or_None, info)`` is called after reset (action None)
+    and after every step (used by the MP4 recorder); ``episode_callback(row)`` after each episode.
+
+    Parallel path (``eval_pool`` given or ``eval_workers > 1``): every seed runs in a worker that
+    loads the policy from ``policy_path`` (``model is None`` -> ZeroAction). Results are sorted by
+    seed index, so ``(summary, rows)`` are bit-identical to ``eval_workers=1``. The sequential path
+    is used whenever callbacks are given, ``model`` is a plain Python callable, an in-memory model
+    has no ``policy_path``, there is at most one seed, or no pool / ``eval_workers <= 1``.
+    """
+    environment.set_dr_config(dr_config)
+    seeds = [int(s) for s in seeds]
+    is_custom_callable = model is not None and callable(model) and not hasattr(model, "predict")
+    sequential = (
+        step_callback is not None
+        or episode_callback is not None
+        or is_custom_callable
+        or (eval_pool is None and int(eval_workers) <= 1)
+        or len(seeds) <= 1
+        or (model is not None and policy_path is None)
+        or getattr(environment, "fixed_latency_ms", None) is not None
+        or getattr(environment, "fixed_vel_scale", None) is not None
+    )
+
+    rows: List[Dict[str, Any]] = []
+    if sequential:
+        for trial_index, seed in enumerate(seeds):
+            rows.append(
+                _run_episode(
+                    model=model,
+                    environment=environment,
+                    trial_index=trial_index,
+                    seed=seed,
+                    mode_name=mode_name,
+                    empty_grip_disp_m=empty_grip_disp_m,
+                    step_callback=step_callback,
+                )
+            )
+            if episode_callback is not None:
+                episode_callback(rows[-1])
+        return _summarize(mode_name, rows), rows
+
+    env_obs_mode = str(getattr(environment, "obs_mode", obs_mode))
+    if obs_mode != "actor_66d" and obs_mode != env_obs_mode:
+        raise ValueError(f"obs_mode={obs_mode!r} does not match environment.obs_mode={env_obs_mode!r}")
+    pool = eval_pool
+    owns_pool = pool is None
+    if pool is None:
+        pool = EvalWorkerPool(
+            n_workers=min(int(eval_workers), len(seeds)),
+            config_path=getattr(environment, "config_path", None),
+            eval_mode=True,
+            allow_official_seeds=bool(getattr(environment, "allow_official_seeds", False)),
+            obs_mode=env_obs_mode,
+        )
+    elif pool.obs_mode != env_obs_mode:
+        raise ValueError(f"eval_pool.obs_mode={pool.obs_mode!r} != environment.obs_mode={env_obs_mode!r}")
+
+    path_str = None if model is None else str(Path(policy_path).resolve())  # type: ignore[arg-type]
+    dr_dict = DRConfig.from_any(dr_config).to_dict()
+    tasks = [
+        {
+            "seed_index": i,
+            "seed": seed,
+            "mode_name": mode_name,
+            "dr_config": dr_dict,
+            "empty_grip_disp_m": None if empty_grip_disp_m is None else float(empty_grip_disp_m),
+            "policy_path": path_str,
+        }
+        for i, seed in enumerate(seeds)
+    ]
+    try:
+        results = pool.run_tasks(tasks)
+    finally:
+        if owns_pool:
+            pool.close()
+    rows = [row for _, row in sorted(results, key=lambda item: item[0])]
+    return _summarize(mode_name, rows), rows
 
 
 def print_summary(summaries: Dict[str, Dict[str, Any]]) -> None:
@@ -305,12 +551,25 @@ def main() -> int:
     parser.add_argument("--official-seeds", action="store_true", help="Unlock sealed Seed 0..9 (final eval only)")
     parser.add_argument("--gates", default=None, help="Comma-separated gates to run, e.g. 0,1,2,3,4 (5 needs --official-seeds)")
     parser.add_argument("--record-mp4", default=None, help="Record evaluated episodes to this MP4 (1.0x, HUD)")
+    parser.add_argument(
+        "--eval-workers",
+        type=int,
+        default=None,
+        help="Parallel spawn-context evaluation workers (default: config evaluation.eval_workers; 1 = sequential)",
+    )
+    parser.add_argument(
+        "--obs-mode",
+        choices=OBS_MODES,
+        default="actor_66d",
+        help="actor_66d (deployable) or privileged (91D teacher; DEV-seed standalone eval only)",
+    )
     args = parser.parse_args()
 
-    torch.set_num_threads(1)
-    cfg = load_config()
-    policy_path = resolve_policy_path(args.run, args.policy, args.model)
-    run_directory = policy_path.parent if args.policy else resolve_run_directory(args.run)
+    # Teacher isolation: a privileged 91D teacher never touches Gate 0..5 or the sealed seeds.
+    if args.obs_mode == "privileged" and (args.official_seeds or args.gates):
+        parser.error("--obs-mode privileged is a teacher-only DEV evaluation: --official-seeds/--gates are forbidden")
+    if args.eval_workers is not None and args.eval_workers <= 0:
+        parser.error("--eval-workers must be positive")
 
     gate_set: set[int] = set()
     if args.gates:
@@ -322,6 +581,14 @@ def main() -> int:
         if args.official_seeds and gate_set - {5}:
             parser.error("--official-seeds may only be combined with Gate 5")
 
+    torch.set_num_threads(1)
+    cfg = load_config()
+    eval_workers = int(
+        args.eval_workers if args.eval_workers is not None else cfg.get("evaluation", {}).get("eval_workers", 1)
+    )
+    policy_path = resolve_policy_path(args.run, args.policy, args.model)
+    run_directory = policy_path.parent if args.policy else resolve_run_directory(args.run)
+
     if args.official_seeds:
         seeds = list(OFFICIAL_SEEDS)
     else:
@@ -331,8 +598,12 @@ def main() -> int:
             seeds = seeds[: int(args.episodes)]
         assert all(s >= 100 for s in seeds), "Official Seed 0..9 require --official-seeds"
 
-    environment = PureRLPickPlace10HzEnv(eval_mode=True, allow_official_seeds=bool(args.official_seeds))
+    env_kwargs: Dict[str, Any] = {"eval_mode": True, "allow_official_seeds": bool(args.official_seeds)}
+    if args.obs_mode != "actor_66d":
+        env_kwargs["obs_mode"] = args.obs_mode
+    environment = PureRLPickPlace10HzEnv(**env_kwargs)
     recorder: Optional[SubmissionRecorder] = None
+    pool: Optional[EvalWorkerPool] = None
     gate_results: List[Any] = []
     try:
         model = load_policy_cpu(policy_path, environment)
@@ -349,25 +620,49 @@ def main() -> int:
             {"step_callback": recorder.on_step, "episode_callback": recorder.on_episode} if recorder else {}
         )
 
+        # One shared lazily-started pool for every evaluation of this command (no MP4 recording).
+        par_kwargs: Dict[str, Any] = {}
+        if eval_workers > 1 and recorder is None and len(seeds) > 1:
+            pool = EvalWorkerPool(
+                n_workers=min(eval_workers, len(seeds)),
+                config_path=None,
+                eval_mode=True,
+                allow_official_seeds=bool(args.official_seeds),
+                obs_mode=args.obs_mode,
+            )
+            par_kwargs = {"eval_workers": eval_workers, "eval_pool": pool, "policy_path": policy_path}
+        eval_fn: Callable[..., Any] = (
+            functools.partial(evaluate_policy_on_seeds, **par_kwargs) if par_kwargs else evaluate_policy_on_seeds
+        )
+
         if run_dev_gates:
             clean_summary: Optional[Dict[str, Any]] = None
             if 0 in gate_set:
-                gate_results.append(G.gate0_authenticity(environment, seeds, evaluate_policy_on_seeds))
+                gate_results.append(
+                    G.gate0_authenticity(
+                        environment,
+                        seeds,
+                        eval_fn,
+                        eval_workers=eval_workers if par_kwargs else 1,
+                        eval_pool=pool,
+                    )
+                )
             if 1 in gate_set:
                 gate_results.append(G.gate1_portability(policy_path, environment))
             if 2 in gate_set:
-                g2, s2, r2 = G.gate2_performance(model, environment, seeds, evaluate_policy_on_seeds)
+                g2, s2, r2 = G.gate2_performance(model, environment, seeds, eval_fn)
                 gate_results.append(g2)
                 summaries.update(s2)
                 all_rows.extend(r2)
                 clean_summary = s2["clean"]
             if 3 in gate_set:
-                g3, s3, r3 = G.gate3_recovery(model, environment, evaluate_policy_on_seeds)
+                g3, s3, r3 = G.gate3_recovery(model, environment, eval_fn)
                 gate_results.append(g3)
                 summaries["gate3_recovery"] = s3
                 all_rows.extend(r3)
             if 4 in gate_set:
-                g4, s4, r4 = G.gate4_loopback(model, environment, seeds, evaluate_policy_on_seeds, clean_summary)
+                # EGL loopback stays strictly sequential inside gate4; only Rigid-q5 uses the pool.
+                g4, s4, r4 = G.gate4_loopback(model, environment, seeds, eval_fn, clean_summary)
                 gate_results.append(g4)
                 summaries.update(s4)
                 all_rows.extend(r4)
@@ -388,7 +683,7 @@ def main() -> int:
             }
             chosen = [("official_clean", DRConfig.clean())] if args.official_seeds else mode_map[args.mode]
             for mname, drc in chosen:
-                sm, rm = evaluate_policy_on_seeds(
+                sm, rm = eval_fn(
                     model=model, environment=environment, seeds=seeds, mode_name=mname, dr_config=drc, **rec_kwargs
                 )
                 summaries[mname] = sm
@@ -396,10 +691,15 @@ def main() -> int:
             if args.official_seeds:
                 gate_results.append(G.gate5_official(summaries["official_clean"], all_rows))
 
-        print(f"Policy: {policy_path}")
+        print(f"Policy: {policy_path}" + (f" | obs_mode={args.obs_mode}" if args.obs_mode != "actor_66d" else ""))
         print_summary(summaries)
         G.print_gate_report(gate_results)
-        out_subdir = "evaluation_official" if args.official_seeds else "evaluation_final"
+        if args.official_seeds:
+            out_subdir = "evaluation_official"
+        elif args.obs_mode == "privileged":
+            out_subdir = "evaluation_teacher"
+        else:
+            out_subdir = "evaluation_final"
         write_evaluation(
             summaries,
             all_rows,
@@ -407,6 +707,8 @@ def main() -> int:
             gates=[g.to_dict() for g in gate_results] if gate_results else None,
         )
     finally:
+        if pool is not None:
+            pool.close()
         if recorder is not None:
             recorder.close()
         environment.close()

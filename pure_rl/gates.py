@@ -7,14 +7,18 @@ measured on this machine (e.g. CPU/GPU comparison without CUDA) — it never cou
 
 from __future__ import annotations
 
+import functools
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 
 import numpy as np
 
 from .env import DRConfig, PureRLPickPlace10HzEnv
 from .observation import OBSERVATION_SIZE
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .evaluate import EvalWorkerPool
 
 GATE3_SEEDS: list[int] = [100, 103, 106, 109, 112, 115, 118, 121, 124]
 GATE3_DISP_M = 0.015
@@ -81,24 +85,63 @@ def _need(n: int, frac: float) -> int:
     return int(np.ceil(frac * n - 1e-9))
 
 
+def _parallel_kwargs(
+    eval_workers: int = 1,
+    eval_pool: Optional["EvalWorkerPool"] = None,
+    policy_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Extra ``evaluate(...)`` kwargs for parallel evaluation; ``{}`` keeps the legacy call exactly."""
+    if eval_pool is None and int(eval_workers) <= 1:
+        return {}
+    out: dict[str, Any] = {"eval_workers": int(eval_workers), "eval_pool": eval_pool}
+    if policy_path is not None:
+        out["policy_path"] = policy_path
+    return out
+
+
 # ============================================================================= Gate 0
-def gate0_authenticity(environment: PureRLPickPlace10HzEnv, seeds: Sequence[int], evaluate: EvalFn) -> GateResult:
-    """ZeroAction & RandomAction must both score 0 %; ZeroAction keeps q_cmd fixed for 300 steps."""
+def gate0_authenticity(
+    environment: PureRLPickPlace10HzEnv,
+    seeds: Sequence[int],
+    evaluate: EvalFn,
+    *,
+    eval_workers: int = 1,
+    eval_pool: Optional["EvalWorkerPool"] = None,
+) -> GateResult:
+    """ZeroAction & RandomAction must both score 0 %; ZeroAction keeps q_cmd fixed for 300 steps.
+
+    ZeroAction (``model=None``) may run in parallel workers; RandomAction uses ONE shared RNG
+    stream across seeds and therefore always runs sequentially (custom callable fallback).
+    """
     g = GateResult(0, "RL authenticity (ZeroAction / RandomAction)")
     environment.set_dr_config(DRConfig.clean())
 
+    par = _parallel_kwargs(eval_workers, eval_pool)
     zero_success = 0
     max_dq = 0.0
-    for seed in seeds:
-        environment.reset(seed=int(seed), options={"reset_stage": "ready"})
-        q0 = environment.cmd_state.q_cmd.copy()
-        done = False
-        info: dict[str, Any] = {}
-        while not done:
-            _, _, term, trunc, info = environment.step(np.zeros(6, dtype=np.float32))
-            max_dq = max(max_dq, float(np.max(np.abs(environment.cmd_state.q_cmd - q0))))
-            done = bool(term or trunc)
-        zero_success += int(bool(info.get("is_success", False)))
+    if par:
+        s_zero, r_zero = evaluate(
+            model=None,
+            environment=environment,
+            seeds=seeds,
+            mode_name="gate0_zero",
+            dr_config=DRConfig.clean(),
+            **par,
+        )
+        zero_success = int(s_zero["successes"])
+        # A row without the measurement must never count as a pass.
+        max_dq = max((float(r.get("max_abs_dq_cmd", np.inf)) for r in r_zero), default=0.0)
+    else:
+        for seed in seeds:
+            environment.reset(seed=int(seed), options={"reset_stage": "ready"})
+            q0 = environment.cmd_state.q_cmd.copy()
+            done = False
+            info: dict[str, Any] = {}
+            while not done:
+                _, _, term, trunc, info = environment.step(np.zeros(6, dtype=np.float32))
+                max_dq = max(max_dq, float(np.max(np.abs(environment.cmd_state.q_cmd - q0))))
+                done = bool(term or trunc)
+            zero_success += int(bool(info.get("is_success", False)))
     n = len(seeds)
     g.add("ZeroAction success", _rate(zero_success, n), "0/N", zero_success == 0)
     g.add("ZeroAction max|dq_cmd| (300 steps)", f"{max_dq:.2e}", "< 1e-9", max_dq < 1e-9)
@@ -171,17 +214,25 @@ def gate1_portability(policy_path: Path, environment: PureRLPickPlace10HzEnv, se
 
 # ============================================================================= Gate 2
 def gate2_performance(
-    model: Any, environment: PureRLPickPlace10HzEnv, seeds: Sequence[int], evaluate: EvalFn
+    model: Any,
+    environment: PureRLPickPlace10HzEnv,
+    seeds: Sequence[int],
+    evaluate: EvalFn,
+    *,
+    eval_workers: int = 1,
+    eval_pool: Optional["EvalWorkerPool"] = None,
+    policy_path: Optional[Path | str] = None,
 ) -> tuple[GateResult, dict[str, dict[str, Any]], list[dict[str, Any]]]:
     g = GateResult(2, "Development performance (Clean / Std-Stress / Hard-Stress)")
     summaries: dict[str, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
+    par = _parallel_kwargs(eval_workers, eval_pool, policy_path)
     for mode, drc, frac in (
         ("clean", DRConfig.clean(), CLEAN_FRAC),
         ("std_stress", DRConfig.eval_standard_stress(), STD_FRAC),
         ("hard_stress", DRConfig.eval_hard_stress(), HARD_FRAC),
     ):
-        s, r = evaluate(model=model, environment=environment, seeds=seeds, mode_name=mode, dr_config=drc)
+        s, r = evaluate(model=model, environment=environment, seeds=seeds, mode_name=mode, dr_config=drc, **par)
         summaries[mode] = s
         rows.extend(r)
         n = int(s["episodes"])
@@ -197,7 +248,13 @@ def gate2_performance(
 
 # ============================================================================= Gate 3
 def gate3_recovery(
-    model: Any, environment: PureRLPickPlace10HzEnv, evaluate: EvalFn
+    model: Any,
+    environment: PureRLPickPlace10HzEnv,
+    evaluate: EvalFn,
+    *,
+    eval_workers: int = 1,
+    eval_pool: Optional["EvalWorkerPool"] = None,
+    policy_path: Optional[Path | str] = None,
 ) -> tuple[GateResult, dict[str, Any], list[dict[str, Any]]]:
     """Cube is displaced 15 mm after latching during the descent; no scripted retry exists."""
     g = GateResult(3, "Autonomous recovery (15 mm displacement after latch)")
@@ -208,6 +265,7 @@ def gate3_recovery(
         mode_name="gate3_recovery",
         dr_config=DRConfig.clean(),
         empty_grip_disp_m=GATE3_DISP_M,
+        **_parallel_kwargs(eval_workers, eval_pool, policy_path),
     )
     n = len(rows)
     k = int(s["successes"])
@@ -230,11 +288,21 @@ def gate4_loopback(
     evaluate: EvalFn,
     clean_summary: Optional[dict[str, Any]] = None,
     log: Callable[[str], None] = print,
+    *,
+    eval_workers: int = 1,
+    eval_pool: Optional["EvalWorkerPool"] = None,
+    policy_path: Optional[Path | str] = None,
 ) -> tuple[GateResult, dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """① EGL loopback (vision + latency 50/80 ms + vel_scale 0.7) ② rigid-stop q5 sensitivity."""
+    """① EGL loopback (vision + latency 50/80 ms + vel_scale 0.7) ② rigid-stop q5 sensitivity.
+
+    ① ALWAYS runs strictly sequentially in this process (one EGL context; multi-process NVIDIA
+    EGL contexts contend). Only ② (Clean fallback + Rigid-q5, plain env episodes) may use
+    ``eval_pool`` / ``eval_workers``.
+    """
     from .real_controller import PureRLControllerConfig, PureRLLoopbackBackend, PureRLRealController
 
     g = GateResult(4, "Real loopback & rigid-stop sensitivity")
+    par = _parallel_kwargs(eval_workers, eval_pool, policy_path)
     summaries: dict[str, dict[str, Any]] = {}
     all_rows: list[dict[str, Any]] = []
     n = len(seeds)
@@ -297,13 +365,23 @@ def gate4_loopback(
     # ② rigid-stop simulation inside the env: both_jaws -> q_obs[5] = max(q_meas[5], 0.13)
     if clean_summary is None:
         clean_summary, clean_rows = evaluate(
-            model=policy_model, environment=environment, seeds=seeds, mode_name="clean", dr_config=DRConfig.clean()
+            model=policy_model,
+            environment=environment,
+            seeds=seeds,
+            mode_name="clean",
+            dr_config=DRConfig.clean(),
+            **par,
         )
         summaries["clean"] = clean_summary
         all_rows.extend(clean_rows)
     rigid_cfg = DRConfig(enabled=True, rigid_q5_fixed_rad=GATE4_RIGID_Q5_RAD)
     s_rigid, r_rigid = evaluate(
-        model=policy_model, environment=environment, seeds=seeds, mode_name="gate4_rigid_q5", dr_config=rigid_cfg
+        model=policy_model,
+        environment=environment,
+        seeds=seeds,
+        mode_name="gate4_rigid_q5",
+        dr_config=rigid_cfg,
+        **par,
     )
     all_rows.extend(r_rigid)
     summaries["gate4_rigid_q5"] = s_rigid
@@ -331,6 +409,145 @@ def gate5_official(summary: dict[str, Any], rows: Sequence[dict[str, Any]]) -> G
     g.add("all within 30 s", f"{over_time} over", "0", over_time == 0)
     g.add("collision", _rate(col, n), "0/10", col == 0)
     return g
+
+
+# ============================================================================= runners
+def _default_evaluate() -> EvalFn:
+    from .evaluate import evaluate_policy_on_seeds
+
+    return evaluate_policy_on_seeds
+
+
+def run_gate0(
+    environment: PureRLPickPlace10HzEnv,
+    seeds: Sequence[int],
+    evaluate: Optional[EvalFn] = None,
+    *,
+    eval_workers: int = 1,
+    eval_pool: Optional["EvalWorkerPool"] = None,
+) -> GateResult:
+    return gate0_authenticity(
+        environment, seeds, evaluate or _default_evaluate(), eval_workers=eval_workers, eval_pool=eval_pool
+    )
+
+
+def run_gate2(
+    model: Any,
+    environment: PureRLPickPlace10HzEnv,
+    seeds: Sequence[int],
+    evaluate: Optional[EvalFn] = None,
+    *,
+    eval_workers: int = 1,
+    eval_pool: Optional["EvalWorkerPool"] = None,
+    policy_path: Optional[Path | str] = None,
+) -> tuple[GateResult, dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    return gate2_performance(
+        model,
+        environment,
+        seeds,
+        evaluate or _default_evaluate(),
+        eval_workers=eval_workers,
+        eval_pool=eval_pool,
+        policy_path=policy_path,
+    )
+
+
+def run_gate3(
+    model: Any,
+    environment: PureRLPickPlace10HzEnv,
+    evaluate: Optional[EvalFn] = None,
+    *,
+    eval_workers: int = 1,
+    eval_pool: Optional["EvalWorkerPool"] = None,
+    policy_path: Optional[Path | str] = None,
+) -> tuple[GateResult, dict[str, Any], list[dict[str, Any]]]:
+    return gate3_recovery(
+        model,
+        environment,
+        evaluate or _default_evaluate(),
+        eval_workers=eval_workers,
+        eval_pool=eval_pool,
+        policy_path=policy_path,
+    )
+
+
+def run_gate4(
+    model: Any,
+    environment: PureRLPickPlace10HzEnv,
+    seeds: Sequence[int],
+    evaluate: Optional[EvalFn] = None,
+    clean_summary: Optional[dict[str, Any]] = None,
+    log: Callable[[str], None] = print,
+    *,
+    eval_workers: int = 1,
+    eval_pool: Optional["EvalWorkerPool"] = None,
+    policy_path: Optional[Path | str] = None,
+) -> tuple[GateResult, dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    return gate4_loopback(
+        model,
+        environment,
+        seeds,
+        evaluate or _default_evaluate(),
+        clean_summary,
+        log,
+        eval_workers=eval_workers,
+        eval_pool=eval_pool,
+        policy_path=policy_path,
+    )
+
+
+def run_gates(
+    gate_set: Iterable[int],
+    *,
+    model: Any,
+    policy_path: Path | str,
+    environment: PureRLPickPlace10HzEnv,
+    seeds: Sequence[int],
+    evaluate: Optional[EvalFn] = None,
+    eval_workers: int = 1,
+    eval_pool: Optional["EvalWorkerPool"] = None,
+    log: Callable[[str], None] = print,
+) -> tuple[list[GateResult], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Run DEV Gates 0..4 (Gate 5 is only ever run by the ``--official-seeds`` CLI path).
+
+    Parallel settings are bound into ``evaluate`` with ``functools.partial`` so any evaluator with
+    the plain ``evaluate(model=..., environment=..., seeds=..., mode_name=..., dr_config=...)``
+    signature keeps working. Gate 4's EGL loopback always stays sequential.
+    """
+    gates_wanted = {int(x) for x in gate_set}
+    if 5 in gates_wanted:
+        raise ValueError("run_gates covers DEV Gates 0..4 only; Gate 5 (sealed Seed 0..9) is CLI-only")
+    if any(int(s) < 100 for s in seeds):
+        raise ValueError("DEV gates must use DEV seeds (>= 100); Seed 0..9 stay sealed")
+    base_eval = evaluate or _default_evaluate()
+    par = _parallel_kwargs(eval_workers, eval_pool, policy_path)
+    ev: EvalFn = functools.partial(base_eval, **par) if par else base_eval
+
+    results: list[GateResult] = []
+    summaries: dict[str, dict[str, Any]] = {}
+    rows: list[dict[str, Any]] = []
+    clean_summary: Optional[dict[str, Any]] = None
+    if 0 in gates_wanted:
+        results.append(gate0_authenticity(environment, seeds, ev, eval_workers=eval_workers, eval_pool=eval_pool))
+    if 1 in gates_wanted:
+        results.append(gate1_portability(Path(policy_path), environment))
+    if 2 in gates_wanted:
+        g2, s2, r2 = gate2_performance(model, environment, seeds, ev)
+        results.append(g2)
+        summaries.update(s2)
+        rows.extend(r2)
+        clean_summary = s2.get("clean")
+    if 3 in gates_wanted:
+        g3, s3, r3 = gate3_recovery(model, environment, ev)
+        results.append(g3)
+        summaries["gate3_recovery"] = s3
+        rows.extend(r3)
+    if 4 in gates_wanted:
+        g4, s4, r4 = gate4_loopback(model, environment, seeds, ev, clean_summary, log)
+        results.append(g4)
+        summaries.update(s4)
+        rows.extend(r4)
+    return results, summaries, rows
 
 
 # ============================================================================= report

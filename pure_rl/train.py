@@ -12,6 +12,15 @@ Phase 2 training additions (all callbacks only; the saved artifact stays a plain
   ``set_curriculum_override`` to every vectorized env on each level/sub-step advance.
 - Every periodic trigger uses ``num_timesteps - last >= interval`` (``num_timesteps`` advances
   by ``n_envs`` per callback call, so ``% interval == 0`` would silently skip triggers).
+
+Phase 2B additions (still ZERO custom SAC / policy subclasses):
+- Persistent spawn-context ``EvalWorkerPool`` for ``[VAL]`` (Clean + Std-Stress in parallel).
+- n_envs 48 / gradient_steps 24 / batch 1024 defaults; ``--n-envs`` auto-scales gradient steps
+  to ``round(0.75 * n_envs)``.
+- Resume anti-critic-shock: ``--warmup-policy-steps`` (replay buffer pre-filled with the resumed
+  policy's own stochastic transitions, ``learning_starts = 0``) and ``--actor-freeze-steps``
+  (``ActorFreezeCallback``: critic-only updates for the first F timesteps).
+- ``--obs-mode privileged``: 91D teacher (``pure_rl_6dof_10hz_obs91_teacher_v1``, never deployable).
 """
 
 from __future__ import annotations
@@ -34,6 +43,7 @@ from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 import yaml
+from stable_baselines3.common.callbacks import BaseCallback
 
 from . import PROJECT_ROOT
 from .curriculum import N_LEVELS, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
@@ -44,7 +54,8 @@ from .env import (
     compute_curriculum_schedule,
     load_config,
 )
-from .evaluate import evaluate_policy_on_seeds
+from .evaluate import EvalWorkerPool, evaluate_policy_on_seeds
+from .observation import OBS_MODES, TEACHER_ENV_VERSION
 
 
 def _format_seconds(seconds: float) -> str:
@@ -73,23 +84,153 @@ def _compute_validation_score(c: Dict[str, Any], s: Dict[str, Any]) -> tuple[flo
 
 
 def resolve_gradient_steps(
-    cli_gradient_steps: Optional[int], cli_n_envs: Optional[int], n_envs: int, config_gradient_steps: int
+    n_envs: int,
+    cli_n_envs: Optional[int],
+    cli_gradient_steps: Optional[int],
+    cfg_gradient_steps: int,
 ) -> int:
-    """Explicit ``--gradient-steps`` wins; else ``--n-envs`` given -> UTD 1.0 (= n_envs); else config."""
+    """Gradient steps per vec-env step.
+
+    1. explicit ``--gradient-steps`` wins;
+    2. else ``--n-envs`` given -> ``1`` if ``n_envs == 1`` else ``max(1, round(0.75 * n_envs))``;
+    3. else the config value (24 for the default ``n_envs = 48``).
+    """
     if cli_gradient_steps is not None:
         return int(cli_gradient_steps)
     if cli_n_envs is not None:
-        return max(1, int(n_envs))
-    return int(config_gradient_steps)
+        n = int(n_envs)
+        if n == 1:
+            return 1
+        return max(1, int(round(0.75 * n)))
+    return int(cfg_gradient_steps)
 
 
-def _make_worker(config_path: str | None, seed_offset: int, curriculum_enabled: bool) -> Callable[[], PureRLPickPlace10HzEnv]:
+class ActorFreezeCallback(BaseCallback):
+    """Critic-only updates for the first ``freeze_steps`` timesteps of ``learn()`` (anti critic-shock).
+
+    No custom SAC / policy subclass. At training start the actor parameters get
+    ``requires_grad = False``, the actor optimizer's ``lr`` is set to 0 (originals saved) and its
+    grads are dropped (``zero_grad(set_to_none=True)``).
+
+    Why this is safe inside SB3 ``SAC.train()``:
+    - ``actor_loss = (ent_coef * log_prob - min_qf_pi).mean()`` still requires grad because the
+      critic parameters keep ``requires_grad = True`` (``min_qf_pi = min(critic(obs, actions_pi))``),
+      so ``actor_loss.backward()`` succeeds; it simply produces no gradient for the actor.
+    - ``actor.optimizer.zero_grad()`` sets grads to ``None`` and ``Adam.step()`` skips every
+      parameter whose ``grad is None`` -> no momentum / weight-decay drift of the frozen weights.
+    - SB3's ``_update_learning_rate`` re-applies ``lr_schedule`` to all optimizers at the start of each
+      ``train()``, so the lr=0 is re-asserted on every callback step (belt and braces only; the
+      ``requires_grad=False`` / ``grad=None`` pair is the actual guarantee).
+
+    Unfreezes at ``num_timesteps >= start_timesteps + freeze_steps`` and always restores
+    ``requires_grad`` and the original lrs in ``_on_training_end`` so the saved model is clean.
+    Logs ``train/actor_frozen`` (1.0 frozen / 0.0 trainable).
+    """
+
+    def __init__(self, freeze_steps: int, verbose: int = 0) -> None:
+        super().__init__(verbose)
+        self.freeze_steps = max(0, int(freeze_steps))
+        self.start_timesteps = 0
+        self.frozen = False
+        self.unfrozen_at: Optional[int] = None
+        self._saved_lrs: list[float] = []
+
+    def _actor(self) -> Any:
+        return self.model.policy.actor
+
+    def _freeze(self) -> None:
+        actor = self._actor()
+        for p in actor.parameters():
+            p.requires_grad_(False)
+        opt = actor.optimizer
+        self._saved_lrs = [float(group["lr"]) for group in opt.param_groups]
+        for group in opt.param_groups:
+            group["lr"] = 0.0
+        opt.zero_grad(set_to_none=True)
+        self.frozen = True
+
+    def _hold(self) -> None:
+        opt = self._actor().optimizer
+        for group in opt.param_groups:
+            group["lr"] = 0.0
+        opt.zero_grad(set_to_none=True)
+
+    def _unfreeze(self) -> None:
+        actor = self._actor()
+        for p in actor.parameters():
+            p.requires_grad_(True)
+        opt = actor.optimizer
+        for group, lr in zip(opt.param_groups, self._saved_lrs):
+            group["lr"] = float(lr)
+        self.frozen = False
+
+    def _log_state(self) -> None:
+        self.logger.record("train/actor_frozen", 1.0 if self.frozen else 0.0)
+
+    def _on_training_start(self) -> None:
+        self.start_timesteps = int(self.num_timesteps)
+        if self.freeze_steps > 0:
+            self._freeze()
+        self._log_state()
+
+    def _on_step(self) -> bool:
+        if self.frozen:
+            if self.num_timesteps >= self.start_timesteps + self.freeze_steps:
+                self._unfreeze()
+                self.unfrozen_at = int(self.num_timesteps)
+                if self.verbose:
+                    print(f"  [ACTOR-FREEZE] actor unfrozen @{self.num_timesteps}", flush=True)
+            else:
+                self._hold()
+        self._log_state()
+        return True
+
+    def _on_training_end(self) -> None:
+        if self.frozen:
+            self._unfreeze()
+
+
+def collect_policy_warmup(model: Any, n_steps: int) -> int:
+    """Fill ``model.replay_buffer`` with ``n_steps`` env transitions of the CURRENT policy.
+
+    Uses ``model.predict(obs, deterministic=False)`` on ``model.get_env()`` (a VecEnv) and stores each
+    vec-step exactly like SB3 ``OffPolicyAlgorithm._store_transition``: terminal observations replace
+    ``next_obs`` on done, ``infos`` carry ``TimeLimit.truncated``, and actions are stored SCALED via
+    ``policy.scale_action`` (identity for our ``Box(-1, 1, (6,))``; the env gets the unscaled action).
+    Returns the number of env transitions collected (a multiple of ``n_envs``).
+    """
+    from copy import deepcopy
+
+    vec_env = model.get_env()
+    n_envs = int(vec_env.num_envs)
+    obs = vec_env.reset()
+    collected = 0
+    while collected < int(n_steps):
+        actions, _ = model.predict(obs, deterministic=False)
+        actions = np.asarray(actions, dtype=np.float32).reshape(n_envs, -1)
+        buffer_actions = model.policy.scale_action(actions)
+        new_obs, rewards, dones, infos = vec_env.step(actions)
+        next_obs = deepcopy(new_obs)
+        for i, done in enumerate(dones):
+            if done and infos[i].get("terminal_observation") is not None:
+                next_obs[i] = infos[i]["terminal_observation"]
+        model.replay_buffer.add(obs, next_obs, buffer_actions, rewards, dones, infos)
+        obs = new_obs
+        collected += n_envs
+    model._last_obs = obs
+    return collected
+
+
+def _make_worker(
+    config_path: str | None, seed_offset: int, curriculum_enabled: bool, obs_mode: str = "actor_66d"
+) -> Callable[[], PureRLPickPlace10HzEnv]:
     def _init() -> PureRLPickPlace10HzEnv:
         return PureRLPickPlace10HzEnv(
             config_path=config_path,
             eval_mode=False,
             curriculum_enabled=curriculum_enabled,
             seed_offset=seed_offset,
+            obs_mode=obs_mode,
         )
 
     return _init
@@ -113,10 +254,36 @@ def main() -> None:
         "--gradient-steps",
         type=int,
         default=None,
-        help="Gradient steps per vec-env step. Default: config value; if --n-envs is given and this "
-        "flag is not, gradient_steps = n_envs (UTD 1.0).",
+        help="Gradient steps per vec-env step. Default: config value (24 for n_envs=48); if --n-envs "
+        "is given and this flag is not, gradient_steps = 1 for n_envs=1 else round(0.75 * n_envs).",
     )
     parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None, help="Learning rate override (default: config)")
+    parser.add_argument(
+        "--eval-workers",
+        type=int,
+        default=None,
+        help="[VAL] spawn-context worker processes (default: config training.eval_workers; 1 = sequential)",
+    )
+    parser.add_argument(
+        "--obs-mode",
+        choices=OBS_MODES,
+        default="actor_66d",
+        help="actor_66d (deployable 66D) or privileged (91D teacher for DAgger; never deployable)",
+    )
+    parser.add_argument(
+        "--warmup-policy-steps",
+        type=int,
+        default=0,
+        help="With --resume: pre-fill the replay buffer with W env steps of the resumed policy "
+        "(stochastic) and set learning_starts=0 (anti critic-shock).",
+    )
+    parser.add_argument(
+        "--actor-freeze-steps",
+        type=int,
+        default=0,
+        help="Critic-only updates for the first F timesteps of learn() (ActorFreezeCallback).",
+    )
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--no-curriculum", action="store_true")
     parser.add_argument("--no-early-stop", action="store_true")
@@ -131,7 +298,8 @@ def main() -> None:
         "--resume",
         default=None,
         help="Resume from a standard SB3 SAC .zip via SAC.load(path, env=train_env, device=device) "
-        "(custom_objects=None). The replay buffer is NOT restored (it refills from learning_starts).",
+        "(custom_objects=None). The replay buffer is NOT restored (it refills from learning_starts "
+        "random actions, or from the resumed policy itself with --warmup-policy-steps).",
     )
     parser.add_argument(
         "--reset-num-timesteps",
@@ -151,6 +319,16 @@ def main() -> None:
         parser.error("--gradient-steps must be positive")
     if args.threads is not None and args.threads <= 0:
         parser.error("--threads must be positive")
+    if args.batch_size is not None and args.batch_size <= 0:
+        parser.error("--batch-size must be positive")
+    if args.lr is not None and not (math.isfinite(args.lr) and args.lr > 0.0):
+        parser.error("--lr must be a positive finite float")
+    if args.eval_workers is not None and args.eval_workers <= 0:
+        parser.error("--eval-workers must be positive")
+    if args.warmup_policy_steps < 0 or args.actor_freeze_steps < 0:
+        parser.error("--warmup-policy-steps / --actor-freeze-steps must be >= 0")
+    if args.warmup_policy_steps > 0 and args.resume is None:
+        parser.error("--warmup-policy-steps requires --resume (it pre-fills the buffer with the resumed policy)")
     if args.run_name and Path(args.run_name).name != args.run_name:
         parser.error("--run-name must be a directory name")
     resume_path: Optional[Path] = None
@@ -162,14 +340,22 @@ def main() -> None:
     config = load_config(args.config)
     training = config["training"]
     curriculum_cfg = config.get("curriculum", {})
-    env_version = str(config.get("environment_version", "pure_rl_6dof_10hz_obs66_v1"))
+    obs_mode = str(args.obs_mode)
+    if obs_mode == "privileged":
+        env_version = TEACHER_ENV_VERSION
+    else:
+        env_version = str(config.get("environment_version", "pure_rl_6dof_10hz_obs66_v1"))
 
     total_steps = int(args.steps or training["total_timesteps"])
     seed = int(training["seed"] if args.seed is None else args.seed)
     device = str(args.device or training.get("device", "auto"))
-    n_envs = int(args.n_envs if args.n_envs is not None else training.get("n_envs", 32))
+    n_envs = int(args.n_envs if args.n_envs is not None else training.get("n_envs", 48))
     threads = int(args.threads if args.threads is not None else training.get("threads", 1))
-    batch_size = int(args.batch_size if args.batch_size is not None else training.get("batch_size", 512))
+    batch_size = int(args.batch_size if args.batch_size is not None else training.get("batch_size", 1024))
+    learning_rate = float(args.lr if args.lr is not None else training.get("learning_rate", 3e-4))
+    eval_workers = int(args.eval_workers if args.eval_workers is not None else training.get("eval_workers", 1))
+    warmup_policy_steps = int(args.warmup_policy_steps)
+    actor_freeze_steps = int(args.actor_freeze_steps)
     curriculum_enabled = (not args.no_curriculum) and bool(curriculum_cfg.get("enabled", True))
     curriculum_mode = str(curriculum_cfg.get("mode", "gated")).lower() if curriculum_enabled else "off"
     if curriculum_mode not in ("gated", "progress", "off"):
@@ -177,7 +363,7 @@ def main() -> None:
     if args.start_level != 0 and curriculum_mode != "gated":
         parser.error("--start-level requires the gated curriculum (curriculum.mode: gated, no --no-curriculum)")
     gradient_steps = resolve_gradient_steps(
-        args.gradient_steps, args.n_envs, n_envs, int(training.get("gradient_steps", 32))
+        n_envs, args.n_envs, args.gradient_steps, int(training.get("gradient_steps", 24))
     )
     learning_starts = int(training["learning_starts"])
     min_ent_coef = float(training.get("min_ent_coef", 0.02))
@@ -224,6 +410,13 @@ def main() -> None:
                     "gradient_steps": gradient_steps,
                     "utd_ratio": gradient_steps / max(1, n_envs),
                     "batch_size": batch_size,
+                    "learning_rate": learning_rate,
+                    "lr_override": args.lr is not None,
+                    "eval_workers": eval_workers,
+                    "obs_mode": obs_mode,
+                    "environment_version": env_version,
+                    "warmup_policy_steps": warmup_policy_steps,
+                    "actor_freeze_steps": actor_freeze_steps,
                     "threads": threads,
                     "curriculum_enabled": curriculum_enabled,
                     "curriculum_mode": curriculum_mode,
@@ -258,6 +451,7 @@ def main() -> None:
             eval_mode=False,
             curriculum_enabled=curriculum_enabled,
             seed_offset=train_seed_base,
+            obs_mode=obs_mode,
         )
         environment: Any = Monitor(
             raw_env,
@@ -267,7 +461,7 @@ def main() -> None:
         is_vec = False
     else:
         fns = [
-            _make_worker(args.config, train_seed_base + rank * 1000, curriculum_enabled)
+            _make_worker(args.config, train_seed_base + rank * 1000, curriculum_enabled, obs_mode)
             for rank in range(n_envs)
         ]
         vec_raw = SubprocVecEnv(fns)
@@ -287,7 +481,8 @@ def main() -> None:
             assert raw_env is not None
             getattr(raw_env, method)(*call_args, **call_kwargs)
 
-    evaluation_environment = PureRLPickPlace10HzEnv(config_path=args.config, eval_mode=True)
+    evaluation_environment = PureRLPickPlace10HzEnv(config_path=args.config, eval_mode=True, obs_mode=obs_mode)
+    assert evaluation_environment.environment_version == env_version
 
     gated: Optional[GatedCurriculum] = None
     if curriculum_mode == "gated":
@@ -312,6 +507,9 @@ def main() -> None:
         )
     elif curriculum_mode == "progress":
         live_status.update(phase="PhaseA", ready_prob=0.30)
+
+    # Persistent [VAL] worker pool (created right before learn(), closed in the final ``finally``).
+    eval_pool: Optional[EvalWorkerPool] = None
 
     # Timestep bookkeeping (resume with --no-reset-num-timesteps continues the counter).
     step_anchor: Dict[str, int] = {"start": 0, "end": total_steps}
@@ -601,20 +799,33 @@ def main() -> None:
 
         def run_validation(self) -> bool:
             t0 = time.monotonic()
-            c_res, _ = evaluate_policy_on_seeds(
-                model=self.model,
-                environment=evaluation_environment,
-                seeds=val_seeds,
-                mode_name="clean",
-                dr_config=DRConfig.clean(),
-            )
-            s_res, _ = evaluate_policy_on_seeds(
-                model=self.model,
-                environment=evaluation_environment,
-                seeds=val_seeds,
-                mode_name="std_stress",
-                dr_config=DRConfig.eval_standard_stress(),
-            )
+            pool = eval_pool
+            par: Dict[str, Any] = {}
+            tmp_zip = run_directory / "evaluations" / "_val_tmp.zip"
+            try:
+                if pool is not None:
+                    # Workers reload the CPU policy once per [VAL] (cache key: path, mtime_ns, size).
+                    self.model.save(str(tmp_zip))
+                    par = {"eval_workers": eval_workers, "eval_pool": pool, "policy_path": tmp_zip}
+                c_res, _ = evaluate_policy_on_seeds(
+                    model=self.model,
+                    environment=evaluation_environment,
+                    seeds=val_seeds,
+                    mode_name="clean",
+                    dr_config=DRConfig.clean(),
+                    **par,
+                )
+                s_res, _ = evaluate_policy_on_seeds(
+                    model=self.model,
+                    environment=evaluation_environment,
+                    seeds=val_seeds,
+                    mode_name="std_stress",
+                    dr_config=DRConfig.eval_standard_stress(),
+                    **par,
+                )
+            finally:
+                if pool is not None:
+                    tmp_zip.unlink(missing_ok=True)
             score = _compute_validation_score(c_res, s_res)
             improved = score > self.best_score
             if improved:
@@ -694,7 +905,12 @@ def main() -> None:
     # Standard SB3 SAC("MlpPolicy", ...) — Week 11 5-API pattern
     if resume_path is not None:
         # Standard SAC.load (custom_objects=None). Saved policy/arch/ent_coef/target_entropy are kept;
-        # only rollout/update bookkeeping is overridden for this run.
+        # only rollout/update bookkeeping (and the lr schedule, with --lr) is overridden for this run.
+        load_overrides: Dict[str, Any] = {}
+        if args.lr is not None:
+            # SB3 rebuilds lr_schedule from ``learning_rate`` in _setup_model(); _update_learning_rate
+            # then applies it to every optimizer at each train() call.
+            load_overrides["learning_rate"] = learning_rate
         model = SAC.load(
             str(resume_path),
             env=environment,
@@ -705,6 +921,7 @@ def main() -> None:
             buffer_size=int(training["buffer_size"]),
             tensorboard_log=str(tensorboard),
             verbose=1,
+            **load_overrides,
         )
         saved_ver = getattr(model, "environment_version", None)
         if saved_ver is not None and saved_ver != env_version:
@@ -714,7 +931,7 @@ def main() -> None:
         model = SAC(
             "MlpPolicy",
             environment,
-            learning_rate=float(training["learning_rate"]),
+            learning_rate=learning_rate,
             buffer_size=int(training["buffer_size"]),
             learning_starts=learning_starts,
             batch_size=batch_size,
@@ -738,12 +955,29 @@ def main() -> None:
         step_anchor["start"] = int(model.num_timesteps)
     step_anchor["end"] = step_anchor["start"] + total_steps
 
+    # Anti critic-shock (resume): replay buffer starts with the resumed policy's OWN transitions
+    # instead of learning_starts uniform-random actions, then training starts immediately.
+    warmup_collected = 0
+    if resume_path is not None and warmup_policy_steps > 0:
+        t_w = time.monotonic()
+        warmup_collected = collect_policy_warmup(model, warmup_policy_steps)
+        model.learning_starts = 0
+        print(
+            f"Policy warm-up: {warmup_collected} transitions of the resumed policy -> replay buffer "
+            f"(size={model.replay_buffer.size()}), learning_starts=0 ({time.monotonic() - t_w:.1f}s)",
+            flush=True,
+        )
+
     validation_callback = ValidationCallback()
     callback_items: list[Any] = []
     if gated is not None:
         callback_items.append(GatedCurriculumCallback(gated))
     elif curriculum_mode == "progress":
         callback_items.append(CurriculumCallback())
+    actor_freeze_callback: Optional[ActorFreezeCallback] = None
+    if actor_freeze_steps > 0:
+        actor_freeze_callback = ActorFreezeCallback(actor_freeze_steps, verbose=1)
+        callback_items.append(actor_freeze_callback)
     callback_items += [
         StageMonitorCallback(),
         EntropyFloorCallback(log_interval_steps=int(training.get("ent_floor_log_interval", 1000))),
@@ -753,14 +987,26 @@ def main() -> None:
     ]
     callbacks = CallbackList(callback_items)
 
+    if eval_workers > 1:
+        eval_pool = EvalWorkerPool(
+            n_workers=min(eval_workers, len(val_seeds)),
+            config_path=args.config,
+            eval_mode=True,
+            allow_official_seeds=False,
+            obs_mode=obs_mode,
+        )
+
     started = time.monotonic()
     try:
         print(
             f"Run: {run_name} | Device: {model.device} | n_envs={n_envs} | "
             f"steps={total_steps} | batch={batch_size} | grad_steps={gradient_steps} "
-            f"(UTD={gradient_steps / max(1, n_envs):.2f}) | curriculum={curriculum_mode}"
+            f"(UTD={gradient_steps / max(1, n_envs):.2f}) | lr={learning_rate:g} | curriculum={curriculum_mode}"
             + (f" start=L{gated.level} {gated.level_name}" if gated is not None else "")
-            + (f" | resume={resume_path.name} reset_num_timesteps={args.reset_num_timesteps}" if resume_path else ""),
+            + f" | obs_mode={obs_mode} | val_workers={eval_workers}"
+            + (f" | resume={resume_path.name} reset_num_timesteps={args.reset_num_timesteps}" if resume_path else "")
+            + (f" | warmup={warmup_collected}" if warmup_collected else "")
+            + (f" | actor_freeze={actor_freeze_steps}" if actor_freeze_steps else ""),
             flush=True,
         )
         model.learn(
@@ -788,6 +1034,11 @@ def main() -> None:
             "stop_step": validation_callback.stop_step,
             "best_step": validation_callback.best_step,
             "best_score": list(validation_callback.best_score) if validation_callback.best_step is not None else None,
+            "obs_mode": obs_mode,
+            "eval_workers": eval_workers,
+            "warmup_policy_transitions": int(warmup_collected),
+            "actor_freeze_steps": int(actor_freeze_steps),
+            "actor_unfrozen_at": None if actor_freeze_callback is None else actor_freeze_callback.unfrozen_at,
             "curriculum_mode": curriculum_mode,
             "curriculum_final_level": None if gated is None else int(gated.level),
             "curriculum_final_substep": None if gated is None else int(gated.substep),
@@ -807,6 +1058,8 @@ def main() -> None:
         print(f"Saved: {run_directory / 'policy_final.zip'}", flush=True)
         print(f"Training time: {_format_seconds(elapsed)} | updates={metrics['gradient_updates']}", flush=True)
     finally:
+        if eval_pool is not None:
+            eval_pool.close()
         environment.close()
         evaluation_environment.close()
 

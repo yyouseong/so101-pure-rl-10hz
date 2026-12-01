@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,10 @@ import pytest
 import torch
 from gymnasium.utils.env_checker import check_env
 from stable_baselines3 import SAC
+from stable_baselines3.common.logger import Logger
 
+import pure_rl.evaluate as evaluate_mod
+from pure_rl import gates as G
 from pure_rl.curriculum import GatedCurriculum, entropy_floor
 from pure_rl.env import (
     DRConfig,
@@ -20,8 +24,8 @@ from pure_rl.env import (
     compute_curriculum_schedule,
     load_config,
 )
-from pure_rl.evaluate import load_policy_cpu
-from pure_rl.observation import OBSERVATION_SIZE
+from pure_rl.evaluate import DEV_SEEDS, evaluate_policy_on_seeds, load_policy_cpu
+from pure_rl.observation import OBSERVATION_SIZE, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION
 from pure_rl.reward import (
     PotentialInput,
     RewardStepInput,
@@ -29,7 +33,7 @@ from pure_rl.reward import (
     compute_potential,
     compute_step_reward,
 )
-from pure_rl.train import resolve_gradient_steps
+from pure_rl.train import ActorFreezeCallback, resolve_gradient_steps
 
 ENV_VERSION = "pure_rl_6dof_10hz_obs66_v1"
 TERM_KEYS = [
@@ -205,7 +209,11 @@ def test_standard_sb3_sac_save_and_cpu_load(tmp_path: Path) -> None:
         training = load_config()["training"]
         assert training["network_architecture"] == [256, 256] and int(training["n_critics"]) == 3
         assert training["ent_coef"] == "auto_0.2" and float(training["target_entropy"]) == -3.0
-        assert int(training["n_envs"]) == 32 and int(training["gradient_steps"]) == 32  # UTD 1.0
+        # Phase 2B: 48 envs, 24 gradient steps (UTD 0.5) at batch 1024, 15 [VAL] workers.
+        assert int(training["n_envs"]) == 48 and int(training["gradient_steps"]) == 24
+        assert int(training["batch_size"]) == 1024 and float(training["learning_rate"]) == 0.0003
+        assert int(training["eval_workers"]) == 15
+        assert int(load_config()["evaluation"]["eval_workers"]) == 30
         assert float(training["gamma"]) == 0.99
 
         model = SAC(
@@ -664,11 +672,312 @@ def test_gated_curriculum_progression_and_override() -> None:
 
 
 def test_train_gradient_steps_and_delta_interval_triggers() -> None:
-    assert resolve_gradient_steps(None, None, 32, 32) == 32  # config (UTD 1.0)
-    assert resolve_gradient_steps(None, 4, 4, 32) == 4  # --n-envs 4 -> UTD 1.0
-    assert resolve_gradient_steps(None, 1, 1, 32) == 1  # --n-envs 1 (CPU)
-    assert resolve_gradient_steps(8, 4, 4, 32) == 8  # explicit --gradient-steps wins
+    # resolve_gradient_steps(n_envs, cli_n_envs, cli_gradient_steps, cfg_gradient_steps)
+    assert resolve_gradient_steps(48, None, None, 24) == 24  # config default (n_envs=48 -> 24)
+    assert resolve_gradient_steps(1, 1, None, 24) == 1  # --n-envs 1 (CPU)
+    assert resolve_gradient_steps(28, 28, None, 24) == 21  # --n-envs 28 -> round(0.75 * 28)
+    assert resolve_gradient_steps(48, 48, None, 24) == 36  # --n-envs 48 explicitly -> 0.75 rule
+    assert resolve_gradient_steps(28, 28, 8, 24) == 8  # explicit --gradient-steps wins
+    assert resolve_gradient_steps(48, None, 5, 24) == 5
     # num_timesteps advances by n_envs per callback call: periodic triggers must be delta-based.
     src = (Path(__file__).resolve().parents[1] / "pure_rl" / "train.py").read_text(encoding="utf-8")
     assert "num_timesteps %" not in src and "n_calls %" not in src
     assert "CheckpointCallback(" not in src.replace("PeriodicCheckpointCallback(", "")
+    assert "class SAC(" not in src and "(SAC)" not in src and "(SACPolicy)" not in src  # no subclasses
+
+
+def _actor_params(model: SAC) -> list[torch.Tensor]:
+    return [p.detach().clone() for p in model.policy.actor.parameters()]
+
+
+def test_actor_freeze_callback_window_and_real_sac_train() -> None:
+    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    try:
+        model = SAC(
+            "MlpPolicy",
+            env,
+            learning_starts=8,
+            batch_size=8,
+            buffer_size=200,
+            gradient_steps=1,
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=20123,  # SAC(seed=s) seeds the VecEnv reset with s: never a sealed Seed 0..9
+            verbose=0,
+        )
+        actor = model.policy.actor
+        lrs0 = [float(g["lr"]) for g in actor.optimizer.param_groups]
+
+        # (1) Real SB3 SAC.train() with the actor frozen for the whole run: actor_loss.backward()
+        #     must succeed (critic keeps requires_grad), actor weights must NOT move, critic must.
+        actor_before = _actor_params(model)
+        critic_before = [p.detach().clone() for p in model.policy.critic.parameters()]
+        cb = ActorFreezeCallback(10_000)
+        model.learn(total_timesteps=24, callback=cb)
+        assert model._n_updates > 0
+        assert all(torch.equal(a, b) for a, b in zip(actor_before, _actor_params(model)))
+        assert any(not torch.equal(a, b.detach()) for a, b in zip(critic_before, model.policy.critic.parameters()))
+        # _on_training_end restored a clean, trainable actor for saving.
+        assert not cb.frozen and all(p.requires_grad for p in actor.parameters())
+
+        # (2) Window semantics: frozen during [start, start + F), unfrozen at start + F.
+        model.set_logger(Logger(folder=None, output_formats=[]))
+        F = 50
+        cb2 = ActorFreezeCallback(F)
+        cb2.init_callback(model)
+        model.num_timesteps = 1000
+        lr_before = [float(g["lr"]) for g in actor.optimizer.param_groups]
+        cb2.on_training_start({}, {})
+        assert cb2.start_timesteps == 1000 and cb2.frozen
+        for t in (1000, 1010, 1000 + F - 1):
+            model.num_timesteps = t
+            assert cb2.on_step() is True
+            assert cb2.frozen
+            assert all(not p.requires_grad for p in actor.parameters())
+            assert all(p.grad is None for p in actor.parameters())
+            assert all(float(g["lr"]) == 0.0 for g in actor.optimizer.param_groups)
+            assert all(p.requires_grad for p in model.policy.critic.parameters())
+        model.num_timesteps = 1000 + F
+        cb2.on_step()
+        assert not cb2.frozen and cb2.unfrozen_at == 1000 + F
+        assert all(p.requires_grad for p in actor.parameters())
+        assert [float(g["lr"]) for g in actor.optimizer.param_groups] == lr_before
+        cb2.on_training_end()  # idempotent
+        assert all(p.requires_grad for p in actor.parameters())
+
+        # F = 0 never freezes.
+        cb0 = ActorFreezeCallback(0)
+        cb0.init_callback(model)
+        cb0.on_training_start({}, {})
+        assert not cb0.frozen and all(p.requires_grad for p in actor.parameters())
+        assert len(lrs0) == len(lr_before)
+    finally:
+        env.close()
+
+
+# =============================================================================
+# Phase 2B: parallel [VAL] / gate evaluation is bit-identical to the sequential path
+# =============================================================================
+def test_parallel_eval_bit_identical(tmp_path: Path) -> None:
+    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    n_threads = torch.get_num_threads()
+    torch.set_num_threads(1)  # same BLAS threading as the 1-thread workers
+    try:
+        model = SAC(
+            "MlpPolicy",
+            env,
+            learning_starts=10,
+            batch_size=16,
+            buffer_size=200,
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=3,
+            verbose=0,
+        )
+        model.environment_version = env.environment_version
+        model.save(str(tmp_path / "tiny"))
+        zip_path = tmp_path / "tiny.zip"
+        loaded = load_policy_cpu(zip_path, env)
+        seeds = DEV_SEEDS[:4]
+        for mode, drc in (("clean", DRConfig.clean()), ("std_stress", DRConfig.eval_standard_stress())):
+            s_seq, r_seq = evaluate_policy_on_seeds(
+                model=loaded, environment=env, seeds=seeds, mode_name=mode, dr_config=drc, eval_workers=1
+            )
+            s_par, r_par = evaluate_policy_on_seeds(
+                model=loaded,
+                environment=env,
+                seeds=seeds,
+                mode_name=mode,
+                dr_config=drc,
+                eval_workers=2,
+                policy_path=zip_path,
+            )
+            assert [r["seed"] for r in r_par] == list(seeds)
+            assert r_par == r_seq, mode
+            assert s_par == s_seq, mode
+
+        # A shared pool is reusable across modes and also runs ZeroAction (model=None) in workers.
+        with evaluate_mod.EvalWorkerPool(n_workers=2) as pool:
+            s0_seq, r0_seq = evaluate_policy_on_seeds(
+                model=None, environment=env, seeds=seeds[:2], mode_name="zero", dr_config=DRConfig.clean()
+            )
+            s0_par, r0_par = evaluate_policy_on_seeds(
+                model=None,
+                environment=env,
+                seeds=seeds[:2],
+                mode_name="zero",
+                dr_config=DRConfig.clean(),
+                eval_pool=pool,
+            )
+            assert r0_par == r0_seq and s0_par == s0_seq
+            assert all(r["max_abs_dq_cmd"] < 1e-9 for r in r0_par)
+            # Sealed seeds stay sealed inside workers too.
+            with pytest.raises(ValueError):
+                evaluate_policy_on_seeds(
+                    model=None, environment=env, seeds=[0, 1], mode_name="x", dr_config=DRConfig.clean(), eval_pool=pool
+                )
+    finally:
+        torch.set_num_threads(n_threads)
+        env.close()
+
+
+# =============================================================================
+# Phase 2B Plan B: privileged 91D teacher obs + strict version isolation
+# =============================================================================
+def test_privileged_obs_91d_and_version_isolation(tmp_path: Path, monkeypatch) -> None:
+    with pytest.raises(ValueError):
+        PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="bogus")
+    env = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged")
+    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    try:
+        assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (91,)
+        assert env.observation_space.dtype == np.float32
+        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_10hz_obs91_teacher_v1"
+        # Default actor_66d stays exactly as before.
+        assert env66.observation_space.shape == (66,) and env66.environment_version == ENV_VERSION
+        check_env(env, skip_render_check=True)
+
+        obs, _ = env.reset(seed=101)
+        obs66, _ = env66.reset(seed=101)
+        assert obs.shape == (91,) and obs.dtype == np.float32
+        assert np.all(obs >= -1.0) and np.all(obs <= 1.0)
+        assert np.array_equal(obs[:66], env.get_last_actor_obs_66d())
+        assert np.array_equal(obs[:66], obs66)  # bit-identical to the actor_66d env
+        assert np.array_equal(obs66, env66.get_last_actor_obs_66d())
+        rng = np.random.default_rng(11)
+        for _ in range(12):
+            a = rng.uniform(-1.0, 1.0, size=6).astype(np.float32)
+            obs, rew, term, trunc, info = env.step(a)
+            obs66, rew66, term66, trunc66, _ = env66.step(a)
+            assert obs.shape == (91,) and obs.dtype == np.float32
+            assert np.all(np.isfinite(obs)) and np.all(obs >= -1.0) and np.all(obs <= 1.0)
+            assert np.array_equal(obs[:66], env.get_last_actor_obs_66d())
+            assert np.array_equal(obs[:66], obs66)
+            assert rew == rew66 and term == term66 and trunc == trunc66
+            if term or trunc:
+                break
+        # The returned copy cannot alias env state.
+        snap = env.get_last_actor_obs_66d()
+        snap[:] = 5.0
+        assert np.all(env.get_last_actor_obs_66d() <= 1.0)
+
+        # A 91D teacher zip is NEVER accepted as the 66D deploy policy.
+        teacher = SAC(
+            "MlpPolicy",
+            env,
+            learning_starts=10,
+            batch_size=16,
+            buffer_size=200,
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=0,
+            verbose=0,
+        )
+        teacher.environment_version = TEACHER_ENV_VERSION
+        teacher.save(str(tmp_path / "teacher"))
+        t_zip = tmp_path / "teacher.zip"
+        assert load_policy_cpu(t_zip, env).environment_version == TEACHER_ENV_VERSION  # teacher-only eval OK
+        with pytest.raises(ValueError):
+            load_policy_cpu(t_zip, env, expected_version=ENV_VERSION)
+        with pytest.raises(ValueError):
+            load_policy_cpu(t_zip, env66)
+        assert G.gate1_portability(t_zip, env66).passed is False
+    finally:
+        env.close()
+        env66.close()
+
+    # evaluate.py CLI: the privileged teacher may never touch Gates or the sealed Seed 0..9.
+    class _Forbidden:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            raise AssertionError("must not be constructed on a refused command line")
+
+    def _forbidden_eval(**_kw: Any):
+        raise AssertionError("no evaluation may run on a refused command line")
+
+    dummy = tmp_path / "policy_best.zip"
+    dummy.write_bytes(b"")
+    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace10HzEnv", _Forbidden)
+    monkeypatch.setattr(evaluate_mod, "load_policy_cpu", _Forbidden)
+    monkeypatch.setattr(evaluate_mod, "evaluate_policy_on_seeds", _forbidden_eval)
+    for extra in (["--official-seeds"], ["--gates", "2"], ["--gates", "0,1"], ["--official-seeds", "--gates", "5"]):
+        monkeypatch.setattr(sys, "argv", ["evaluate", "--policy", str(dummy), "--obs-mode", "privileged", *extra])
+        with pytest.raises(SystemExit) as exc:
+            evaluate_mod.main()
+        assert exc.value.code == 2, extra
+
+
+# =============================================================================
+# Phase 2B Plan B: online DAgger 91D teacher -> standard 66D SB3 SAC student
+# =============================================================================
+def test_dagger_distill_smoke_gate1_compatible(tmp_path: Path) -> None:
+    from pure_rl.distill import dagger_beta, run_distillation
+
+    assert dagger_beta(0, 8, 0.8, 0.0) == pytest.approx(0.8)
+    assert dagger_beta(7, 8, 0.8, 0.0) == pytest.approx(0.0)
+    assert dagger_beta(0, 1, 0.8, 0.0) == pytest.approx(0.8)
+
+    tenv = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged")
+    try:
+        teacher = SAC(
+            "MlpPolicy",
+            tenv,
+            learning_starts=10,
+            batch_size=16,
+            buffer_size=200,
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=0,
+            verbose=0,
+        )
+        teacher.environment_version = TEACHER_ENV_VERSION
+        teacher.save(str(tmp_path / "teacher_best"))
+    finally:
+        tenv.close()
+    teacher_zip = tmp_path / "teacher_best.zip"
+
+    common = dict(
+        iterations=1,
+        episodes_per_iter=2,
+        epochs_per_iter=2,
+        batch_size=64,
+        eval_episodes=2,
+        n_envs=1,
+        eval_workers=1,
+        max_steps=15,
+        net_arch=[32, 32],
+        device="cpu",
+        seed=7,
+        output_root=tmp_path,
+        verbose=False,
+    )
+    metrics = run_distillation(teacher_path=teacher_zip, run_name="dagger_smoke", **common)
+    out = tmp_path / "dagger_smoke"
+    for name in ("policy_best.zip", "policy_final.zip", "distill_history.csv", "metrics.json", "run_config.yaml"):
+        assert (out / name).is_file(), name
+    assert 0 < metrics["dataset_size"] <= 2 * 15
+    assert metrics["environment_version"] == ENV_VERSION and metrics["best_iteration"] == 0
+    assert len((out / "distill_history.csv").read_text(encoding="utf-8").strip().splitlines()) == 2
+
+    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    try:
+        for name in ("policy_best.zip", "policy_final.zip"):
+            student = SAC.load(str(out / name), env=env66, device="cpu", custom_objects=None)
+            assert type(student) is SAC
+            assert student.environment_version == ENV_VERSION
+            assert student.observation_space.shape == (66,)
+            assert type(student.policy).__module__.startswith("stable_baselines3.")
+            obs, _ = env66.reset(seed=105)
+            for _ in range(3):
+                a, _ = student.predict(obs, deterministic=True)
+                assert a.shape == (6,) and np.all(np.isfinite(a))
+                assert np.all(a >= -1.0) and np.all(a <= 1.0)
+                obs, _, _, _, _ = env66.step(a)
+            load_policy_cpu(out / name, env66)  # version-checked deploy loader accepts the student
+        assert G.gate1_portability(out / "policy_final.zip", env66).criteria[1].passed is True
+    finally:
+        env66.close()
+
+    # A 66D student (or any non-teacher zip) is refused as a teacher, before any output is written.
+    with pytest.raises(ValueError):
+        run_distillation(teacher_path=out / "policy_final.zip", run_name="dagger_bad", **common)
+    assert not (tmp_path / "dagger_bad").exists()

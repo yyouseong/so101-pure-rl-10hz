@@ -1,0 +1,653 @@
+"""Plan B (Phase 2B): online DAgger distillation of a privileged 91D TEACHER into a 66D STUDENT.
+
+- Teacher: standard SB3 ``SAC`` trained with ``--obs-mode privileged``
+  (``environment_version = "pure_rl_6dof_10hz_obs91_teacher_v1"``, obs ``(91,)``). It is NEVER
+  deployable: it only labels actions in simulation.
+- Student: a 100% standard ``SAC("MlpPolicy", env_66d)`` whose ACTOR is regressed onto the teacher's
+  deterministic actions on states visited by a beta-mixture of teacher / student (DAgger). The
+  saved student is a plain SAC ``.zip`` with ``environment_version = "pure_rl_6dof_10hz_obs66_v1"``
+  that loads with ``SAC.load(..., device="cpu")`` and ``custom_objects=None`` (Gate 1 compatible).
+- Rollouts use training seeds ``>= 30000`` only; validation uses ``DEV_SEEDS`` (100..129).
+  Sealed Seed 0..9 are never touched.
+
+Run: ``python3 -m pure_rl.distill --teacher outputs/<teacher_run>/policy_best.zip --run-name <name>``
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("MUJOCO_GL", "egl")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import argparse
+import csv
+import json
+import math
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+
+import numpy as np
+import yaml
+
+from . import PROJECT_ROOT
+from .env import DRConfig, PureRLPickPlace10HzEnv
+from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
+from .observation import (
+    ACTOR_ENV_VERSION,
+    OBSERVATION_SIZE,
+    PRIVILEGED_OBS_SIZE,
+    TEACHER_ENV_VERSION,
+)
+from .train import _compute_validation_score
+
+DR_MODES = ("clean", "train_mix", "phase_c")
+ROLLOUT_SEED_BASE = 30000
+ACTION_DIM = 6
+STD_ANCHOR_LOG_STD = -1.5
+STD_ANCHOR_COEF = 0.01
+
+
+# ============================================================================ helpers
+def dagger_beta(k: int, iterations: int, beta_start: float, beta_end: float) -> float:
+    """Linear teacher-mixing schedule: ``beta_start`` at k=0 -> ``beta_end`` at k=iterations-1."""
+    if int(iterations) <= 1:
+        return float(beta_start)
+    frac = max(0.0, 1.0 - float(k) / float(max(1, int(iterations) - 1)))
+    return float(beta_end + (beta_start - beta_end) * frac)
+
+
+def sample_dr_config(rng: np.random.Generator, dr_mode: str) -> Tuple[str, DRConfig]:
+    """``clean``: nominal; ``phase_c``: Phase C ExtDR; ``train_mix``: 40% / 40% Std / 20% Phase C."""
+    if dr_mode == "clean":
+        return "clean", DRConfig.clean()
+    if dr_mode == "phase_c":
+        return "phase_c_ext", DRConfig.phase_c_ext()
+    if dr_mode != "train_mix":
+        raise ValueError(f"dr_mode must be one of {DR_MODES}, got {dr_mode!r}")
+    u = float(rng.random())
+    if u < 0.40:
+        return "clean", DRConfig.clean()
+    if u < 0.80:
+        return "phase_b_std", DRConfig.phase_b_std()
+    return "phase_c_ext", DRConfig.phase_c_ext()
+
+
+def parse_net_arch(text: str | Sequence[int]) -> list[int]:
+    if isinstance(text, str):
+        arch = [int(tok) for tok in text.replace(" ", "").split(",") if tok]
+    else:
+        arch = [int(v) for v in text]
+    if not arch or any(v <= 0 for v in arch):
+        raise ValueError(f"invalid net_arch: {text!r}")
+    return arch
+
+
+class DAggerDataset:
+    """Ring buffer of ``(obs_66d, teacher_action)`` pairs capped at ``capacity``."""
+
+    def __init__(self, capacity: int, obs_dim: int = OBSERVATION_SIZE, act_dim: int = ACTION_DIM) -> None:
+        if int(capacity) <= 0:
+            raise ValueError("capacity must be positive")
+        self.capacity = int(capacity)
+        self.obs = np.zeros((self.capacity, int(obs_dim)), dtype=np.float32)
+        self.act = np.zeros((self.capacity, int(act_dim)), dtype=np.float32)
+        self.ptr = 0
+        self.size = 0
+        self.total_added = 0
+
+    def add_batch(self, obs: np.ndarray, act: np.ndarray) -> None:
+        obs = np.asarray(obs, dtype=np.float32).reshape(-1, self.obs.shape[1])
+        act = np.asarray(act, dtype=np.float32).reshape(-1, self.act.shape[1])
+        n = int(obs.shape[0])
+        if n == 0:
+            return
+        self.total_added += n
+        if n >= self.capacity:
+            obs, act = obs[-self.capacity :], act[-self.capacity :]
+            n = self.capacity
+        idx = (self.ptr + np.arange(n)) % self.capacity
+        self.obs[idx] = obs
+        self.act[idx] = act
+        self.ptr = int((self.ptr + n) % self.capacity)
+        self.size = int(min(self.capacity, self.size + n))
+
+
+def _make_rollout_env_fn(
+    config_path: Optional[str], seed_offset: int, max_steps: int
+) -> Callable[[], PureRLPickPlace10HzEnv]:
+    def _init() -> PureRLPickPlace10HzEnv:
+        return PureRLPickPlace10HzEnv(
+            config_path=config_path,
+            eval_mode=False,
+            curriculum_enabled=False,
+            seed_offset=seed_offset,
+            obs_mode="privileged",
+            override_max_steps=int(max_steps),
+        )
+
+    return _init
+
+
+def make_rollout_vec_env(config_path: Optional[str], n_envs: int, max_steps: int, seed: int) -> Any:
+    """``DummyVecEnv`` for ``n_envs == 1`` else ``SubprocVecEnv`` (``spawn``) of privileged 91D envs."""
+    from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+
+    base = ROLLOUT_SEED_BASE + (int(seed) % 1000) * 1000
+    fns = [_make_rollout_env_fn(config_path, base + rank, max_steps) for rank in range(int(n_envs))]
+    if int(n_envs) == 1:
+        return DummyVecEnv(fns)
+    return SubprocVecEnv(fns, start_method="spawn")
+
+
+def collect_dagger_episodes(
+    *,
+    vec_env: Any,
+    teacher: Any,
+    student: Any,
+    n_episodes: int,
+    beta: float,
+    rng: np.random.Generator,
+    dr_mode: str,
+    seed_start: int,
+    dataset: DAggerDataset,
+) -> Dict[str, Any]:
+    """Collect ``n_episodes`` full ``ready`` episodes; label EVERY visited state with the teacher.
+
+    Each step: ``a_teacher = teacher(obs_91d)``, ``a_student = student(obs_91d[:, :66])``; the executed
+    action is ``a_teacher`` with probability ``beta`` (per env, per step), else ``a_student``.
+    """
+    if int(seed_start) < ROLLOUT_SEED_BASE:
+        raise ValueError(f"DAgger rollout seeds must be >= {ROLLOUT_SEED_BASE} (Seed 0..9 sealed)")
+    n_envs = int(vec_env.num_envs)
+    obs = np.zeros((n_envs, PRIVILEGED_OBS_SIZE), dtype=np.float32)
+    next_seed = int(seed_start)
+    episodes_done = 0
+    steps = 0
+    teacher_steps = 0
+    successes = 0
+    dr_counts: Dict[str, int] = {}
+    while episodes_done < int(n_episodes):
+        n_active = min(n_envs, int(n_episodes) - episodes_done)
+        active = np.zeros(n_envs, dtype=bool)
+        for i in range(n_active):
+            dr_name, dr = sample_dr_config(rng, dr_mode)
+            dr_counts[dr_name] = dr_counts.get(dr_name, 0) + 1
+            vec_env.env_method("set_dr_config", dr, indices=[i])
+            o, _info = vec_env.env_method(
+                "reset", seed=int(next_seed), options={"reset_stage": "ready"}, indices=[i]
+            )[0]
+            next_seed += 1
+            obs[i] = np.asarray(o, dtype=np.float32)
+            active[i] = True
+        while active.any():
+            obs_66d = np.ascontiguousarray(obs[:, :OBSERVATION_SIZE])
+            a_teacher = np.asarray(teacher.predict(obs, deterministic=True)[0], dtype=np.float32).reshape(n_envs, -1)
+            a_student = np.asarray(student.predict(obs_66d, deterministic=True)[0], dtype=np.float32).reshape(
+                n_envs, -1
+            )
+            use_teacher = rng.random(n_envs) < float(beta)
+            actions = np.where(use_teacher[:, None], a_teacher, a_student).astype(np.float32)
+            # Targets in the policy's scaled [-1, 1] space (identity for Box(-1, 1, (6,))).
+            targets = np.asarray(student.policy.scale_action(a_teacher), dtype=np.float32)
+            dataset.add_batch(obs_66d[active], targets[active])
+            steps += int(active.sum())
+            teacher_steps += int((use_teacher & active).sum())
+            new_obs, _rew, dones, infos = vec_env.step(actions)
+            for i in range(n_envs):
+                if active[i] and bool(dones[i]):
+                    active[i] = False
+                    episodes_done += 1
+                    successes += int(bool(infos[i].get("is_success", False)))
+            obs = np.asarray(new_obs, dtype=np.float32).reshape(n_envs, PRIVILEGED_OBS_SIZE)
+    return {
+        "episodes": int(episodes_done),
+        "steps": int(steps),
+        "teacher_action_frac": float(teacher_steps / max(1, steps)),
+        "rollout_success_rate": float(successes / max(1, episodes_done)),
+        "dr_counts": dr_counts,
+        "next_seed": int(next_seed),
+    }
+
+
+def train_student_actor(
+    *,
+    student: Any,
+    optimizer: Any,
+    dataset: DAggerDataset,
+    epochs: int,
+    batch_size: int,
+    generator_seed: int,
+) -> float:
+    """Regress ``tanh(mean)`` of the SB3 SAC actor onto the teacher actions (+ log-std anchor)."""
+    import torch
+    import torch.nn.functional as F
+
+    if dataset.size == 0 or int(epochs) <= 0:
+        return float("nan")
+    actor = student.policy.actor
+    device = student.device
+    obs_all = torch.as_tensor(dataset.obs[: dataset.size], device=device)
+    act_all = torch.as_tensor(dataset.act[: dataset.size], device=device)
+    n = int(dataset.size)
+    bs = max(1, int(batch_size))
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(generator_seed))
+    student.policy.set_training_mode(True)
+    last_epoch_losses: list[float] = []
+    try:
+        for _epoch in range(int(epochs)):
+            perm = torch.randperm(n, generator=gen).to(device)
+            last_epoch_losses = []
+            for start in range(0, n, bs):
+                idx = perm[start : start + bs]
+                obs_t = obs_all[idx]
+                target_act_t = act_all[idx]
+                mean_actions, log_std, _ = actor.get_action_dist_params(obs_t)
+                pred_det = torch.tanh(mean_actions)
+                loss = F.mse_loss(pred_det, target_act_t) + STD_ANCHOR_COEF * F.mse_loss(
+                    log_std, torch.full_like(log_std, STD_ANCHOR_LOG_STD)
+                )
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
+                optimizer.step()
+                last_epoch_losses.append(float(loss.detach().cpu().item()))
+    finally:
+        student.policy.set_training_mode(False)
+    return float(np.mean(last_epoch_losses)) if last_epoch_losses else float("nan")
+
+
+def evaluate_student(
+    *,
+    student: Any,
+    env_66d: PureRLPickPlace10HzEnv,
+    seeds: Sequence[int],
+    eval_pool: Optional[EvalWorkerPool],
+    eval_workers: int,
+    tmp_zip: Path,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    par: Dict[str, Any] = {}
+    try:
+        if eval_pool is not None:
+            student.save(str(tmp_zip))
+            par = {"eval_workers": int(eval_workers), "eval_pool": eval_pool, "policy_path": tmp_zip}
+        clean, _ = evaluate_policy_on_seeds(
+            model=student, environment=env_66d, seeds=seeds, mode_name="clean", dr_config=DRConfig.clean(), **par
+        )
+        stress, _ = evaluate_policy_on_seeds(
+            model=student,
+            environment=env_66d,
+            seeds=seeds,
+            mode_name="std_stress",
+            dr_config=DRConfig.eval_standard_stress(),
+            **par,
+        )
+    finally:
+        if eval_pool is not None:
+            tmp_zip.unlink(missing_ok=True)
+    return clean, stress
+
+
+def load_teacher(teacher_path: Path | str, device: str) -> Any:
+    """Plain ``SAC.load`` (custom_objects=None) + strict 91D teacher version/shape check."""
+    from stable_baselines3 import SAC
+
+    teacher = SAC.load(str(Path(teacher_path).resolve()), device=device)
+    ver = getattr(teacher, "environment_version", None)
+    if ver != TEACHER_ENV_VERSION:
+        raise ValueError(f"Teacher environment_version={ver!r} != {TEACHER_ENV_VERSION!r}")
+    if tuple(teacher.observation_space.shape) != (PRIVILEGED_OBS_SIZE,):
+        raise ValueError(f"Teacher observation shape {tuple(teacher.observation_space.shape)} != (91,)")
+    if tuple(teacher.action_space.shape) != (ACTION_DIM,):
+        raise ValueError(f"Teacher action shape {tuple(teacher.action_space.shape)} != (6,)")
+    return teacher
+
+
+def verify_student_zip(path: Path, env_66d: PureRLPickPlace10HzEnv) -> Dict[str, Any]:
+    """Gate-1-style check: ``SAC.load(path, env=env_66d, device="cpu")`` with custom_objects=None."""
+    from stable_baselines3 import SAC
+
+    model = SAC.load(str(path), env=env_66d, device="cpu")  # custom_objects=None
+    ver = getattr(model, "environment_version", None)
+    if ver != ACTOR_ENV_VERSION:
+        raise ValueError(f"Student {path.name} environment_version={ver!r} != {ACTOR_ENV_VERSION!r}")
+    if tuple(model.observation_space.shape) != (OBSERVATION_SIZE,):
+        raise ValueError(f"Student {path.name} observation shape {tuple(model.observation_space.shape)} != (66,)")
+    if type(model.policy).__module__.split(".")[0] != "stable_baselines3":
+        raise ValueError(f"Student {path.name} policy class is not a standard SB3 policy")
+    return {"path": str(path), "environment_version": ver, "policy_class": type(model.policy).__name__}
+
+
+# ============================================================================ main loop
+def run_distillation(
+    *,
+    teacher_path: Path | str,
+    run_name: str,
+    config_path: Optional[str | Path] = None,
+    iterations: int = 8,
+    episodes_per_iter: int = 80,
+    epochs_per_iter: int = 25,
+    batch_size: int = 512,
+    lr: float = 3e-4,
+    beta_start: float = 0.8,
+    beta_end: float = 0.0,
+    dr_mode: str = "train_mix",
+    n_envs: int = 16,
+    eval_workers: int = 15,
+    eval_episodes: int = 30,
+    n_critics: int = 3,
+    net_arch: Sequence[int] | str = (256, 256),
+    device: str = "auto",
+    seed: int = 42,
+    max_dataset: int = 300_000,
+    max_steps: int = 300,
+    output_root: Optional[Path | str] = None,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Online DAgger: 91D teacher -> standard 66D SB3 SAC student. Returns the metrics dict."""
+    import torch
+    from stable_baselines3 import SAC
+
+    def log(msg: str) -> None:
+        if verbose:
+            print(msg, flush=True)
+
+    # ---------------------------------------------------------------- validation
+    if Path(str(run_name)).name != str(run_name) or not str(run_name):
+        raise ValueError("run_name must be a plain directory name")
+    if int(iterations) < 1 or int(episodes_per_iter) < 1 or int(epochs_per_iter) < 0:
+        raise ValueError("iterations/episodes_per_iter must be >= 1 and epochs_per_iter >= 0")
+    if not (1 <= int(eval_episodes) <= len(DEV_SEEDS)):
+        raise ValueError(f"eval_episodes must be in [1, {len(DEV_SEEDS)}] (DEV_SEEDS only)")
+    if dr_mode not in DR_MODES:
+        raise ValueError(f"dr_mode must be one of {DR_MODES}")
+    if not (0.0 <= float(beta_start) <= 1.0 and 0.0 <= float(beta_end) <= 1.0):
+        raise ValueError("beta_start / beta_end must be in [0, 1]")
+    if int(n_envs) < 1 or int(eval_workers) < 1 or int(max_steps) < 1 or int(max_dataset) < 1:
+        raise ValueError("n_envs, eval_workers, max_steps and max_dataset must be >= 1")
+    if not (math.isfinite(float(lr)) and float(lr) > 0.0) or int(batch_size) < 1:
+        raise ValueError("lr must be positive and batch_size >= 1")
+    arch = parse_net_arch(net_arch)
+    cfg_path = None if config_path is None else str(Path(config_path).resolve())
+    eval_seeds = list(DEV_SEEDS[: int(eval_episodes)])
+    assert all(s >= 100 for s in eval_seeds), "Seed 0..9 forbidden in distillation validation"
+
+    root = Path(output_root) if output_root is not None else PROJECT_ROOT / "outputs"
+    out_dir = root / str(run_name)
+    if out_dir.exists():
+        raise FileExistsError(f"Run already exists: {out_dir}")
+    # Strict teacher isolation check BEFORE anything is written.
+    teacher = load_teacher(teacher_path, device)
+    out_dir.mkdir(parents=True)
+
+    settings = {
+        "teacher": str(Path(teacher_path).resolve()),
+        "run_name": str(run_name),
+        "config": cfg_path,
+        "iterations": int(iterations),
+        "episodes_per_iter": int(episodes_per_iter),
+        "epochs_per_iter": int(epochs_per_iter),
+        "batch_size": int(batch_size),
+        "lr": float(lr),
+        "beta_start": float(beta_start),
+        "beta_end": float(beta_end),
+        "dr_mode": str(dr_mode),
+        "n_envs": int(n_envs),
+        "eval_workers": int(eval_workers),
+        "eval_episodes": int(eval_episodes),
+        "eval_seeds": [int(eval_seeds[0]), int(eval_seeds[-1]) + 1],
+        "n_critics": int(n_critics),
+        "net_arch": arch,
+        "device": str(device),
+        "seed": int(seed),
+        "max_dataset": int(max_dataset),
+        "max_steps": int(max_steps),
+        "rollout_seed_base": ROLLOUT_SEED_BASE,
+        "teacher_environment_version": TEACHER_ENV_VERSION,
+        "student_environment_version": ACTOR_ENV_VERSION,
+        "loss": "mse(tanh(mean), a_teacher) + 0.01 * mse(log_std, -1.5)",
+    }
+    (out_dir / "run_config.yaml").write_text(
+        yaml.safe_dump({"distillation": settings}, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+
+    # ---------------------------------------------------------------- models / envs
+    env_66d = PureRLPickPlace10HzEnv(config_path=cfg_path, eval_mode=True)
+    if env_66d.environment_version != ACTOR_ENV_VERSION:
+        env_66d.close()
+        raise ValueError(f"66D env version {env_66d.environment_version!r} != {ACTOR_ENV_VERSION!r}")
+    vec_env: Any = None
+    eval_pool: Optional[EvalWorkerPool] = None
+    history: list[Dict[str, Any]] = []
+    best_score: Tuple[float, float, float] = (-math.inf, -math.inf, -math.inf)
+    best_iteration: Optional[int] = None
+    started = time.monotonic()
+    try:
+        student = SAC(
+            "MlpPolicy",
+            env_66d,
+            policy_kwargs={"net_arch": list(arch), "n_critics": int(n_critics)},
+            ent_coef="auto_0.2",
+            target_entropy=-3.0,
+            buffer_size=1000,  # the student never uses its replay buffer during distillation
+            device=device,
+            seed=int(seed),
+            verbose=0,
+        )
+        student.environment_version = ACTOR_ENV_VERSION
+        optimizer = torch.optim.Adam(student.policy.actor.parameters(), lr=float(lr))
+
+        vec_env = make_rollout_vec_env(cfg_path, int(n_envs), int(max_steps), int(seed))
+        vec_env.reset()  # every worker holds a valid episode before env_method resets
+        if int(eval_workers) > 1 and len(eval_seeds) > 1:
+            eval_pool = EvalWorkerPool(
+                n_workers=min(int(eval_workers), len(eval_seeds)),
+                config_path=cfg_path,
+                eval_mode=True,
+                allow_official_seeds=False,
+                obs_mode="actor_66d",
+            )
+
+        dataset = DAggerDataset(int(max_dataset))
+        rng = np.random.default_rng([int(seed), 0xDA66])
+        next_seed = ROLLOUT_SEED_BASE + (int(seed) % 1000) * 100_000
+        csv_path = out_dir / "distill_history.csv"
+        columns = [
+            "iteration",
+            "beta",
+            "episodes",
+            "rollout_steps",
+            "teacher_action_frac",
+            "rollout_success_rate",
+            "dataset_size",
+            "train_loss",
+            "clean_success",
+            "clean_collision",
+            "clean_margin_mm",
+            "stress_success",
+            "stress_collision",
+            "stress_margin_mm",
+            "score_0",
+            "score_1",
+            "score_2",
+            "saved_best",
+            "seconds",
+        ]
+        with csv_path.open("w", newline="", encoding="utf-8") as stream:
+            csv.writer(stream).writerow(columns)
+
+        log(
+            f"DAgger: teacher={Path(teacher_path).name} -> 66D student {arch} | iters={iterations} "
+            f"eps/iter={episodes_per_iter} epochs={epochs_per_iter} dr={dr_mode} n_envs={n_envs} "
+            f"eval={len(eval_seeds)} DEV seeds x2 (workers={eval_workers}) | device={student.device}"
+        )
+        for k in range(int(iterations)):
+            t0 = time.monotonic()
+            beta = dagger_beta(k, int(iterations), float(beta_start), float(beta_end))
+            roll = collect_dagger_episodes(
+                vec_env=vec_env,
+                teacher=teacher,
+                student=student,
+                n_episodes=int(episodes_per_iter),
+                beta=beta,
+                rng=rng,
+                dr_mode=dr_mode,
+                seed_start=next_seed,
+                dataset=dataset,
+            )
+            next_seed = int(roll["next_seed"])
+            loss = train_student_actor(
+                student=student,
+                optimizer=optimizer,
+                dataset=dataset,
+                epochs=int(epochs_per_iter),
+                batch_size=int(batch_size),
+                generator_seed=int(seed) * 1000 + k,
+            )
+            clean, stress = evaluate_student(
+                student=student,
+                env_66d=env_66d,
+                seeds=eval_seeds,
+                eval_pool=eval_pool,
+                eval_workers=int(eval_workers),
+                tmp_zip=out_dir / "_eval_tmp.zip",
+            )
+            score = _compute_validation_score(clean, stress)
+            improved = score > best_score
+            if improved:
+                best_score = score
+                best_iteration = k
+                student.save(str(out_dir / "policy_best"))
+            dt = time.monotonic() - t0
+            rec = {
+                "iteration": k,
+                "beta": beta,
+                "episodes": roll["episodes"],
+                "rollout_steps": roll["steps"],
+                "teacher_action_frac": roll["teacher_action_frac"],
+                "rollout_success_rate": roll["rollout_success_rate"],
+                "dataset_size": dataset.size,
+                "train_loss": loss,
+                "clean_success": clean["success_rate"],
+                "clean_collision": clean["collision_rate"],
+                "clean_margin_mm": clean["mean_margin_mm"],
+                "stress_success": stress["success_rate"],
+                "stress_collision": stress["collision_rate"],
+                "stress_margin_mm": stress["mean_margin_mm"],
+                "score_0": score[0],
+                "score_1": score[1],
+                "score_2": score[2],
+                "saved_best": int(improved),
+                "seconds": dt,
+            }
+            history.append({**rec, "dr_counts": roll["dr_counts"]})
+            with csv_path.open("a", newline="", encoding="utf-8") as stream:
+                csv.writer(stream).writerow([rec[c] for c in columns])
+            log(
+                f"  [DAgger {k + 1}/{iterations}] beta={beta:.2f} steps={roll['steps']} "
+                f"teacher_frac={roll['teacher_action_frac']:.2f} roll_succ={100 * roll['rollout_success_rate']:4.1f}% "
+                f"|D|={dataset.size} loss={loss:.5f} | Clean={100 * clean['success_rate']:5.1f}% "
+                f"col={100 * clean['collision_rate']:4.1f}% | Stress={100 * stress['success_rate']:5.1f}% "
+                f"col={100 * stress['collision_rate']:4.1f}% | score={score} ({dt:.1f}s)"
+                + (" *NEW BEST*" if improved else "")
+            )
+
+        student.save(str(out_dir / "policy_final"))
+        final_zip = out_dir / "policy_final.zip"
+        best_zip = out_dir / "policy_best.zip"
+        verified = [verify_student_zip(final_zip, env_66d)]
+        if best_zip.is_file():
+            verified.append(verify_student_zip(best_zip, env_66d))
+        elapsed = time.monotonic() - started
+        metrics: Dict[str, Any] = {
+            "run_name": str(run_name),
+            "environment_version": ACTOR_ENV_VERSION,
+            "teacher": str(Path(teacher_path).resolve()),
+            "teacher_environment_version": TEACHER_ENV_VERSION,
+            "iterations": int(iterations),
+            "dataset_size": int(dataset.size),
+            "dataset_total_added": int(dataset.total_added),
+            "best_iteration": best_iteration,
+            "best_score": list(best_score) if best_iteration is not None else None,
+            "policy_best": str(best_zip) if best_zip.is_file() else None,
+            "policy_final": str(final_zip),
+            "verified_cpu_load": verified,
+            "seconds": elapsed,
+            "history": history,
+        }
+        (out_dir / "metrics.json").write_text(
+            json.dumps(metrics, indent=2, ensure_ascii=False, default=str), encoding="utf-8"
+        )
+        log(f"Saved: {final_zip}" + (f" | best: {best_zip} (iter {best_iteration})" if best_zip.is_file() else ""))
+        return metrics
+    finally:
+        if eval_pool is not None:
+            eval_pool.close()
+        if vec_env is not None:
+            vec_env.close()
+        env_66d.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Online DAgger: privileged 91D SAC teacher -> standard 66D SB3 SAC student (Plan B)."
+    )
+    parser.add_argument("--teacher", required=True, help="91D teacher .zip (obs91_teacher_v1)")
+    parser.add_argument("--run-name", required=True)
+    parser.add_argument("--config", default=None, help="Path to config.yaml (default: pure_rl/config.yaml)")
+    parser.add_argument("--iterations", type=int, default=8)
+    parser.add_argument("--episodes-per-iter", type=int, default=80)
+    parser.add_argument("--epochs-per-iter", type=int, default=25)
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--beta-start", type=float, default=0.8)
+    parser.add_argument("--beta-end", type=float, default=0.0)
+    parser.add_argument("--dr-mode", choices=DR_MODES, default="train_mix")
+    parser.add_argument("--n-envs", type=int, default=16)
+    parser.add_argument("--eval-workers", type=int, default=15)
+    parser.add_argument("--eval-episodes", type=int, default=30, help="First N DEV seeds (100..129)")
+    parser.add_argument("--n-critics", type=int, default=3)
+    parser.add_argument("--net-arch", default="256,256")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--max-dataset", type=int, default=300_000)
+    parser.add_argument("--max-steps", type=int, default=300, help="Rollout episode horizon (<= 300)")
+    args = parser.parse_args()
+
+    teacher_path = Path(args.teacher).expanduser().resolve()
+    if not teacher_path.is_file():
+        parser.error(f"--teacher file not found: {teacher_path}")
+    try:
+        net_arch = parse_net_arch(args.net_arch)
+    except ValueError as exc:
+        parser.error(str(exc))
+    run_distillation(
+        teacher_path=teacher_path,
+        run_name=args.run_name,
+        config_path=args.config,
+        iterations=args.iterations,
+        episodes_per_iter=args.episodes_per_iter,
+        epochs_per_iter=args.epochs_per_iter,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        beta_start=args.beta_start,
+        beta_end=args.beta_end,
+        dr_mode=args.dr_mode,
+        n_envs=args.n_envs,
+        eval_workers=args.eval_workers,
+        eval_episodes=args.eval_episodes,
+        n_critics=args.n_critics,
+        net_arch=net_arch,
+        device=args.device,
+        seed=args.seed,
+        max_dataset=args.max_dataset,
+        max_steps=args.max_steps,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
