@@ -10,6 +10,14 @@
 - Rollouts use training seeds ``>= 30000`` only; validation uses ``DEV_SEEDS`` (100..129).
   Sealed Seed 0..9 are never touched.
 
+DAgger v2 (Stage B-3):
+- Phase C DR follows ``--config`` (``curriculum.phase_c_*`` via ``phase_c_dr_from_config``);
+  ``--dr-mode polish_mix`` = 30% Clean / 30% Std (Phase B Train DR) / 40% Phase C (config).
+- ``--keep-failed-steps K``: failed episodes contribute only their FIRST K labelled steps
+  (successful episodes are kept in full; ``K = 0`` keeps everything) -> no failure-outlier flooding.
+- Cosine-annealed distillation lr (``--lr`` -> ``--lr-end``) and an outlier-robust
+  ``0.5 * MSE + 0.5 * SmoothL1(beta=0.1)`` actor loss with a ``log_std -> -2.2`` anchor.
+
 Run: ``python3 -m pure_rl.distill --teacher outputs/<teacher_run>/policy_best.zip --run-name <name>``
 """
 
@@ -23,6 +31,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import argparse
 import csv
+import dataclasses
 import json
 import math
 import time
@@ -33,7 +42,7 @@ import numpy as np
 import yaml
 
 from . import PROJECT_ROOT
-from .env import DRConfig, PureRLPickPlace10HzEnv
+from .env import DRConfig, PureRLPickPlace10HzEnv, load_config, phase_c_dr_from_config
 from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
 from .observation import (
     ACTOR_ENV_VERSION,
@@ -43,11 +52,19 @@ from .observation import (
 )
 from .train import _compute_validation_score
 
-DR_MODES = ("clean", "train_mix", "phase_c")
+DR_MODES = ("clean", "train_mix", "phase_c", "polish_mix")
+# (p_clean, p_std) of the mixed modes; the remainder is Phase C DR (from --config).
+DR_MIX_PROBS: Dict[str, Tuple[float, float]] = {
+    "train_mix": (0.40, 0.40),  # 40% Clean / 40% Std / 20% Phase C
+    "polish_mix": (0.30, 0.30),  # 30% Clean / 30% Std / 40% Phase C (polish)
+}
 ROLLOUT_SEED_BASE = 30000
 ACTION_DIM = 6
-STD_ANCHOR_LOG_STD = -1.5
+STD_ANCHOR_LOG_STD = -2.2  # std ~= 0.11
 STD_ANCHOR_COEF = 0.01
+SMOOTH_L1_BETA = 0.1
+KEEP_FAILED_STEPS_DEFAULT = 80
+LR_END_DEFAULT = 3e-5
 
 
 # ============================================================================ helpers
@@ -59,20 +76,47 @@ def dagger_beta(k: int, iterations: int, beta_start: float, beta_end: float) -> 
     return float(beta_end + (beta_start - beta_end) * frac)
 
 
-def sample_dr_config(rng: np.random.Generator, dr_mode: str) -> Tuple[str, DRConfig]:
-    """``clean``: nominal; ``phase_c``: Phase C ExtDR; ``train_mix``: 40% / 40% Std / 20% Phase C."""
+def cosine_lr(k: int, iterations: int, lr: float, lr_end: float) -> float:
+    """Cosine-annealed distillation lr: ``lr`` at k=0 -> ``lr_end`` at k=iterations-1."""
+    if int(iterations) <= 1:
+        return float(lr)
+    t = min(1.0, max(0.0, float(k) / float(int(iterations) - 1)))
+    return float(lr_end + 0.5 * (float(lr) - float(lr_end)) * (1.0 + math.cos(math.pi * t)))
+
+
+def phase_c_dr_for_config(config_path: Optional[str | Path] = None) -> DRConfig:
+    """Phase C DR from ``curriculum.phase_c_*`` of ``config_path`` (default config -> stock Phase C)."""
+    config = load_config(config_path)
+    return phase_c_dr_from_config(config.get("curriculum") or {})
+
+
+def sample_dr_config(
+    rng: np.random.Generator, dr_mode: str, phase_c_dr: Optional[DRConfig] = None
+) -> Tuple[str, DRConfig]:
+    """Per-episode rollout DR.
+
+    - ``clean``: nominal;
+    - ``phase_c``: 100% Phase C DR;
+    - ``train_mix``: 40% Clean / 40% Std (Phase B Train DR) / 20% Phase C;
+    - ``polish_mix``: 30% Clean / 30% Std (Phase B Train DR) / 40% Phase C.
+
+    ``phase_c_dr`` is the ``--config`` Phase C DR (``phase_c_dr_for_config``); ``None`` -> the stock
+    ``DRConfig.phase_c_ext()``. A fresh copy is returned every call (no aliasing between envs).
+    """
+    if dr_mode not in DR_MODES:
+        raise ValueError(f"dr_mode must be one of {DR_MODES}, got {dr_mode!r}")
     if dr_mode == "clean":
         return "clean", DRConfig.clean()
+    phase_c = phase_c_dr if phase_c_dr is not None else DRConfig.phase_c_ext()
     if dr_mode == "phase_c":
-        return "phase_c_ext", DRConfig.phase_c_ext()
-    if dr_mode != "train_mix":
-        raise ValueError(f"dr_mode must be one of {DR_MODES}, got {dr_mode!r}")
+        return "phase_c_ext", dataclasses.replace(phase_c)
+    p_clean, p_std = DR_MIX_PROBS[dr_mode]
     u = float(rng.random())
-    if u < 0.40:
+    if u < p_clean:
         return "clean", DRConfig.clean()
-    if u < 0.80:
+    if u < p_clean + p_std:
         return "phase_b_std", DRConfig.phase_b_std()
-    return "phase_c_ext", DRConfig.phase_c_ext()
+    return "phase_c_ext", dataclasses.replace(phase_c)
 
 
 def parse_net_arch(text: str | Sequence[int]) -> list[int]:
@@ -153,27 +197,42 @@ def collect_dagger_episodes(
     dr_mode: str,
     seed_start: int,
     dataset: DAggerDataset,
+    keep_failed_steps: int = KEEP_FAILED_STEPS_DEFAULT,
+    phase_c_dr: Optional[DRConfig] = None,
 ) -> Dict[str, Any]:
-    """Collect ``n_episodes`` full ``ready`` episodes; label EVERY visited state with the teacher.
+    """Collect ``n_episodes`` full ``ready`` episodes; label every visited state with the teacher.
 
     Each step: ``a_teacher = teacher(obs_91d)``, ``a_student = student(obs_91d[:, :66])``; the executed
     action is ``a_teacher`` with probability ``beta`` (per env, per step), else ``a_student``.
+
+    Labelled ``(obs_66d, target_action)`` pairs are buffered PER ENV / PER EPISODE and only written to
+    ``dataset`` when that episode finishes: a successful episode (``info["is_success"]``) contributes
+    ALL of its steps; a failed one contributes all steps if ``keep_failed_steps <= 0`` else only its
+    FIRST ``keep_failed_steps`` steps (the rest are counted as ``steps_dropped``). The per-env buffer
+    is cleared on ``done`` and on every reset, so consecutive episodes never bleed together.
     """
     if int(seed_start) < ROLLOUT_SEED_BASE:
         raise ValueError(f"DAgger rollout seeds must be >= {ROLLOUT_SEED_BASE} (Seed 0..9 sealed)")
+    keep_failed = int(keep_failed_steps)
     n_envs = int(vec_env.num_envs)
     obs = np.zeros((n_envs, PRIVILEGED_OBS_SIZE), dtype=np.float32)
+    ep_obs: list[list[np.ndarray]] = [[] for _ in range(n_envs)]
+    ep_act: list[list[np.ndarray]] = [[] for _ in range(n_envs)]
     next_seed = int(seed_start)
     episodes_done = 0
     steps = 0
+    steps_kept = 0
+    steps_dropped = 0
     teacher_steps = 0
     successes = 0
+    episode_lengths: list[int] = []
+    episode_successes: list[bool] = []
     dr_counts: Dict[str, int] = {}
     while episodes_done < int(n_episodes):
         n_active = min(n_envs, int(n_episodes) - episodes_done)
         active = np.zeros(n_envs, dtype=bool)
         for i in range(n_active):
-            dr_name, dr = sample_dr_config(rng, dr_mode)
+            dr_name, dr = sample_dr_config(rng, dr_mode, phase_c_dr)
             dr_counts[dr_name] = dr_counts.get(dr_name, 0) + 1
             vec_env.env_method("set_dr_config", dr, indices=[i])
             o, _info = vec_env.env_method(
@@ -181,6 +240,8 @@ def collect_dagger_episodes(
             )[0]
             next_seed += 1
             obs[i] = np.asarray(o, dtype=np.float32)
+            ep_obs[i] = []
+            ep_act[i] = []
             active[i] = True
         while active.any():
             obs_66d = np.ascontiguousarray(obs[:, :OBSERVATION_SIZE])
@@ -191,8 +252,10 @@ def collect_dagger_episodes(
             use_teacher = rng.random(n_envs) < float(beta)
             actions = np.where(use_teacher[:, None], a_teacher, a_student).astype(np.float32)
             # Targets in the policy's scaled [-1, 1] space (identity for Box(-1, 1, (6,))).
-            targets = np.asarray(student.policy.scale_action(a_teacher), dtype=np.float32)
-            dataset.add_batch(obs_66d[active], targets[active])
+            targets = np.asarray(student.policy.scale_action(a_teacher), dtype=np.float32).reshape(n_envs, -1)
+            for i in np.flatnonzero(active):
+                ep_obs[i].append(np.array(obs_66d[i], dtype=np.float32, copy=True))
+                ep_act[i].append(np.array(targets[i], dtype=np.float32, copy=True))
             steps += int(active.sum())
             teacher_steps += int((use_teacher & active).sum())
             new_obs, _rew, dones, infos = vec_env.step(actions)
@@ -200,11 +263,28 @@ def collect_dagger_episodes(
                 if active[i] and bool(dones[i]):
                     active[i] = False
                     episodes_done += 1
-                    successes += int(bool(infos[i].get("is_success", False)))
+                    success = bool(infos[i].get("is_success", False))
+                    successes += int(success)
+                    n_ep = len(ep_obs[i])
+                    n_keep = n_ep if (success or keep_failed <= 0) else min(n_ep, keep_failed)
+                    if n_keep > 0:
+                        dataset.add_batch(np.stack(ep_obs[i][:n_keep]), np.stack(ep_act[i][:n_keep]))
+                    steps_kept += n_keep
+                    steps_dropped += n_ep - n_keep
+                    episode_lengths.append(n_ep)
+                    episode_successes.append(success)
+                    ep_obs[i] = []
+                    ep_act[i] = []
             obs = np.asarray(new_obs, dtype=np.float32).reshape(n_envs, PRIVILEGED_OBS_SIZE)
     return {
         "episodes": int(episodes_done),
         "steps": int(steps),
+        "steps_kept": int(steps_kept),
+        "steps_dropped": int(steps_dropped),
+        "success_episodes": int(successes),
+        "failed_episodes": int(episodes_done - successes),
+        "episode_lengths": episode_lengths,
+        "episode_successes": episode_successes,
         "teacher_action_frac": float(teacher_steps / max(1, steps)),
         "rollout_success_rate": float(successes / max(1, episodes_done)),
         "dr_counts": dr_counts,
@@ -221,7 +301,11 @@ def train_student_actor(
     batch_size: int,
     generator_seed: int,
 ) -> float:
-    """Regress ``tanh(mean)`` of the SB3 SAC actor onto the teacher actions (+ log-std anchor)."""
+    """Regress ``tanh(mean)`` of the SB3 SAC actor onto the teacher actions (+ log-std anchor).
+
+    ``loss = 0.5 * MSE + 0.5 * SmoothL1(beta=0.1) + STD_ANCHOR_COEF * MSE(log_std, STD_ANCHOR_LOG_STD)``
+    (the SmoothL1 half is linear beyond 0.1, i.e. robust to the remaining outlier labels).
+    """
     import torch
     import torch.nn.functional as F
 
@@ -247,8 +331,10 @@ def train_student_actor(
                 target_act_t = act_all[idx]
                 mean_actions, log_std, _ = actor.get_action_dist_params(obs_t)
                 pred_det = torch.tanh(mean_actions)
-                loss = F.mse_loss(pred_det, target_act_t) + STD_ANCHOR_COEF * F.mse_loss(
-                    log_std, torch.full_like(log_std, STD_ANCHOR_LOG_STD)
+                loss = (
+                    0.5 * F.mse_loss(pred_det, target_act_t)
+                    + 0.5 * F.smooth_l1_loss(pred_det, target_act_t, beta=SMOOTH_L1_BETA)
+                    + STD_ANCHOR_COEF * F.mse_loss(log_std, torch.full_like(log_std, STD_ANCHOR_LOG_STD))
                 )
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -332,6 +418,8 @@ def run_distillation(
     epochs_per_iter: int = 25,
     batch_size: int = 512,
     lr: float = 3e-4,
+    lr_end: float = LR_END_DEFAULT,
+    keep_failed_steps: int = KEEP_FAILED_STEPS_DEFAULT,
     beta_start: float = 0.8,
     beta_end: float = 0.0,
     dr_mode: str = "train_mix",
@@ -370,8 +458,14 @@ def run_distillation(
         raise ValueError("n_envs, eval_workers, max_steps and max_dataset must be >= 1")
     if not (math.isfinite(float(lr)) and float(lr) > 0.0) or int(batch_size) < 1:
         raise ValueError("lr must be positive and batch_size >= 1")
+    if not (math.isfinite(float(lr_end)) and float(lr_end) >= 0.0):
+        raise ValueError("lr_end must be a finite float >= 0")
+    if int(keep_failed_steps) < 0:
+        raise ValueError("keep_failed_steps must be >= 0 (0 = keep every step of failed episodes)")
     arch = parse_net_arch(net_arch)
     cfg_path = None if config_path is None else str(Path(config_path).resolve())
+    # Phase C DR of THIS run's --config (every curriculum.phase_c_* key; stock values if omitted).
+    phase_c_dr = phase_c_dr_for_config(cfg_path)
     eval_seeds = list(DEV_SEEDS[: int(eval_episodes)])
     assert all(s >= 100 for s in eval_seeds), "Seed 0..9 forbidden in distillation validation"
 
@@ -392,9 +486,13 @@ def run_distillation(
         "epochs_per_iter": int(epochs_per_iter),
         "batch_size": int(batch_size),
         "lr": float(lr),
+        "lr_end": float(lr_end),
+        "lr_schedule": "cosine(lr -> lr_end over iterations)",
+        "keep_failed_steps": int(keep_failed_steps),
         "beta_start": float(beta_start),
         "beta_end": float(beta_end),
         "dr_mode": str(dr_mode),
+        "phase_c_dr": phase_c_dr.to_dict(),
         "n_envs": int(n_envs),
         "eval_workers": int(eval_workers),
         "eval_episodes": int(eval_episodes),
@@ -408,7 +506,10 @@ def run_distillation(
         "rollout_seed_base": ROLLOUT_SEED_BASE,
         "teacher_environment_version": TEACHER_ENV_VERSION,
         "student_environment_version": ACTOR_ENV_VERSION,
-        "loss": "mse(tanh(mean), a_teacher) + 0.01 * mse(log_std, -1.5)",
+        "loss": (
+            f"0.5 * mse(tanh(mean), a_teacher) + 0.5 * smooth_l1(tanh(mean), a_teacher, beta={SMOOTH_L1_BETA}) "
+            f"+ {STD_ANCHOR_COEF} * mse(log_std, {STD_ANCHOR_LOG_STD})"
+        ),
     }
     (out_dir / "run_config.yaml").write_text(
         yaml.safe_dump({"distillation": settings}, sort_keys=False, allow_unicode=True), encoding="utf-8"
@@ -424,6 +525,8 @@ def run_distillation(
     history: list[Dict[str, Any]] = []
     best_score: Tuple[float, float, float] = (-math.inf, -math.inf, -math.inf)
     best_iteration: Optional[int] = None
+    steps_kept_total = 0
+    steps_dropped_total = 0
     started = time.monotonic()
     try:
         student = SAC(
@@ -458,8 +561,11 @@ def run_distillation(
         columns = [
             "iteration",
             "beta",
+            "lr",
             "episodes",
             "rollout_steps",
+            "steps_kept",
+            "steps_dropped",
             "teacher_action_frac",
             "rollout_success_rate",
             "dataset_size",
@@ -467,9 +573,11 @@ def run_distillation(
             "clean_success",
             "clean_collision",
             "clean_margin_mm",
+            "clean_rms_da",
             "stress_success",
             "stress_collision",
             "stress_margin_mm",
+            "stress_rms_da",
             "score_0",
             "score_1",
             "score_2",
@@ -482,11 +590,16 @@ def run_distillation(
         log(
             f"DAgger: teacher={Path(teacher_path).name} -> 66D student {arch} | iters={iterations} "
             f"eps/iter={episodes_per_iter} epochs={epochs_per_iter} dr={dr_mode} n_envs={n_envs} "
-            f"eval={len(eval_seeds)} DEV seeds x2 (workers={eval_workers}) | device={student.device}"
+            f"eval={len(eval_seeds)} DEV seeds x2 (workers={eval_workers}) | device={student.device} | "
+            f"lr={float(lr):g}->{float(lr_end):g} (cosine) keep_failed={int(keep_failed_steps)} "
+            f"max_steps={int(max_steps)}"
         )
         for k in range(int(iterations)):
             t0 = time.monotonic()
             beta = dagger_beta(k, int(iterations), float(beta_start), float(beta_end))
+            lr_k = cosine_lr(k, int(iterations), float(lr), float(lr_end))
+            for group in optimizer.param_groups:
+                group["lr"] = lr_k
             roll = collect_dagger_episodes(
                 vec_env=vec_env,
                 teacher=teacher,
@@ -497,8 +610,12 @@ def run_distillation(
                 dr_mode=dr_mode,
                 seed_start=next_seed,
                 dataset=dataset,
+                keep_failed_steps=int(keep_failed_steps),
+                phase_c_dr=phase_c_dr,
             )
             next_seed = int(roll["next_seed"])
+            steps_kept_total += int(roll["steps_kept"])
+            steps_dropped_total += int(roll["steps_dropped"])
             loss = train_student_actor(
                 student=student,
                 optimizer=optimizer,
@@ -525,8 +642,11 @@ def run_distillation(
             rec = {
                 "iteration": k,
                 "beta": beta,
+                "lr": lr_k,
                 "episodes": roll["episodes"],
                 "rollout_steps": roll["steps"],
+                "steps_kept": roll["steps_kept"],
+                "steps_dropped": roll["steps_dropped"],
                 "teacher_action_frac": roll["teacher_action_frac"],
                 "rollout_success_rate": roll["rollout_success_rate"],
                 "dataset_size": dataset.size,
@@ -534,9 +654,11 @@ def run_distillation(
                 "clean_success": clean["success_rate"],
                 "clean_collision": clean["collision_rate"],
                 "clean_margin_mm": clean["mean_margin_mm"],
+                "clean_rms_da": clean["mean_rms_da"],
                 "stress_success": stress["success_rate"],
                 "stress_collision": stress["collision_rate"],
                 "stress_margin_mm": stress["mean_margin_mm"],
+                "stress_rms_da": stress["mean_rms_da"],
                 "score_0": score[0],
                 "score_1": score[1],
                 "score_2": score[2],
@@ -547,11 +669,13 @@ def run_distillation(
             with csv_path.open("a", newline="", encoding="utf-8") as stream:
                 csv.writer(stream).writerow([rec[c] for c in columns])
             log(
-                f"  [DAgger {k + 1}/{iterations}] beta={beta:.2f} steps={roll['steps']} "
+                f"  [DAgger {k + 1}/{iterations}] beta={beta:.2f} lr={lr_k:.2e} steps={roll['steps']} "
+                f"kept={roll['steps_kept']} dropped={roll['steps_dropped']} "
                 f"teacher_frac={roll['teacher_action_frac']:.2f} roll_succ={100 * roll['rollout_success_rate']:4.1f}% "
                 f"|D|={dataset.size} loss={loss:.5f} | Clean={100 * clean['success_rate']:5.1f}% "
-                f"col={100 * clean['collision_rate']:4.1f}% | Stress={100 * stress['success_rate']:5.1f}% "
-                f"col={100 * stress['collision_rate']:4.1f}% | score={score} ({dt:.1f}s)"
+                f"col={100 * clean['collision_rate']:4.1f}% rms_da={float(clean['mean_rms_da']):.4f} | "
+                f"Stress={100 * stress['success_rate']:5.1f}% col={100 * stress['collision_rate']:4.1f}% "
+                f"rms_da={float(stress['mean_rms_da']):.4f} | score={score} ({dt:.1f}s)"
                 + (" *NEW BEST*" if improved else "")
             )
 
@@ -570,6 +694,12 @@ def run_distillation(
             "iterations": int(iterations),
             "dataset_size": int(dataset.size),
             "dataset_total_added": int(dataset.total_added),
+            "steps_kept_total": int(steps_kept_total),
+            "steps_dropped_total": int(steps_dropped_total),
+            "keep_failed_steps": int(keep_failed_steps),
+            "dr_mode": str(dr_mode),
+            "lr": float(lr),
+            "lr_end": float(lr_end),
             "best_iteration": best_iteration,
             "best_score": list(best_score) if best_iteration is not None else None,
             "policy_best": str(best_zip) if best_zip.is_file() else None,
@@ -581,7 +711,10 @@ def run_distillation(
         (out_dir / "metrics.json").write_text(
             json.dumps(metrics, indent=2, ensure_ascii=False, default=str), encoding="utf-8"
         )
-        log(f"Saved: {final_zip}" + (f" | best: {best_zip} (iter {best_iteration})" if best_zip.is_file() else ""))
+        log(
+            f"Saved: {final_zip}" + (f" | best: {best_zip} (iter {best_iteration})" if best_zip.is_file() else "")
+            + f" | steps kept={steps_kept_total} dropped={steps_dropped_total}"
+        )
         return metrics
     finally:
         if eval_pool is not None:
@@ -602,10 +735,26 @@ def main() -> int:
     parser.add_argument("--episodes-per-iter", type=int, default=80)
     parser.add_argument("--epochs-per-iter", type=int, default=25)
     parser.add_argument("--batch-size", type=int, default=512)
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr", type=float, default=3e-4, help="Distillation lr at iteration 0")
+    parser.add_argument(
+        "--lr-end", type=float, default=LR_END_DEFAULT, help="Cosine-annealed lr at the last iteration"
+    )
+    parser.add_argument(
+        "--keep-failed-steps",
+        type=int,
+        default=KEEP_FAILED_STEPS_DEFAULT,
+        help="Failed episodes contribute only their first K labelled steps (0 = keep all); "
+        "successful episodes are always kept in full.",
+    )
     parser.add_argument("--beta-start", type=float, default=0.8)
     parser.add_argument("--beta-end", type=float, default=0.0)
-    parser.add_argument("--dr-mode", choices=DR_MODES, default="train_mix")
+    parser.add_argument(
+        "--dr-mode",
+        choices=DR_MODES,
+        default="train_mix",
+        help="clean | train_mix (40/40/20 Clean/Std/PhaseC) | phase_c (100%% PhaseC) | "
+        "polish_mix (30/30/40); Phase C DR comes from --config curriculum.phase_c_*",
+    )
     parser.add_argument("--n-envs", type=int, default=16)
     parser.add_argument("--eval-workers", type=int, default=15)
     parser.add_argument("--eval-episodes", type=int, default=30, help="First N DEV seeds (100..129)")
@@ -620,6 +769,12 @@ def main() -> int:
     teacher_path = Path(args.teacher).expanduser().resolve()
     if not teacher_path.is_file():
         parser.error(f"--teacher file not found: {teacher_path}")
+    if args.max_steps < 1:
+        parser.error("--max-steps must be >= 1")
+    if args.keep_failed_steps < 0:
+        parser.error("--keep-failed-steps must be >= 0 (0 = keep all)")
+    if not (math.isfinite(args.lr_end) and args.lr_end >= 0.0):
+        parser.error("--lr-end must be a finite float >= 0")
     try:
         net_arch = parse_net_arch(args.net_arch)
     except ValueError as exc:
@@ -633,6 +788,8 @@ def main() -> int:
         epochs_per_iter=args.epochs_per_iter,
         batch_size=args.batch_size,
         lr=args.lr,
+        lr_end=args.lr_end,
+        keep_failed_steps=args.keep_failed_steps,
         beta_start=args.beta_start,
         beta_end=args.beta_end,
         dr_mode=args.dr_mode,

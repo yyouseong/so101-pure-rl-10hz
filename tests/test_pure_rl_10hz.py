@@ -1180,20 +1180,23 @@ def test_config_polish_dr_and_resume_overrides(tmp_path: Path) -> None:
     assert set(polish["training"]) == set(base["training"])
     assert changed("training") == {
         "total_timesteps": 300000,
-        "learning_rate": 0.0001,
-        "min_ent_coef": 0.01,
+        "learning_rate": 0.00003,
+        "target_entropy": -5.0,
+        "min_ent_coef": 0.008,
         "min_ent_coef_final": 0.003,
     }
     pt = polish["training"]
+    assert isinstance(pt["learning_rate"], float) and pt["learning_rate"] == pytest.approx(3e-5)
     assert (pt["n_envs"], pt["gradient_steps"], pt["batch_size"], pt["eval_workers"]) == (48, 24, 1024, 15)
     assert (pt["validation_interval"], pt["checkpoint_frequency"], pt["buffer_size"]) == (25000, 50000, 1000000)
     assert (pt["n_critics"], pt["network_architecture"], pt["ent_coef"]) == (3, [256, 256], "auto_0.2")
     assert (float(pt["target_entropy"]), float(pt["tau"]), float(pt["gamma"]), int(pt["learning_starts"])) == (
-        -3.0,
+        -5.0,
         0.005,
         0.99,
         5000,
     )
+    assert float(base["training"]["target_entropy"]) == -3.0  # default config.yaml untouched
 
     # ---- (1) polish Phase C DR via GatedCurriculum (Level 6) and the legacy schedule.
     cur6 = GatedCurriculum(polish["curriculum"], start_level=PHASE_C_LEVEL)
@@ -1373,4 +1376,493 @@ def test_config_polish_dr_and_resume_overrides(tmp_path: Path) -> None:
         a3, _ = loaded_v.predict(obs, deterministic=True)
         assert np.allclose(a1, a2, atol=1e-6) and np.allclose(a1, a3, atol=1e-6)
     finally:
+        env.close()
+
+
+# =============================================================================
+# DAgger v2: polish_mix DR, keep-failed-steps truncation, cosine lr, robust loss
+# =============================================================================
+class _FakeDAggerVecEnv:
+    """Minimal VecEnv stand-in for ``collect_dagger_episodes``.
+
+    Episode ``e = seed - seed_start`` lasts ``lengths[e]`` steps and ends with ``is_success =
+    successes[e]``. Observations encode ``obs[0] = e`` and ``obs[1] = step``; idle / auto-reset
+    observations are ``-1`` so any cross-episode bleed is visible in the dataset.
+    """
+
+    def __init__(self, n_envs: int, seed_start: int, lengths: list[int], successes: list[bool]) -> None:
+        self.num_envs = int(n_envs)
+        self.seed_start = int(seed_start)
+        self.lengths = list(lengths)
+        self.successes = list(successes)
+        self.ep = [-1] * self.num_envs
+        self.t = [0] * self.num_envs
+        self.running = [False] * self.num_envs
+        self.dr_configs: list[DRConfig] = []
+
+    def _obs(self, i: int) -> np.ndarray:
+        o = np.zeros(PRIVILEGED_OBS_SIZE, dtype=np.float32)
+        o[0], o[1] = float(self.ep[i]), float(self.t[i])
+        return o
+
+    def env_method(self, name: str, *args: Any, indices: Any = None, **kwargs: Any) -> list[Any]:
+        (i,) = indices
+        if name == "set_dr_config":
+            self.dr_configs.append(args[0])
+            return [None]
+        assert name == "reset" and kwargs["options"] == {"reset_stage": "ready"}
+        self.ep[i] = int(kwargs["seed"]) - self.seed_start
+        self.t[i] = 0
+        self.running[i] = True
+        return [(self._obs(i), {})]
+
+    def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
+        assert np.asarray(actions).shape == (self.num_envs, 6)
+        obs = np.full((self.num_envs, PRIVILEGED_OBS_SIZE), -1.0, dtype=np.float32)
+        dones = np.zeros(self.num_envs, dtype=bool)
+        infos: list[dict[str, Any]] = [{} for _ in range(self.num_envs)]
+        for i in range(self.num_envs):
+            if not self.running[i]:
+                continue
+            self.t[i] += 1
+            if self.t[i] >= self.lengths[self.ep[i]]:
+                dones[i] = True
+                infos[i] = {"is_success": bool(self.successes[self.ep[i]])}
+                self.running[i] = False
+            else:
+                obs[i] = self._obs(i)
+        return obs, np.zeros(self.num_envs, dtype=np.float32), dones, infos
+
+
+class _ZeroPolicy:
+    """Teacher / student stand-in: zero actions, identity ``policy.scale_action``."""
+
+    def __init__(self) -> None:
+        self.policy = self
+
+    def predict(self, obs: np.ndarray, deterministic: bool = True) -> tuple[np.ndarray, None]:
+        return np.zeros((np.asarray(obs).shape[0], 6), dtype=np.float32), None
+
+    @staticmethod
+    def scale_action(action: np.ndarray) -> np.ndarray:
+        return np.asarray(action, dtype=np.float32)
+
+
+def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
+    import csv
+
+    import torch.nn.functional as TF
+    import yaml
+
+    from pure_rl.distill import (
+        DR_MODES,
+        ROLLOUT_SEED_BASE,
+        STD_ANCHOR_COEF,
+        STD_ANCHOR_LOG_STD,
+        DAggerDataset,
+        collect_dagger_episodes,
+        cosine_lr,
+        phase_c_dr_for_config,
+        run_distillation,
+        sample_dr_config,
+        train_student_actor,
+    )
+
+    assert DR_MODES == ("clean", "train_mix", "phase_c", "polish_mix")
+    assert STD_ANCHOR_LOG_STD == -2.2
+
+    # ---- (1) --config Phase C DR (config_polish.yaml) inside every DR mode.
+    polish_dr = phase_c_dr_for_config(POLISH_CONFIG_PATH)
+    assert polish_dr.vel_scale_range == (0.60, 1.00)
+    assert polish_dr.joint_zero_bias_deg == 1.0
+    assert polish_dr.empty_grip_prob == 0.25
+    assert polish_dr.xy_bias_max_m == 0.0075 and polish_dr.friction_scale_range == (0.60, 1.40)
+    assert phase_c_dr_for_config(None) == DRConfig.phase_c_ext()  # default config.yaml -> stock Phase C
+
+    n = 3000
+    for mode, (p_clean, p_std) in (("polish_mix", (0.30, 0.30)), ("train_mix", (0.40, 0.40))):
+        rng = np.random.default_rng(123)
+        counts = {"clean": 0, "phase_b_std": 0, "phase_c_ext": 0}
+        for _ in range(n):
+            name, dr = sample_dr_config(rng, mode, polish_dr)
+            counts[name] += 1
+            if name == "phase_c_ext":
+                assert dr == polish_dr and dr is not polish_dr  # fresh copy, no aliasing
+                assert dr.vel_scale_range == (0.60, 1.00)
+                assert dr.joint_zero_bias_deg == 1.0
+                assert dr.empty_grip_prob == 0.25
+            elif name == "phase_b_std":
+                assert dr == DRConfig.phase_b_std()
+            else:
+                assert not dr.enabled
+        assert abs(counts["clean"] / n - p_clean) < 0.04, (mode, counts)
+        assert abs(counts["phase_b_std"] / n - p_std) < 0.04, (mode, counts)
+        assert abs(counts["phase_c_ext"] / n - (1.0 - p_clean - p_std)) < 0.04, (mode, counts)
+    rng = np.random.default_rng(0)
+    name, dr = sample_dr_config(rng, "phase_c", polish_dr)
+    assert name == "phase_c_ext" and dr == polish_dr
+    assert sample_dr_config(rng, "phase_c")[1] == DRConfig.phase_c_ext()  # no config -> stock Phase C
+    assert not sample_dr_config(rng, "clean", polish_dr)[1].enabled
+    with pytest.raises(ValueError):
+        sample_dr_config(rng, "bogus", polish_dr)
+
+    # ---- (2) keep_failed_steps: per-episode buffering, failed episodes truncated, no bleed.
+    lengths = [8, 12, 3, 9]
+    succ = [False, True, False, False]
+    seed_start = ROLLOUT_SEED_BASE + 500
+    for keep, expected_keep in ((5, [5, 12, 3, 5]), (0, [8, 12, 3, 9])):
+        fake = _FakeDAggerVecEnv(2, seed_start, lengths, succ)
+        ds = DAggerDataset(1000)
+        roll = collect_dagger_episodes(
+            vec_env=fake,
+            teacher=_ZeroPolicy(),
+            student=_ZeroPolicy(),
+            n_episodes=4,
+            beta=0.5,
+            rng=np.random.default_rng(1),
+            dr_mode="polish_mix",
+            seed_start=seed_start,
+            dataset=ds,
+            keep_failed_steps=keep,
+            phase_c_dr=polish_dr,
+        )
+        assert roll["episodes"] == 4 and roll["steps"] == sum(lengths)
+        assert roll["success_episodes"] == 1 and roll["failed_episodes"] == 3
+        assert sorted(roll["episode_lengths"]) == sorted(lengths)
+        assert roll["steps_kept"] == sum(expected_keep) == ds.size
+        assert roll["steps_dropped"] == sum(lengths) - sum(expected_keep)
+        assert roll["steps_kept"] + roll["steps_dropped"] == roll["steps"]
+        pairs = sorted((int(o[0]), int(o[1])) for o in ds.obs[: ds.size])
+        expected = sorted((e, t) for e, k in enumerate(expected_keep) for t in range(k))
+        assert pairs == expected  # FIRST k steps of each failed episode; every step of the success
+        assert all(isinstance(d, DRConfig) for d in fake.dr_configs) and len(fake.dr_configs) == 4
+        for d in fake.dr_configs:
+            if d.empty_grip_prob > 0.0:
+                assert d == polish_dr
+    with pytest.raises(ValueError):  # sealed Seed 0..9 / non-rollout seeds refused
+        collect_dagger_episodes(
+            vec_env=_FakeDAggerVecEnv(1, 0, [3], [False]),
+            teacher=_ZeroPolicy(),
+            student=_ZeroPolicy(),
+            n_episodes=1,
+            beta=1.0,
+            rng=np.random.default_rng(0),
+            dr_mode="clean",
+            seed_start=0,
+            dataset=DAggerDataset(10),
+        )
+
+    # ---- (3) cosine lr schedule.
+    lrs = [cosine_lr(k, 6, 3e-4, 3e-5) for k in range(6)]
+    assert lrs[0] == pytest.approx(3e-4) and lrs[-1] == pytest.approx(3e-5)
+    assert all(a > b for a, b in zip(lrs, lrs[1:]))  # strictly monotone anneal
+    assert cosine_lr(1, 3, 3e-4, 3e-5) == pytest.approx(0.5 * (3e-4 + 3e-5))
+    assert cosine_lr(0, 1, 3e-4, 3e-5) == 3e-4  # single iteration -> lr
+
+    # ---- (4) actor loss == 0.5 MSE + 0.5 SmoothL1(beta=0.1) + log_std anchor (-2.2).
+    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    tenv = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged")
+    try:
+        student = SAC(
+            "MlpPolicy",
+            env66,
+            buffer_size=1000,
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=20901,
+            verbose=0,
+        )
+        ds = DAggerDataset(64)
+        rng_np = np.random.default_rng(3)
+        ds.add_batch(
+            rng_np.uniform(-1.0, 1.0, (16, OBSERVATION_SIZE)).astype(np.float32),
+            rng_np.uniform(-0.9, 0.9, (16, 6)).astype(np.float32),
+        )
+        with torch.no_grad():
+            obs_t = torch.as_tensor(ds.obs[: ds.size])
+            act_t = torch.as_tensor(ds.act[: ds.size])
+            mean, log_std, _ = student.policy.actor.get_action_dist_params(obs_t)
+            pred = torch.tanh(mean)
+            expected_loss = float(
+                (
+                    0.5 * TF.mse_loss(pred, act_t)
+                    + 0.5 * TF.smooth_l1_loss(pred, act_t, beta=0.1)
+                    + STD_ANCHOR_COEF * TF.mse_loss(log_std, torch.full_like(log_std, -2.2))
+                ).item()
+            )
+        opt = torch.optim.Adam(student.policy.actor.parameters(), lr=1e-3)
+        got = train_student_actor(
+            student=student, optimizer=opt, dataset=ds, epochs=1, batch_size=64, generator_seed=0
+        )
+        assert got == pytest.approx(expected_loss, rel=1e-5)
+
+        teacher = SAC(
+            "MlpPolicy",
+            tenv,
+            learning_starts=10,
+            batch_size=16,
+            buffer_size=200,
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=20902,
+            verbose=0,
+        )
+        teacher.environment_version = TEACHER_ENV_VERSION
+        teacher.save(str(tmp_path / "teacher_v2"))
+        teacher_zip = tmp_path / "teacher_v2.zip"
+
+        # ---- (5) end-to-end run_distillation: polish_mix + keep_failed_steps=5 + cosine lr.
+        common: dict[str, Any] = dict(
+            config_path=POLISH_CONFIG_PATH,
+            iterations=3,
+            episodes_per_iter=2,
+            epochs_per_iter=1,
+            batch_size=64,
+            lr=3e-4,
+            lr_end=3e-5,
+            keep_failed_steps=5,
+            dr_mode="polish_mix",
+            eval_episodes=1,
+            n_envs=1,
+            eval_workers=1,
+            max_steps=15,
+            net_arch=[32, 32],
+            device="cpu",
+            seed=11,
+            output_root=tmp_path,
+            verbose=False,
+        )
+        for bad in ({"keep_failed_steps": -1}, {"lr_end": -1.0}, {"lr_end": float("nan")}, {"dr_mode": "bogus"}):
+            with pytest.raises(ValueError):
+                run_distillation(teacher_path=teacher_zip, run_name="dagger_v2_bad", **{**common, **bad})
+            assert not (tmp_path / "dagger_v2_bad").exists()
+
+        metrics = run_distillation(teacher_path=teacher_zip, run_name="dagger_v2", **common)
+        out = tmp_path / "dagger_v2"
+        with (out / "distill_history.csv").open(newline="", encoding="utf-8") as stream:
+            rows = list(csv.DictReader(stream))
+        assert len(rows) == 3
+        for col in ("lr", "clean_rms_da", "stress_rms_da", "steps_kept", "steps_dropped"):
+            assert col in rows[0], col
+        assert [float(r["lr"]) for r in rows] == pytest.approx([3e-4, 0.5 * (3e-4 + 3e-5), 3e-5])
+        for r in rows:
+            float(r["clean_rms_da"]), float(r["stress_rms_da"])  # parseable floats
+            kept, dropped, steps = int(r["steps_kept"]), int(r["steps_dropped"]), int(r["rollout_steps"])
+            assert kept + dropped == steps and 0 < steps <= 2 * 15
+            # 15 steps < the 21-step hold requirement: every rollout episode fails -> <= 5 kept each.
+            assert float(r["rollout_success_rate"]) == 0.0
+            assert 0 < kept <= 5 * int(r["episodes"])
+        assert metrics["steps_kept_total"] == sum(int(r["steps_kept"]) for r in rows)
+        assert metrics["steps_dropped_total"] == sum(int(r["steps_dropped"]) for r in rows)
+        assert metrics["dataset_size"] == metrics["steps_kept_total"] and 0 < metrics["dataset_size"] <= 3 * 2 * 5
+        run_cfg = yaml.safe_load((out / "run_config.yaml").read_text(encoding="utf-8"))["distillation"]
+        assert run_cfg["keep_failed_steps"] == 5 and run_cfg["dr_mode"] == "polish_mix"
+        assert run_cfg["lr_end"] == pytest.approx(3e-5) and run_cfg["max_steps"] == 15
+        assert run_cfg["phase_c_dr"]["vel_scale_range"] == [0.60, 1.00]
+        assert run_cfg["phase_c_dr"]["joint_zero_bias_deg"] == 1.0
+        assert run_cfg["phase_c_dr"]["empty_grip_prob"] == 0.25
+
+        # The 66D Student stays a plain SB3 SAC zip: SAC.load(..., env=env_66d, device="cpu").
+        for name in ("policy_best.zip", "policy_final.zip"):
+            loaded = SAC.load(str(out / name), env=env66, device="cpu", custom_objects=None)
+            assert type(loaded) is SAC and type(loaded.policy).__module__.startswith("stable_baselines3.")
+            assert loaded.environment_version == ENV_VERSION
+            assert loaded.observation_space.shape == (OBSERVATION_SIZE,)
+            obs, _ = env66.reset(seed=107)
+            a, _ = loaded.predict(obs, deterministic=True)
+            assert a.shape == (6,) and np.all(np.isfinite(a)) and np.all(np.abs(a) <= 1.0)
+            load_policy_cpu(out / name, env66)
+    finally:
+        env66.close()
+        tenv.close()
+
+
+# =============================================================================
+# Stage B-3 zero-forgetting resume: init ent coef / target entropy / critic-freeze lr / warm-up
+# =============================================================================
+def test_resume_zero_forgetting_ent_target_critic_freeze_lr_and_warmup(tmp_path: Path) -> None:
+    import math
+    import warnings
+
+    from stable_baselines3.common.callbacks import BaseCallback, CallbackList
+    from stable_baselines3.common.vec_env import DummyVecEnv
+
+    from pure_rl.train import _make_constant_lr_schedule, collect_policy_warmup, warmup_det_count
+
+    # ---- (0) standard, non-deprecated SB3 constant schedule + det/stoch env split.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        sched = _make_constant_lr_schedule(3e-4)
+    assert float(sched(1.0)) == pytest.approx(3e-4) and float(sched(0.0)) == pytest.approx(3e-4)
+    assert warmup_det_count(2, 0.5) == 1 and warmup_det_count(48, 0.5) == 24
+    assert warmup_det_count(2, 0.01) == 1 and warmup_det_count(2, 0.99) == 1  # both groups non-empty
+    assert warmup_det_count(4, 0.0) == 0 and warmup_det_count(4, 1.0) == 4
+    assert warmup_det_count(4, 7.0) == 4 and warmup_det_count(4, -1.0) == 0  # clamped to [0, 1]
+    with pytest.raises(ValueError):
+        ActorFreezeCallback(5, critic_freeze_lr=0.0)
+
+    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    vec = DummyVecEnv([lambda: PureRLPickPlace10HzEnv(eval_mode=True), lambda: PureRLPickPlace10HzEnv(eval_mode=True)])
+    try:
+        src = SAC(
+            "MlpPolicy",
+            env,
+            learning_rate=3e-4,
+            batch_size=8,
+            buffer_size=1000,
+            learning_starts=10,
+            ent_coef="auto_0.2",  # DAgger-like 0.2 init so the 0.01 reset is actually exercised
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=20411,  # never a sealed Seed 0..9
+            verbose=0,
+        )
+        src.environment_version = ENV_VERSION
+        src.save(str(tmp_path / "b2_like"))
+
+        resumed = SAC.load(str(tmp_path / "b2_like.zip"), env=vec, device="cpu")
+        assert resumed.n_envs == 2
+        resumed.set_random_seed(20555)  # DEV/training-range reset seeds only
+        assert float(torch.exp(resumed.log_ent_coef.detach()).item()) == pytest.approx(0.2, abs=1e-6)
+        # Stale Adam momentum on the ent-coef optimizer (as in a long-trained checkpoint).
+        resumed.ent_coef_optimizer.zero_grad()
+        resumed.log_ent_coef.sum().backward()
+        resumed.ent_coef_optimizer.step()
+        assert len(resumed.ent_coef_optimizer.state) > 0
+
+        # ---- (1) init_ent_coef / target_entropy overrides.
+        for bad in ({"init_ent_coef": 0.0}, {"init_ent_coef": -1.0}, {"target_entropy": float("nan")}):
+            with pytest.raises(ValueError):
+                apply_resume_overrides(resumed, learning_rate=3e-5, batch_size=8, gradient_steps=1, buffer_size=2000, **bad)
+        summary = apply_resume_overrides(
+            resumed,
+            learning_rate=3e-5,
+            batch_size=8,
+            gradient_steps=1,
+            buffer_size=2000,
+            train_freq=1,
+            learning_starts=0,
+            init_ent_coef=0.01,
+            target_entropy=-5.0,
+        )
+        assert float(torch.exp(resumed.log_ent_coef.detach()).item()) == pytest.approx(0.01, rel=1e-6)
+        assert float(resumed.log_ent_coef.detach().item()) == pytest.approx(math.log(0.01))
+        assert len(resumed.ent_coef_optimizer.state) == 0  # stale Adam state cleared
+        assert resumed.target_entropy == -5.0 and isinstance(resumed.target_entropy, float)
+        assert summary["init_ent_coef_applied"] is True
+        assert summary["prev_ent_coef"] == pytest.approx(0.2, rel=1e-2)
+        assert summary["ent_coef"] == pytest.approx(0.01, rel=1e-6)
+        assert summary["prev_target_entropy"] == pytest.approx(-6.0)  # SB3 "auto" = -dim(A)
+        assert summary["target_entropy"] == -5.0
+        assert all(lr == pytest.approx(3e-5) for lr in _opt_lrs(resumed))
+        assert resumed.learning_starts == 0
+
+        # ---- (2) mixed deterministic / stochastic warm-up on a 2-env VecEnv.
+        calls: list[tuple[int, bool]] = []
+        orig_predict = resumed.predict
+
+        def _recording_predict(observation, state=None, episode_start=None, deterministic=False):
+            calls.append((int(np.asarray(observation).shape[0]), bool(deterministic)))
+            return orig_predict(observation, state=state, episode_start=episode_start, deterministic=deterministic)
+
+        resumed.learning_starts = 5000
+        resumed.predict = _recording_predict  # instance attribute shadows SAC.predict (removed below)
+        try:
+            collected = collect_policy_warmup(resumed, 20, det_frac=0.5)
+        finally:
+            del resumed.predict
+        assert "predict" not in vars(resumed)
+        assert collected == 20
+        assert resumed.replay_buffer.size() * resumed.n_envs == 20
+        assert resumed.learning_starts == 0
+        assert calls == [(1, True), (1, False)] * 10  # env 0 deterministic, env 1 stochastic
+
+        # ---- (3) real learn(): actor bit-frozen while critics train at critic_freeze_lr = 3e-4.
+        actor_before = _actor_params(resumed)
+        critic_before = [p.detach().clone() for p in resumed.policy.critic.parameters()]
+        F = 12
+        fcb = ActorFreezeCallback(F, critic_freeze_lr=3e-4)
+
+        class _ProbeBeforeFreezeCb(BaseCallback):
+            """Runs BEFORE ``fcb`` each step: sees exactly what the previous ``SAC.train()`` left."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.records: list[dict[str, Any]] = []
+
+            def _on_step(self) -> bool:
+                m = self.model
+                self.records.append(
+                    {
+                        "t": int(self.num_timesteps),
+                        "frozen": bool(fcb.frozen),  # state during the previous train() call
+                        "n_updates": int(m._n_updates),
+                        "model_lr": float(m.learning_rate),
+                        "sched_lr": float(m.lr_schedule(m._current_progress_remaining)),
+                        "critic_lr": float(m.policy.critic.optimizer.param_groups[0]["lr"]),
+                        "ent_lr": float(m.ent_coef_optimizer.param_groups[0]["lr"]),
+                        "actor_same": all(
+                            torch.equal(a, b.detach()) for a, b in zip(actor_before, m.policy.actor.parameters())
+                        ),
+                        "critic_same": all(
+                            torch.equal(a, b.detach()) for a, b in zip(critic_before, m.policy.critic.parameters())
+                        ),
+                    }
+                )
+                return True
+
+        probe = _ProbeBeforeFreezeCb()
+        resumed.learn(total_timesteps=24, callback=CallbackList([probe, fcb]), reset_num_timesteps=True)
+
+        frozen = [r for r in probe.records if r["frozen"]]
+        thawed = [r for r in probe.records if not r["frozen"]]
+        assert [r["t"] for r in frozen] == [2, 4, 6, 8, 10, 12]
+        assert thawed and thawed[0]["t"] == F + 2
+        assert fcb.unfrozen_at == F and not fcb.frozen
+        trained_frozen = [r for r in frozen if r["n_updates"] > 0]
+        assert len(trained_frozen) >= 3
+        for r in frozen:
+            assert r["actor_same"], r["t"]  # 100% bit-identical actor while frozen
+        for r in trained_frozen:
+            # AFTER real SAC.train() (which re-applies lr_schedule to every optimizer):
+            assert r["critic_lr"] == pytest.approx(3e-4)
+            assert r["ent_lr"] == pytest.approx(3e-4)
+            assert r["model_lr"] == pytest.approx(3e-4) and r["sched_lr"] == pytest.approx(3e-4)
+        assert any(not r["critic_same"] for r in trained_frozen)  # critics DO train while frozen
+        for r in thawed:
+            assert r["model_lr"] == pytest.approx(3e-5) and r["sched_lr"] == pytest.approx(3e-5)
+            assert r["critic_lr"] == pytest.approx(3e-5)
+        assert resumed._n_updates > max(r["n_updates"] for r in frozen)
+        # After unfreezing the actor trains again at the base lr.
+        assert not all(torch.equal(a, b.detach()) for a, b in zip(actor_before, resumed.policy.actor.parameters()))
+        assert all(p.requires_grad for p in resumed.policy.actor.parameters())
+        assert float(resumed.learning_rate) == pytest.approx(3e-5)
+        assert float(resumed.lr_schedule(1.0)) == pytest.approx(3e-5)
+        assert float(resumed.lr_schedule(0.0)) == pytest.approx(3e-5)
+        assert all(float(g["lr"]) == pytest.approx(3e-5) for g in resumed.policy.actor.optimizer.param_groups)
+        assert all(float(g["lr"]) == pytest.approx(3e-5) for g in resumed.policy.critic.optimizer.param_groups)
+        assert all(lr == pytest.approx(3e-5) for lr in _opt_lrs(resumed))
+        assert resumed.target_entropy == -5.0
+
+        # ---- (4) saved artifact: plain SAC zip, CPU load with custom_objects=None.
+        resumed.save(str(tmp_path / "b3_polished"))
+        zip_path = tmp_path / "b3_polished.zip"
+        reloaded = SAC.load(str(zip_path), env=vec, device="cpu", custom_objects=None)
+        assert type(reloaded) is SAC and type(reloaded.policy).__module__.startswith("stable_baselines3.")
+        assert reloaded.environment_version == ENV_VERSION
+        assert float(reloaded.learning_rate) == pytest.approx(3e-5)
+        assert float(reloaded.lr_schedule(0.5)) == pytest.approx(3e-5)
+        assert float(reloaded.target_entropy) == -5.0
+        assert all(lr == pytest.approx(3e-5) for lr in _opt_lrs(reloaded))
+        assert float(torch.exp(reloaded.log_ent_coef.detach()).item()) == pytest.approx(
+            float(torch.exp(resumed.log_ent_coef.detach()).item())
+        )
+        loaded_v = load_policy_cpu(zip_path, env)  # version-checked single-env deploy loader
+        obs, _ = env.reset(seed=112)
+        a1, _ = resumed.predict(obs, deterministic=True)
+        a2, _ = reloaded.predict(obs, deterministic=True)
+        a3, _ = loaded_v.predict(obs, deterministic=True)
+        assert np.allclose(a1, a2, atol=1e-6) and np.allclose(a1, a3, atol=1e-6)
+    finally:
+        vec.close()
         env.close()

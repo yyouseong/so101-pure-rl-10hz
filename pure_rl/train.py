@@ -26,6 +26,12 @@ Phase 2B additions (still ZERO custom SAC / policy subclasses):
 
 Stage B-3 polish: ``--config pure_rl/config_polish.yaml`` + ``--resume``; ``apply_resume_overrides``
 re-applies this run's lr / batch / gradient steps / buffer size to the loaded plain ``SAC`` object.
+Zero-forgetting resume (still plain SB3 ``SAC``, callbacks / attributes only):
+- ``--init-ent-coef v``: ``log_ent_coef <- log(v)`` + cleared ent-coef Adam state;
+- ``--target-entropy h`` (or a numeric config ``training.target_entropy``): ``model.target_entropy = h``;
+- ``--critic-freeze-lr c``: while ``ActorFreezeCallback`` holds the actor bit-frozen, the critics train
+  at ``c`` (via ``model.lr_schedule``, which SB3 re-applies in every ``train()``); base lr on unfreeze;
+- ``--warmup-det-frac f``: warm-up buffer from ``f`` deterministic / ``1 - f`` stochastic envs.
 """
 
 from __future__ import annotations
@@ -110,72 +116,183 @@ def resolve_gradient_steps(
     return int(cfg_gradient_steps)
 
 
+def _make_constant_lr_schedule(learning_rate: float) -> Callable[[float], float]:
+    """Standard SB3 constant lr schedule; pickles / loads with ``SAC.load(..., custom_objects=None)``.
+
+    Prefers SB3's non-deprecated schedule classes (``FloatSchedule`` -- what SB3's own
+    ``_setup_lr_schedule`` uses -- then ``ConstantSchedule``) from ``stable_baselines3.common.utils`` /
+    ``stable_baselines3.common.type_aliases``; falls back to ``get_schedule_fn`` (deprecation warning
+    silenced) only on SB3 versions without those classes.
+    """
+    import warnings
+
+    value = float(learning_rate)
+    modules: list[Any] = []
+    try:
+        from stable_baselines3.common import utils as _sb3_utils
+
+        modules.append(_sb3_utils)
+    except ImportError:  # pragma: no cover
+        pass
+    try:
+        from stable_baselines3.common import type_aliases as _sb3_type_aliases
+
+        modules.append(_sb3_type_aliases)
+    except ImportError:  # pragma: no cover
+        pass
+    for name in ("FloatSchedule", "ConstantSchedule"):
+        for mod in modules:
+            cls = getattr(mod, name, None)
+            if isinstance(cls, type):
+                return cls(value)
+    from stable_baselines3.common.utils import get_schedule_fn  # pragma: no cover - old SB3 only
+
+    with warnings.catch_warnings():  # pragma: no cover - old SB3 only
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return get_schedule_fn(value)
+
+
+# Backward-compatible alias (pre-B-3 name).
+_constant_lr_schedule = _make_constant_lr_schedule
+
+
 class ActorFreezeCallback(BaseCallback):
     """Critic-only updates for the first ``freeze_steps`` timesteps of ``learn()`` (anti critic-shock).
 
-    No custom SAC / policy subclass. At training start the actor parameters get
-    ``requires_grad = False``, the actor optimizer's ``lr`` is set to 0 (originals saved) and its
-    grads are dropped (``zero_grad(set_to_none=True)``).
+    No custom SAC / policy subclass. While frozen (``[start, start + freeze_steps)``) the actor
+    parameters have ``requires_grad = False`` and ``grad = None`` (re-asserted every step), and the
+    actor optimizer's ``lr`` is held at 0 (belt and braces).
 
-    Why this is safe inside SB3 ``SAC.train()``:
+    Why this is bit-exact inside SB3 ``SAC.train()``:
     - ``actor_loss = (ent_coef * log_prob - min_qf_pi).mean()`` still requires grad because the
-      critic parameters keep ``requires_grad = True`` (``min_qf_pi = min(critic(obs, actions_pi))``),
-      so ``actor_loss.backward()`` succeeds; it simply produces no gradient for the actor.
+      critic parameters keep ``requires_grad = True``, so ``actor_loss.backward()`` succeeds; it simply
+      produces no gradient for the actor.
     - ``actor.optimizer.zero_grad()`` sets grads to ``None`` and ``Adam.step()`` skips every
       parameter whose ``grad is None`` -> no momentum / weight-decay drift of the frozen weights.
-    - SB3's ``_update_learning_rate`` re-applies ``lr_schedule`` to all optimizers at the start of each
-      ``train()``, so the lr=0 is re-asserted on every callback step (belt and braces only; the
-      ``requires_grad=False`` / ``grad=None`` pair is the actual guarantee).
 
-    Unfreezes at ``num_timesteps >= start_timesteps + freeze_steps`` and always restores
-    ``requires_grad`` and the original lrs in ``_on_training_end`` so the saved model is clean.
-    On ``--resume`` the "original" lrs are captured AFTER ``apply_resume_overrides``, i.e. they are
-    this run's lr (e.g. 1e-4 from ``config_polish.yaml``), not the checkpoint's saved optimizer lr.
-    Logs ``train/actor_frozen`` (1.0 frozen / 0.0 trainable).
+    ``critic_freeze_lr`` (optional): SB3's ``SAC.train()`` calls ``_update_learning_rate`` on the
+    actor / critic / ent-coef optimizers at the start of EVERY ``train()`` and overwrites each
+    ``param_group["lr"]`` with ``lr_schedule(progress_remaining)``. Setting the group lrs alone would
+    therefore be undone immediately; instead, while frozen, ``model.learning_rate`` and
+    ``model.lr_schedule`` (a standard SB3 constant schedule) are switched to ``critic_freeze_lr`` so the
+    critics (and ``log_ent_coef``) genuinely train at ``critic_freeze_lr`` (e.g. 3e-4) while the actor
+    stays bit-frozen. On unfreeze (and in ``_on_training_end`` if still frozen) ``learning_rate`` /
+    ``lr_schedule`` and the actor / critic / ent-coef optimizer lrs are restored to the base lr captured
+    at training start (on ``--resume`` that is AFTER ``apply_resume_overrides``, i.e. this run's lr).
+
+    Logs ``train/actor_frozen`` (1.0 frozen / 0.0 trainable) and ``train/active_critic_lr``.
     """
 
-    def __init__(self, freeze_steps: int, verbose: int = 0) -> None:
+    def __init__(self, freeze_steps: int, critic_freeze_lr: Optional[float] = None, verbose: int = 0) -> None:
         super().__init__(verbose)
         self.freeze_steps = max(0, int(freeze_steps))
+        if critic_freeze_lr is not None:
+            critic_freeze_lr = float(critic_freeze_lr)
+            if not (math.isfinite(critic_freeze_lr) and critic_freeze_lr > 0.0):
+                raise ValueError(f"critic_freeze_lr must be a positive finite float, got {critic_freeze_lr!r}")
+        self.critic_freeze_lr: Optional[float] = critic_freeze_lr
         self.start_timesteps = 0
         self.frozen = False
         self.unfrozen_at: Optional[int] = None
         self._saved_lrs: list[float] = []
+        self._base_lr: Optional[float] = None
+        self._base_learning_rate: Any = None
+        self._base_lr_schedule: Any = None
+        self._lr_overridden = False
 
+    # ------------------------------------------------------------------ helpers
     def _actor(self) -> Any:
         return self.model.policy.actor
 
+    def _critic_optimizers(self) -> list[Any]:
+        opts = [self.model.policy.critic.optimizer]
+        ent_opt = getattr(self.model, "ent_coef_optimizer", None)
+        if ent_opt is not None:
+            opts.append(ent_opt)
+        return opts
+
+    @staticmethod
+    def _set_lr(opt: Any, lr: float) -> None:
+        for group in opt.param_groups:
+            group["lr"] = float(lr)
+
+    def _drop_actor_grads(self) -> None:
+        actor = self._actor()
+        for p in actor.parameters():
+            p.grad = None
+        actor.optimizer.zero_grad(set_to_none=True)
+
+    def _capture_base_lr(self) -> None:
+        self._base_learning_rate = self.model.learning_rate
+        self._base_lr_schedule = self.model.lr_schedule
+        if callable(self._base_learning_rate):
+            progress = float(getattr(self.model, "_current_progress_remaining", 1.0))
+            self._base_lr = float(self.model.lr_schedule(progress))
+        else:
+            self._base_lr = float(self._base_learning_rate)
+
+    def _active_critic_lr(self) -> float:
+        return float(self.model.policy.critic.optimizer.param_groups[0]["lr"])
+
+    # ------------------------------------------------------------------ freeze / unfreeze
     def _freeze(self) -> None:
         actor = self._actor()
         for p in actor.parameters():
             p.requires_grad_(False)
         opt = actor.optimizer
         self._saved_lrs = [float(group["lr"]) for group in opt.param_groups]
-        for group in opt.param_groups:
-            group["lr"] = 0.0
-        opt.zero_grad(set_to_none=True)
+        self._set_lr(opt, 0.0)
+        self._drop_actor_grads()
+        if self.critic_freeze_lr is not None:
+            lr = float(self.critic_freeze_lr)
+            # SB3 SAC.train() re-applies lr_schedule to every optimizer: switch the schedule itself.
+            self.model.learning_rate = lr
+            self.model.lr_schedule = _make_constant_lr_schedule(lr)
+            for c_opt in self._critic_optimizers():
+                self._set_lr(c_opt, lr)
+            self._lr_overridden = True
         self.frozen = True
 
     def _hold(self) -> None:
-        opt = self._actor().optimizer
-        for group in opt.param_groups:
-            group["lr"] = 0.0
-        opt.zero_grad(set_to_none=True)
+        actor = self._actor()
+        for p in actor.parameters():
+            if p.requires_grad:
+                p.requires_grad_(False)
+        self._set_lr(actor.optimizer, 0.0)
+        self._drop_actor_grads()
+        if self.critic_freeze_lr is not None:
+            for c_opt in self._critic_optimizers():
+                self._set_lr(c_opt, float(self.critic_freeze_lr))
 
     def _unfreeze(self) -> None:
         actor = self._actor()
         for p in actor.parameters():
             p.requires_grad_(True)
-        opt = actor.optimizer
-        for group, lr in zip(opt.param_groups, self._saved_lrs):
-            group["lr"] = float(lr)
+        if self._lr_overridden:
+            if callable(self._base_learning_rate):
+                self.model.learning_rate = self._base_learning_rate
+                self.model.lr_schedule = self._base_lr_schedule
+            else:
+                self.model.learning_rate = float(self._base_lr)
+                self.model.lr_schedule = _make_constant_lr_schedule(float(self._base_lr))
+            self._lr_overridden = False
+        if self._base_lr is not None:
+            for opt in [actor.optimizer, *self._critic_optimizers()]:
+                self._set_lr(opt, float(self._base_lr))
+        else:  # pragma: no cover - _on_training_start always captures the base lr
+            for group, lr in zip(actor.optimizer.param_groups, self._saved_lrs):
+                group["lr"] = float(lr)
+        actor.optimizer.zero_grad(set_to_none=True)
         self.frozen = False
 
     def _log_state(self) -> None:
         self.logger.record("train/actor_frozen", 1.0 if self.frozen else 0.0)
+        self.logger.record("train/active_critic_lr", self._active_critic_lr())
 
+    # ------------------------------------------------------------------ BaseCallback hooks
     def _on_training_start(self) -> None:
         self.start_timesteps = int(self.num_timesteps)
+        self._capture_base_lr()
         if self.freeze_steps > 0:
             self._freeze()
         self._log_state()
@@ -186,7 +303,10 @@ class ActorFreezeCallback(BaseCallback):
                 self._unfreeze()
                 self.unfrozen_at = int(self.num_timesteps)
                 if self.verbose:
-                    print(f"  [ACTOR-FREEZE] actor unfrozen @{self.num_timesteps}", flush=True)
+                    print(
+                        f"  [ACTOR-FREEZE] actor unfrozen @{self.num_timesteps} (lr -> {self._base_lr:g})",
+                        flush=True,
+                    )
             else:
                 self._hold()
         self._log_state()
@@ -195,26 +315,62 @@ class ActorFreezeCallback(BaseCallback):
     def _on_training_end(self) -> None:
         if self.frozen:
             self._unfreeze()
+            self._log_state()
 
 
-def collect_policy_warmup(model: Any, n_steps: int) -> int:
+def warmup_det_count(n_envs: int, det_frac: float) -> int:
+    """Number of envs (the first ``n_det``) acting deterministically in ``collect_policy_warmup``.
+
+    ``det_frac`` is clamped to ``[0, 1]``; for ``n_envs > 1`` and ``0 < det_frac < 1`` both groups are
+    non-empty (``1 <= n_det < n_envs``).
+    """
+    n = int(n_envs)
+    frac = float(np.clip(float(det_frac), 0.0, 1.0)) if math.isfinite(float(det_frac)) else 0.0
+    n_det = int(round(n * frac))
+    if n > 1 and 0.0 < frac < 1.0:
+        n_det = min(max(n_det, 1), n - 1)
+    return int(min(max(n_det, 0), n))
+
+
+def collect_policy_warmup(model: Any, n_steps: int, det_frac: float = 0.5) -> int:
     """Fill ``model.replay_buffer`` with ``n_steps`` env transitions of the CURRENT policy.
 
-    Uses ``model.predict(obs, deterministic=False)`` on ``model.get_env()`` (a VecEnv) and stores each
-    vec-step exactly like SB3 ``OffPolicyAlgorithm._store_transition``: terminal observations replace
-    ``next_obs`` on done, ``infos`` carry ``TimeLimit.truncated``, and actions are stored SCALED via
-    ``policy.scale_action`` (identity for our ``Box(-1, 1, (6,))``; the env gets the unscaled action).
-    Returns the number of env transitions collected (a multiple of ``n_envs``).
+    Mixed deterministic / stochastic warm-up on ``model.get_env()`` (a VecEnv): the first
+    ``n_det = warmup_det_count(n_envs, det_frac)`` envs act with ``model.predict(obs[:n_det],
+    deterministic=True)`` (the high-success mode of the resumed policy) and the remaining envs with
+    ``deterministic=False`` (on-policy exploration noise), concatenated to ``(n_envs, act_dim)``. With a
+    single env the deterministic steps are interleaved evenly at rate ``det_frac`` (no RNG).
+
+    Each vec-step is stored exactly like SB3 ``OffPolicyAlgorithm._store_transition``: terminal
+    observations replace ``next_obs`` on done, ``infos`` carry ``TimeLimit.truncated``, and actions are
+    stored SCALED via ``policy.scale_action`` (identity for our ``Box(-1, 1, (6,))``). Sets
+    ``model.learning_starts = 0`` (training starts immediately on the pre-filled buffer). Returns the
+    number of env transitions collected (a multiple of ``n_envs``).
     """
     from copy import deepcopy
 
     vec_env = model.get_env()
     n_envs = int(vec_env.num_envs)
+    frac = float(np.clip(float(det_frac), 0.0, 1.0)) if math.isfinite(float(det_frac)) else 0.0
+    n_det = warmup_det_count(n_envs, frac)
     obs = vec_env.reset()
     collected = 0
+    step_idx = 0
     while collected < int(n_steps):
-        actions, _ = model.predict(obs, deterministic=False)
-        actions = np.asarray(actions, dtype=np.float32).reshape(n_envs, -1)
+        if n_envs == 1:
+            # Evenly interleaved: deterministic on the steps where floor((t+1)*f) advances.
+            det = math.floor((step_idx + 1) * frac + 1e-9) > math.floor(step_idx * frac + 1e-9)
+            actions, _ = model.predict(obs, deterministic=bool(det))
+            actions = np.asarray(actions, dtype=np.float32).reshape(n_envs, -1)
+        else:
+            parts: list[np.ndarray] = []
+            if n_det > 0:
+                a_det, _ = model.predict(obs[:n_det], deterministic=True)
+                parts.append(np.asarray(a_det, dtype=np.float32).reshape(n_det, -1))
+            if n_det < n_envs:
+                a_sto, _ = model.predict(obs[n_det:], deterministic=False)
+                parts.append(np.asarray(a_sto, dtype=np.float32).reshape(n_envs - n_det, -1))
+            actions = np.concatenate(parts, axis=0)
         buffer_actions = model.policy.scale_action(actions)
         new_obs, rewards, dones, infos = vec_env.step(actions)
         next_obs = deepcopy(new_obs)
@@ -224,22 +380,10 @@ def collect_policy_warmup(model: Any, n_steps: int) -> int:
         model.replay_buffer.add(obs, next_obs, buffer_actions, rewards, dones, infos)
         obs = new_obs
         collected += n_envs
+        step_idx += 1
     model._last_obs = obs
+    model.learning_starts = 0
     return collected
-
-
-def _constant_lr_schedule(learning_rate: float) -> Callable[[float], float]:
-    """Standard SB3 constant schedule (``get_schedule_fn``); pickles/loads with ``custom_objects=None``."""
-    import warnings
-
-    try:
-        from stable_baselines3.common.utils import get_schedule_fn
-    except ImportError:  # pragma: no cover - future SB3 without get_schedule_fn
-        from stable_baselines3.common.utils import FloatSchedule as get_schedule_fn  # type: ignore
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        return get_schedule_fn(float(learning_rate))
 
 
 def apply_resume_overrides(
@@ -250,6 +394,8 @@ def apply_resume_overrides(
     buffer_size: int,
     train_freq: Optional[int] = None,
     learning_starts: Optional[int] = None,
+    init_ent_coef: Optional[float] = None,
+    target_entropy: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Make a ``SAC.load``-ed model follow THIS run's config (call BEFORE ``collect_policy_warmup``).
 
@@ -258,15 +404,20 @@ def apply_resume_overrides(
     ``state_dict``s, whose ``param_groups[*]["lr"]`` carry the OLD lr. ``ActorFreezeCallback`` captures
     those group lrs at training start, so they must be updated here too.
 
-    - ``model.learning_rate`` / ``model.lr_schedule`` -> standard SB3 constant ``get_schedule_fn(lr)``;
+    - ``model.learning_rate`` / ``model.lr_schedule`` -> standard SB3 constant schedule
+      (``_make_constant_lr_schedule``);
     - ``group["lr"] = lr`` on the actor / critic optimizers and (if present) ``ent_coef_optimizer``;
     - ``batch_size``, ``gradient_steps`` (and optionally ``train_freq`` in steps, ``learning_starts``);
     - replay buffer re-allocated with ``buffer_size`` if the model's buffer size differs (e.g. a
-      ``distill.py`` student saved with ``buffer_size=1000``) or the existing buffer does not match.
+      ``distill.py`` student saved with ``buffer_size=1000``) or the existing buffer does not match;
+    - ``init_ent_coef`` (optional, > 0): ``log_ent_coef <- log(init_ent_coef)`` and the ent-coef Adam
+      state is cleared (no stale momentum), so e.g. a 0.20 checkpoint restarts cleanly at 0.01;
+    - ``target_entropy`` (optional, finite): ``model.target_entropy = float(target_entropy)``.
 
     Only plain attributes of the standard ``SAC`` object change: the saved ``.zip`` still loads with
     ``SAC.load(path, device="cpu")`` and ``custom_objects=None``. Returns a plain dict summary.
     """
+    import torch
     from stable_baselines3.common.buffers import ReplayBuffer
     from stable_baselines3.common.type_aliases import TrainFreq, TrainFrequencyUnit
 
@@ -276,6 +427,21 @@ def apply_resume_overrides(
     bs, gs, buf = int(batch_size), int(gradient_steps), int(buffer_size)
     if bs <= 0 or gs <= 0 or buf <= 0:
         raise ValueError(f"batch_size / gradient_steps / buffer_size must be positive, got {(bs, gs, buf)}")
+    if init_ent_coef is not None:
+        init_ent_coef = float(init_ent_coef)
+        if not (math.isfinite(init_ent_coef) and init_ent_coef > 0.0):
+            raise ValueError(f"init_ent_coef must be a positive finite float, got {init_ent_coef!r}")
+    if target_entropy is not None:
+        target_entropy = float(target_entropy)
+        if not math.isfinite(target_entropy):
+            raise ValueError(f"target_entropy must be a finite float, got {target_entropy!r}")
+
+    log_ent = getattr(model, "log_ent_coef", None)
+    prev_ent_coef = float(torch.exp(log_ent.detach()).item()) if log_ent is not None else None
+    prev_target_entropy = getattr(model, "target_entropy", None)
+    prev_target_entropy = (
+        float(prev_target_entropy) if isinstance(prev_target_entropy, (int, float, np.floating)) else prev_target_entropy
+    )
 
     prev_lr = float(model.lr_schedule(1.0)) if getattr(model, "lr_schedule", None) is not None else None
     prev_buffer_size = int(model.buffer_size)
@@ -288,7 +454,7 @@ def apply_resume_overrides(
 
     # (1) learning rate: attribute + standard schedule (rebuilt identically by SAC.load/_setup_model).
     model.learning_rate = lr
-    model.lr_schedule = _constant_lr_schedule(lr)
+    model.lr_schedule = _make_constant_lr_schedule(lr)
     # (2) live optimizer param groups (restored from the checkpoint's optimizer state_dict).
     optimizers = [model.policy.actor.optimizer, model.policy.critic.optimizer]
     ent_opt = getattr(model, "ent_coef_optimizer", None)
@@ -332,6 +498,26 @@ def apply_resume_overrides(
             **dict(getattr(model, "replay_buffer_kwargs", None) or {}),
         )
 
+    # (5) entropy coefficient restart + target entropy (plain attributes / tensors of standard SAC).
+    init_ent_applied = False
+    if init_ent_coef is not None:
+        if log_ent is not None:
+            with torch.no_grad():
+                log_ent.data.fill_(math.log(float(init_ent_coef)))
+            if ent_opt is not None:
+                ent_opt.state.clear()  # no stale Adam momentum from the checkpoint
+                ent_opt.zero_grad(set_to_none=True)
+            init_ent_applied = True
+        else:
+            print(
+                f"[RESUME] init_ent_coef={init_ent_coef:g} ignored: the model uses a fixed ent_coef "
+                f"({getattr(model, 'ent_coef', None)!r}), not 'auto'",
+                flush=True,
+            )
+    if target_entropy is not None:
+        model.target_entropy = float(target_entropy)
+
+    cur_target_entropy = getattr(model, "target_entropy", None)
     summary.update(
         learning_rate=lr,
         batch_size=bs,
@@ -340,6 +526,15 @@ def apply_resume_overrides(
         replay_buffer_reallocated=bool(reallocated),
         train_freq=int(model.train_freq.frequency) if isinstance(model.train_freq, TrainFreq) else None,
         learning_starts=int(model.learning_starts),
+        prev_ent_coef=prev_ent_coef,
+        ent_coef=float(torch.exp(log_ent.detach()).item()) if log_ent is not None else None,
+        init_ent_coef_applied=bool(init_ent_applied),
+        prev_target_entropy=prev_target_entropy,
+        target_entropy=(
+            float(cur_target_entropy)
+            if isinstance(cur_target_entropy, (int, float, np.floating))
+            else cur_target_entropy
+        ),
     )
     return summary
 
@@ -407,6 +602,33 @@ def main() -> None:
         default=0,
         help="Critic-only updates for the first F timesteps of learn() (ActorFreezeCallback).",
     )
+    parser.add_argument(
+        "--warmup-det-frac",
+        type=float,
+        default=0.5,
+        help="Fraction of envs acting deterministically during --warmup-policy-steps (rest stochastic).",
+    )
+    parser.add_argument(
+        "--critic-freeze-lr",
+        type=float,
+        default=None,
+        help="With --actor-freeze-steps: lr of the critics / ent-coef while the actor is frozen "
+        "(e.g. 3e-4); the run's base lr is restored on unfreeze.",
+    )
+    parser.add_argument(
+        "--init-ent-coef",
+        type=float,
+        default=None,
+        help="With --resume: restart log_ent_coef at log(v) and clear its Adam state (e.g. 0.01). "
+        "Fresh run: initial value of the auto entropy coefficient (ent_coef='auto_<v>').",
+    )
+    parser.add_argument(
+        "--target-entropy",
+        type=float,
+        default=None,
+        help="SAC target entropy (fresh and resumed runs). Default: config training.target_entropy "
+        "(on --resume only a numeric config value is applied; 'auto' keeps the checkpoint's).",
+    )
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--no-curriculum", action="store_true")
     parser.add_argument("--no-early-stop", action="store_true")
@@ -455,6 +677,17 @@ def main() -> None:
         parser.error("--warmup-policy-steps / --actor-freeze-steps must be >= 0")
     if args.warmup_policy_steps > 0 and args.resume is None:
         parser.error("--warmup-policy-steps requires --resume (it pre-fills the buffer with the resumed policy)")
+    if not (math.isfinite(args.warmup_det_frac) and 0.0 <= args.warmup_det_frac <= 1.0):
+        parser.error("--warmup-det-frac must be in [0, 1]")
+    if args.critic_freeze_lr is not None:
+        if not (math.isfinite(args.critic_freeze_lr) and args.critic_freeze_lr > 0.0):
+            parser.error("--critic-freeze-lr must be a positive finite float")
+        if args.actor_freeze_steps <= 0:
+            parser.error("--critic-freeze-lr requires --actor-freeze-steps > 0")
+    if args.init_ent_coef is not None and not (math.isfinite(args.init_ent_coef) and args.init_ent_coef > 0.0):
+        parser.error("--init-ent-coef must be a positive finite float")
+    if args.target_entropy is not None and not math.isfinite(args.target_entropy):
+        parser.error("--target-entropy must be a finite float")
     if args.run_name and Path(args.run_name).name != args.run_name:
         parser.error("--run-name must be a directory name")
     resume_path: Optional[Path] = None
@@ -496,6 +729,20 @@ def main() -> None:
     min_ent_coef_final = float(training.get("min_ent_coef_final", 0.005))
     target_entropy_raw = training.get("target_entropy", "auto")
     target_entropy: Any = target_entropy_raw if str(target_entropy_raw) == "auto" else float(target_entropy_raw)
+    if args.target_entropy is not None:
+        target_entropy = float(args.target_entropy)
+    # --resume: an explicit --target-entropy wins; else a numeric config value (this run's config,
+    # like lr / batch / buffer); "auto" keeps the checkpoint's saved target entropy.
+    resume_target_entropy: Optional[float] = target_entropy if isinstance(target_entropy, float) else None
+    ent_coef_cfg: Any = training["ent_coef"]
+    if args.init_ent_coef is not None and args.resume is None:
+        ent_coef_cfg = (
+            f"auto_{float(args.init_ent_coef)}"
+            if str(ent_coef_cfg).startswith("auto")
+            else float(args.init_ent_coef)
+        )
+    critic_freeze_lr = None if args.critic_freeze_lr is None else float(args.critic_freeze_lr)
+    warmup_det_frac = float(args.warmup_det_frac)
     net_arch = [int(size) for size in training["network_architecture"]]
     n_critics = int(training.get("n_critics", 3))
 
@@ -542,7 +789,12 @@ def main() -> None:
                     "obs_mode": obs_mode,
                     "environment_version": env_version,
                     "warmup_policy_steps": warmup_policy_steps,
+                    "warmup_det_frac": warmup_det_frac,
                     "actor_freeze_steps": actor_freeze_steps,
+                    "critic_freeze_lr": critic_freeze_lr,
+                    "init_ent_coef": None if args.init_ent_coef is None else float(args.init_ent_coef),
+                    "target_entropy": target_entropy if isinstance(target_entropy, float) else str(target_entropy),
+                    "target_entropy_override": args.target_entropy is not None,
                     "threads": threads,
                     "curriculum_enabled": curriculum_enabled,
                     "curriculum_mode": curriculum_mode,
@@ -1063,11 +1315,16 @@ def main() -> None:
             buffer_size=int(training["buffer_size"]),
             train_freq=int(training["train_freq"]),
             learning_starts=learning_starts,
+            init_ent_coef=args.init_ent_coef,
+            target_entropy=resume_target_entropy,
         )
         print(
             f"[RESUME] lr={resume_overrides['learning_rate']:g} batch={resume_overrides['batch_size']} "
             f"grad_steps={resume_overrides['gradient_steps']} buffer={resume_overrides['buffer_size']} "
-            f"(buffer re-allocated={resume_overrides['replay_buffer_reallocated']})",
+            f"(buffer re-allocated={resume_overrides['replay_buffer_reallocated']}) | "
+            f"ent_coef {resume_overrides['prev_ent_coef']} -> {resume_overrides['ent_coef']} "
+            f"(init applied={resume_overrides['init_ent_coef_applied']}) | target_entropy "
+            f"{resume_overrides['prev_target_entropy']} -> {resume_overrides['target_entropy']}",
             flush=True,
         )
         model.set_random_seed(seed)
@@ -1081,7 +1338,7 @@ def main() -> None:
             batch_size=batch_size,
             gamma=float(training["gamma"]),
             tau=float(training["tau"]),
-            ent_coef=training["ent_coef"],
+            ent_coef=ent_coef_cfg,
             target_entropy=target_entropy,
             train_freq=int(training["train_freq"]),
             gradient_steps=gradient_steps,
@@ -1100,15 +1357,17 @@ def main() -> None:
     step_anchor["end"] = step_anchor["start"] + total_steps
 
     # Anti critic-shock (resume): replay buffer starts with the resumed policy's OWN transitions
-    # instead of learning_starts uniform-random actions, then training starts immediately.
+    # (mixed deterministic / stochastic) instead of learning_starts uniform-random actions, then
+    # training starts immediately.
     warmup_collected = 0
     if resume_path is not None and warmup_policy_steps > 0:
         t_w = time.monotonic()
-        warmup_collected = collect_policy_warmup(model, warmup_policy_steps)
+        warmup_collected = collect_policy_warmup(model, warmup_policy_steps, det_frac=warmup_det_frac)
         model.learning_starts = 0
         print(
             f"Policy warm-up: {warmup_collected} transitions of the resumed policy -> replay buffer "
-            f"(size={model.replay_buffer.size()}), learning_starts=0 ({time.monotonic() - t_w:.1f}s)",
+            f"(size={model.replay_buffer.size()}, det envs={warmup_det_count(n_envs, warmup_det_frac)}/{n_envs}), "
+            f"learning_starts=0 ({time.monotonic() - t_w:.1f}s)",
             flush=True,
         )
 
@@ -1120,7 +1379,9 @@ def main() -> None:
         callback_items.append(CurriculumCallback())
     actor_freeze_callback: Optional[ActorFreezeCallback] = None
     if actor_freeze_steps > 0:
-        actor_freeze_callback = ActorFreezeCallback(actor_freeze_steps, verbose=1)
+        actor_freeze_callback = ActorFreezeCallback(
+            actor_freeze_steps, critic_freeze_lr=critic_freeze_lr, verbose=1
+        )
         callback_items.append(actor_freeze_callback)
     callback_items += [
         StageMonitorCallback(),
@@ -1150,7 +1411,8 @@ def main() -> None:
             + f" | obs_mode={obs_mode} | val_workers={eval_workers}"
             + (f" | resume={resume_path.name} reset_num_timesteps={args.reset_num_timesteps}" if resume_path else "")
             + (f" | warmup={warmup_collected}" if warmup_collected else "")
-            + (f" | actor_freeze={actor_freeze_steps}" if actor_freeze_steps else ""),
+            + (f" | actor_freeze={actor_freeze_steps}" if actor_freeze_steps else "")
+            + (f" critic_freeze_lr={critic_freeze_lr:g}" if critic_freeze_lr is not None else ""),
             flush=True,
         )
         model.learn(
@@ -1183,6 +1445,8 @@ def main() -> None:
             "warmup_policy_transitions": int(warmup_collected),
             "resume_overrides": resume_overrides,
             "actor_freeze_steps": int(actor_freeze_steps),
+            "critic_freeze_lr": critic_freeze_lr,
+            "warmup_det_frac": warmup_det_frac,
             "actor_unfrozen_at": None if actor_freeze_callback is None else actor_freeze_callback.unfrozen_at,
             "curriculum_mode": curriculum_mode,
             "curriculum_final_level": None if gated is None else int(gated.level),
