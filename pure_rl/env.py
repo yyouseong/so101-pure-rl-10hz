@@ -6,6 +6,9 @@
 - Zero-loophole success judge (§2.3) + Monotone potential reward (§3.4).
 - Environment-internal Mixed-Stage Reverse Reset curriculum + gradual DR ramp-up (§4.2) so
   standard SB3 ``SAC("MlpPolicy", ...)`` trains end-to-end without demos or custom algorithms.
+  Phase 2C adds two training-only bridge stages between ``pre_grasp`` and ``grasped_lifted``:
+  ``grasp_pocket`` (open jaws around the floor cube) and ``grasp_closed`` (jaws closed, not lifted);
+  both leave the lift milestone unpaid so it must be earned by actually lifting.
   Evaluation mode (``eval_mode=True``) ALWAYS resets to 100% normal ``ready`` pose.
 """
 
@@ -14,7 +17,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any, Mapping, Optional, Union
+from typing import Any, Callable, Mapping, Optional, Union
 
 import gymnasium as gym
 import mujoco
@@ -101,13 +104,23 @@ EMPTY_GRIP_BOX_HI = np.array([0.345, 0.080], dtype=np.float64)
 EMPTY_GRIP_MIN_TCP_DIST_M = 0.025
 RIGID_Q5_STOP_RANGE = (0.05, 0.15)
 
-RESET_STAGES = ("ready", "pre_grasp", "grasped_lifted", "above_target", "soft_drop_release")
+RESET_STAGES = (
+    "ready",
+    "pre_grasp",
+    "grasp_pocket",
+    "grasp_closed",
+    "grasped_lifted",
+    "above_target",
+    "soft_drop_release",
+)
 
 # Training-only per-reset-stage horizons (eval_mode ALWAYS uses MAX_STEPS = 300 / 30.0 s).
 # ``t_norm`` in the 66D observation stays normalized by EPISODE_TIME_LIMIT_S = 30.0 s.
 TRAIN_STAGE_MAX_STEPS_DEFAULT: dict[str, int] = {
     "ready": 150,
     "pre_grasp": 90,
+    "grasp_pocket": 90,
+    "grasp_closed": 90,
     "grasped_lifted": 90,
     "above_target": 70,
     "soft_drop_release": 50,
@@ -122,6 +135,29 @@ ABOVE_TARGET_RESET_ATTEMPTS = 3
 # Grasp pocket point (reward-only geometry): p_pocket = tcp + POCKET_C * c_axis + POCKET_A * a_axis
 POCKET_C_OFFSET_M = 0.010
 POCKET_A_OFFSET_M = 0.0055
+
+# Phase 2C training-only bridge resets (cube resting on the floor at the spawn pose; jaws around it).
+# The TCP is placed so the reward-only pocket point coincides with the cube center:
+#   tcp = cube_c - POCKET_C_OFFSET_M * c_axis - POCKET_A_OFFSET_M * a_axis
+BRIDGE_PITCH_DEG_RANGE = (72.0, 78.0)
+BRIDGE_MIN_TCP_Z = SURFACE_Z + 0.011
+BRIDGE_RESET_ATTEMPTS = 4
+GRASP_POCKET_BACKOFF_RANGE_M = (0.0, 0.008)  # extra pull-back along -a_axis
+GRASP_POCKET_JITTER_M = 0.003  # 3D uniform jitter (+-)
+GRASP_POCKET_Q4_JITTER_DEG = 4.0
+GRASP_POCKET_GRIP_RANGE = (0.28, 0.45)
+GRASP_POCKET_GRIP_BUMP = 0.03  # open (within the range) if the moving jaw starts inside the cube
+GRASP_POCKET_SETTLE_SUBSTEPS = 15
+GRASP_POCKET_MAX_CUBE_DISP_M = 0.006
+GRASP_CLOSED_GRIP_OPEN = 0.45
+GRASP_CLOSED_GRIP_CLOSE = 0.05
+GRASP_CLOSED_CLOSE_SUBSTEPS = 50
+GRASP_CLOSED_SETTLE_SUBSTEPS = 15
+GRASP_CLOSED_EXTRA_SETTLE_MAX = 30  # only used while both jaw contacts are not yet established
+GRASP_CLOSED_MAX_D_POCKET_M = 0.015
+BRIDGE_MAX_H_BOTTOM_M = 0.004  # cube must stay on the floor (no tilt / pre-lift at reset)
+PRE_GRASP_BACKOFF_RANGE_M = (0.018, 0.034)
+PRE_GRASP_GRIP_RANGE = (0.40, 0.52)
 
 IMAGE_WIDTH = 640
 IMAGE_HEIGHT = 480
@@ -290,10 +326,11 @@ def compute_curriculum_schedule(
             "soft_drop_release": 0.15,
         },
     )
+    # Unspecified stages (e.g. the Phase 2C bridge stages in a legacy config) default to 0.0.
     base_probs = {k: float(base_probs_raw.get(k, 0.0)) for k in RESET_STAGES}
     total = sum(base_probs.values())
     if total <= 0.0:
-        base_probs = {"ready": 1.0, "pre_grasp": 0.0, "grasped_lifted": 0.0, "above_target": 0.0, "soft_drop_release": 0.0}
+        base_probs = {k: (1.0 if k == "ready" else 0.0) for k in RESET_STAGES}
     else:
         base_probs = {k: v / total for k, v in base_probs.items()}
 
@@ -716,27 +753,73 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._reset_stage = "ready"
         return self.q_ready.copy()
 
+    @staticmethod
+    def _pocket_center_tcp(cube_c: np.ndarray, c_axis: np.ndarray, a_axis: np.ndarray) -> np.ndarray:
+        """TCP whose reward-only pocket point coincides with ``cube_c`` (z >= SURFACE_Z + 0.011)."""
+        tcp = np.asarray(cube_c, dtype=np.float64) - POCKET_C_OFFSET_M * c_axis - POCKET_A_OFFSET_M * a_axis
+        tcp[2] = max(float(tcp[2]), BRIDGE_MIN_TCP_Z)
+        return tcp
+
+    def _solve_cube_aligned_pose(
+        self,
+        cube_c: np.ndarray,
+        cube_yaw: float,
+        pitch_rad: float,
+        q4_delta: float,
+        tcp_from_axes: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    ) -> Optional[np.ndarray]:
+        """5D IK for a TCP defined in the jaw frame (``c_axis``/``a_axis``) around a floor cube.
+
+        The jaw axes depend on the pan angle ``q0`` which IK only determines from the TCP, so the
+        pan estimate is refined by a short fixed-point iteration (all random draws are made by the
+        caller beforehand -> deterministic). ``q4`` aligns the closing axis with the cube faces.
+        """
+        ym90 = yaw_mod_90(cube_yaw)
+        q0 = float(-np.arctan2(cube_c[1] - self.ik.p_pan[1], cube_c[0] - self.ik.p_pan[0]))
+        q5: Optional[np.ndarray] = None
+        for _ in range(3):
+            q4 = _closing_q4(self.ik, q0, pitch_rad, ym90, READY_Q4_RAD)
+            q4 = float(np.clip(q4 + float(q4_delta), -1.75, 1.75))
+            c_axis = self.ik.closing_axis_world(q0, pitch_rad, q4)
+            a_axis = self.ik.approach_axis_world(q0, pitch_rad)
+            tcp = np.clip(tcp_from_axes(c_axis, a_axis), self.shield.tcp_bounds_lo, self.shield.tcp_bounds_hi)
+            q5 = solve_nearest(self.ik, tcp, pitch_rad, q4, self.q_ready)
+            if q5 is None:
+                return None
+            if abs(float(q5[0]) - q0) < 1e-6:
+                break
+            q0 = float(q5[0])
+        return q5
+
+    def _cube_still_on_floor(self, sx: float, sy: float, max_disp_m: float) -> bool:
+        """Bridge-reset sanity: cube not knocked away / lifted / out of the workspace."""
+        cube = self._cube_pos()
+        if float(np.linalg.norm(cube[:2] - np.array([sx, sy], dtype=np.float64))) > float(max_disp_m):
+            return False
+        if self.mon.cube_bottom_above_surface(self.data) > BRIDGE_MAX_H_BOTTOM_M:
+            return False
+        return bool(WS_LO[0] <= cube[0] <= WS_HI[0] and WS_LO[1] <= cube[1] <= WS_HI[1])
+
     def _try_reset_pre_grasp(self, sx: float, sy: float, syaw: float) -> Optional[np.ndarray]:
+        """Open jaws pulled back along ``-a_axis`` from the exact pocket center (Phase 2C aligned):
+        a straight descent along ``+a_axis`` lands directly inside ``grasp_pocket``."""
         r = self._curr_rng
-        ym90 = yaw_mod_90(syaw)
-        q0_est = float(-np.arctan2(sy - self.ik.p_pan[1], sx - self.ik.p_pan[0]))
         pitch_deg = float(np.clip(75.0 + r.uniform(-4.0, 3.0), 55.0, 80.0))
         pitch_rad = float(np.radians(pitch_deg))
-        q4 = _closing_q4(self.ik, q0_est, pitch_rad, ym90, READY_Q4_RAD)
-        q4 = float(np.clip(q4 + np.radians(r.uniform(-5.0, 5.0)), -1.75, 1.75))
-        c_axis = self.ik.closing_axis_world(q0_est, pitch_rad, q4)
-        a_axis = self.ik.approach_axis_world(q0_est, pitch_rad)
+        q4_delta = float(np.radians(r.uniform(-5.0, 5.0)))
+        backoff = float(r.uniform(*PRE_GRASP_BACKOFF_RANGE_M))
+        jitter = np.array([r.uniform(-0.005, 0.005), r.uniform(-0.005, 0.005), r.uniform(-0.003, 0.005)])
+        grip = float(r.uniform(*PRE_GRASP_GRIP_RANGE))
+        cube_c = np.array([sx, sy, SURFACE_Z + CUBE_HALF], dtype=np.float64)
 
-        grasp_tcp = np.array([sx, sy, SURFACE_Z + CUBE_HALF], dtype=np.float64) - 0.020 * c_axis
-        grasp_tcp[2] = max(float(grasp_tcp[2]), SURFACE_Z + 0.011)
-        pre_tcp = grasp_tcp - float(r.uniform(0.028, 0.048)) * a_axis
-        pre_tcp += np.array([r.uniform(-0.005, 0.005), r.uniform(-0.005, 0.005), r.uniform(-0.003, 0.005)])
-        pre_tcp = np.clip(pre_tcp, self.shield.tcp_bounds_lo, self.shield.tcp_bounds_hi)
+        def _pre_tcp(c_axis: np.ndarray, a_axis: np.ndarray) -> np.ndarray:
+            grasp_tcp = self._pocket_center_tcp(cube_c, c_axis, a_axis)
+            return grasp_tcp - backoff * a_axis + jitter
 
-        q5 = solve_nearest(self.ik, pre_tcp, pitch_rad, q4, self.q_ready)
+        q5 = self._solve_cube_aligned_pose(cube_c, syaw, pitch_rad, q4_delta, _pre_tcp)
         if q5 is None:
             return None
-        q_cmd = np.concatenate([q5, [float(r.uniform(0.42, 0.55))]]).astype(np.float64)
+        q_cmd = np.concatenate([q5, [grip]]).astype(np.float64)
         if self.shield.min_monitor_clearance_mm(q_cmd) < self.shield.min_clearance_mm + 2.0:
             return None
 
@@ -758,6 +841,128 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._lift_milestone_paid = False
         self._reset_stage = "pre_grasp"
         return q_cmd
+
+    def _try_reset_grasp_pocket(self, sx: float, sy: float, syaw: float) -> Optional[np.ndarray]:
+        """Bridge stage: open jaws already around the floor cube (pocket center +- small offsets).
+
+        Training-only. The cube rests on the floor (``h_bottom ~ 0``), so a ZeroAction step can never
+        reach ``has_lifted`` -> the lift milestone stays unpaid and must be earned (anti-free-milestone).
+        """
+        r = self._curr_rng
+        pitch_rad = float(np.radians(r.uniform(*BRIDGE_PITCH_DEG_RANGE)))
+        q4_delta = float(np.radians(r.uniform(-GRASP_POCKET_Q4_JITTER_DEG, GRASP_POCKET_Q4_JITTER_DEG)))
+        backoff = float(r.uniform(*GRASP_POCKET_BACKOFF_RANGE_M))
+        jitter = r.uniform(-GRASP_POCKET_JITTER_M, GRASP_POCKET_JITTER_M, size=3)
+        grip_lo, grip_hi = GRASP_POCKET_GRIP_RANGE
+        grip = float(r.uniform(grip_lo, grip_hi))
+        cube_c = np.array([sx, sy, SURFACE_Z + CUBE_HALF], dtype=np.float64)
+
+        def _pocket_tcp(c_axis: np.ndarray, a_axis: np.ndarray) -> np.ndarray:
+            tcp = self._pocket_center_tcp(cube_c, c_axis, a_axis) - backoff * a_axis + jitter
+            tcp[2] = max(float(tcp[2]), BRIDGE_MIN_TCP_Z)
+            return tcp
+
+        q5 = self._solve_cube_aligned_pose(cube_c, syaw, pitch_rad, q4_delta, _pocket_tcp)
+        if q5 is None:
+            return None
+
+        # Place robot + cube; if the moving jaw starts inside the cube, open it further (within range).
+        while True:
+            q_cmd = np.concatenate([q5, [grip]]).astype(np.float64)
+            if self.shield.min_monitor_clearance_mm(q_cmd) < self.shield.min_clearance_mm + 2.0:
+                return None
+            mujoco.mj_resetData(self.model, self.data)
+            self._set_robot_pose(q_cmd)
+            self._set_cube_pose(sx, sy, CUBE_CENTER_Z, syaw)
+            mujoco.mj_forward(self.model, self.data)
+            c0 = self.mon.contacts(self.data)
+            if c0["robot_obstacle"]:
+                return None
+            if c0["moving"] and grip < grip_hi - 1e-9:
+                grip = float(min(grip_hi, grip + GRASP_POCKET_GRIP_BUMP))
+                continue
+            break
+
+        any_obstacle = False
+        for _ in range(GRASP_POCKET_SETTLE_SUBSTEPS):
+            mujoco.mj_step(self.model, self.data)
+            any_obstacle |= bool(self.mon.contacts(self.data)["robot_obstacle"])
+        mujoco.mj_forward(self.model, self.data)
+        if any_obstacle or self.mon.contacts(self.data)["robot_obstacle"]:
+            return None
+        if not self._cube_still_on_floor(sx, sy, GRASP_POCKET_MAX_CUBE_DISP_M):
+            return None
+
+        self._has_lifted = False
+        self._lift_milestone_paid = False  # h_bottom ~ 0: ZeroAction never pays the milestone
+        self._reset_stage = "grasp_pocket"
+        return q_cmd
+
+    def _try_reset_grasp_closed(self, sx: float, sy: float, syaw: float) -> Optional[np.ndarray]:
+        """Bridge stage: jaws closed on the floor cube at the exact pocket center (not lifted).
+
+        Training-only. Opens at ``grip = 0.45``, closes linearly to ``0.05`` over 50 substeps, then
+        settles 15 substeps (extended by at most 30 substeps only while both jaw contacts are not yet
+        established). Rejected unless BOTH jaws touch the cube and no robot<->obstacle contact
+        occurred. ``has_lifted`` / milestone stay False: the lift milestone must be earned.
+        """
+        r = self._curr_rng
+        pitch_rad = float(np.radians(r.uniform(*BRIDGE_PITCH_DEG_RANGE)))
+        cube_c = np.array([sx, sy, SURFACE_Z + CUBE_HALF], dtype=np.float64)
+
+        def _closed_tcp(c_axis: np.ndarray, a_axis: np.ndarray) -> np.ndarray:
+            return self._pocket_center_tcp(cube_c, c_axis, a_axis)
+
+        q5 = self._solve_cube_aligned_pose(cube_c, syaw, pitch_rad, 0.0, _closed_tcp)
+        if q5 is None:
+            return None
+        q_open = np.concatenate([q5, [GRASP_CLOSED_GRIP_OPEN]]).astype(np.float64)
+        q_close = np.concatenate([q5, [GRASP_CLOSED_GRIP_CLOSE]]).astype(np.float64)
+        for q_chk in (q_open, q_close):
+            if self.shield.min_monitor_clearance_mm(q_chk) < self.shield.min_clearance_mm + 2.0:
+                return None
+
+        mujoco.mj_resetData(self.model, self.data)
+        self._set_robot_pose(q_open)
+        self._set_cube_pose(sx, sy, CUBE_CENTER_Z, syaw)
+        mujoco.mj_forward(self.model, self.data)
+        if self.mon.contacts(self.data)["robot_obstacle"]:
+            return None
+
+        q_open_phys = np.clip(q_open + self._joint_zero_bias, self._q_lo, self._q_hi)
+        q_close_phys = np.clip(q_close + self._joint_zero_bias, self._q_lo, self._q_hi)
+        any_obstacle = False
+        for k in range(1, GRASP_CLOSED_CLOSE_SUBSTEPS + 1):
+            u = k / float(GRASP_CLOSED_CLOSE_SUBSTEPS)
+            self.data.ctrl[self.ik.act_ids] = q_open_phys + u * (q_close_phys - q_open_phys)
+            mujoco.mj_step(self.model, self.data)
+            any_obstacle |= bool(self.mon.contacts(self.data)["robot_obstacle"])
+        self.data.ctrl[self.ik.act_ids] = q_close_phys
+        for _ in range(GRASP_CLOSED_SETTLE_SUBSTEPS):
+            mujoco.mj_step(self.model, self.data)
+            any_obstacle |= bool(self.mon.contacts(self.data)["robot_obstacle"])
+        for _ in range(GRASP_CLOSED_EXTRA_SETTLE_MAX):
+            c = self.mon.contacts(self.data)
+            if c["fixed"] and c["moving"]:
+                break
+            mujoco.mj_step(self.model, self.data)
+            any_obstacle |= bool(self.mon.contacts(self.data)["robot_obstacle"])
+        mujoco.mj_forward(self.model, self.data)
+
+        c_end = self.mon.contacts(self.data)
+        if any_obstacle or c_end["robot_obstacle"]:
+            return None
+        if not (c_end["fixed"] and c_end["moving"]):
+            return None
+        if not self._cube_still_on_floor(sx, sy, 0.010):
+            return None
+        if float(np.linalg.norm(self._pocket_point() - self._cube_pos())) > GRASP_CLOSED_MAX_D_POCKET_M:
+            return None
+
+        self._has_lifted = False
+        self._lift_milestone_paid = False  # cube on the floor (h = 0): ZeroAction milestone == 0.0
+        self._reset_stage = "grasp_closed"
+        return q_close
 
     def _try_reset_grasped(
         self,
@@ -937,8 +1142,16 @@ class PureRLPickPlace10HzEnv(gym.Env):
         stage_choice = self._choose_reset_stage(req_stage)
 
         q_cmd_init: Optional[np.ndarray] = None
-        if stage_choice == "pre_grasp":
-            q_cmd_init = self._try_reset_pre_grasp(sx, sy, syaw)
+        if stage_choice in ("pre_grasp", "grasp_pocket", "grasp_closed"):
+            bridge_fn = {
+                "pre_grasp": self._try_reset_pre_grasp,
+                "grasp_pocket": self._try_reset_grasp_pocket,
+                "grasp_closed": self._try_reset_grasp_closed,
+            }[stage_choice]
+            for _attempt in range(BRIDGE_RESET_ATTEMPTS):
+                q_cmd_init = bridge_fn(sx, sy, syaw)
+                if q_cmd_init is not None:
+                    break
         elif stage_choice == "grasped_lifted":
             xy = np.array([
                 float(np.clip(sx + self._curr_rng.uniform(-0.01, 0.01), 0.265, 0.335)),
@@ -979,8 +1192,9 @@ class PureRLPickPlace10HzEnv(gym.Env):
         # Vision initialization matching real rollout perception at each reset stage
         if self._reset_stage == "ready":
             self._update_vision(force=True)
-        elif self._reset_stage == "pre_grasp":
-            # In a real rollout arriving at pre_grasp, the cube was observed before entering 90 mm.
+        elif self._reset_stage in ("pre_grasp", "grasp_pocket", "grasp_closed"):
+            # In a real rollout arriving at pre_grasp / the pocket / a closed (unlifted) grasp, the
+            # cube was observed before entering 90 mm; then the real latch rule applies.
             self._update_vision(force=True)
             self._update_vision(force=False)
         else:

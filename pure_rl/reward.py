@@ -14,6 +14,9 @@ Phase 2 changes (v2.0):
   robot<->other obstacle (-1.5). Legacy callers that only set ``any_robot_obstacle_in_step`` get
   ``obstacle_collision_penalty``.
 - Stage 0 potential is pocket-centered and C^0-continuous, bounded in ``[0, 0.95] < 1.0``.
+
+Phase 2C exploration balance (weights only; potential, terms and collision penalties unchanged):
+``prog_scale 3.0 -> 4.0``, ``smooth_diff_coef 0.02 -> 0.005``, ``smooth_mag_coef 0.003 -> 0.001``.
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ class RewardWeights:
     """All reward weights (Phase 2 defaults; mirrored in ``config.yaml``'s ``reward`` section)."""
 
     prog_gamma: float = 1.0
-    prog_scale: float = 3.0
+    prog_scale: float = 4.0  # Phase 2C (was 3.0)
     lift_milestone: float = 3.0
     lift_reset_penalty: float = -1.5
     quality_margin_coef: float = 0.20
@@ -51,8 +54,8 @@ class RewardWeights:
     shield_hard_penalty: float = 0.05
     shield_vel_coef: float = 0.03
     time_penalty: float = -0.02
-    smooth_diff_coef: float = 0.02
-    smooth_mag_coef: float = 0.003
+    smooth_diff_coef: float = 0.005  # Phase 2C (was 0.02)
+    smooth_mag_coef: float = 0.001  # Phase 2C (was 0.003)
     success_bonus: float = 20.0
     out_of_ws_penalty: float = -3.0
 

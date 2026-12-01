@@ -16,7 +16,7 @@ from stable_baselines3.common.logger import Logger
 
 import pure_rl.evaluate as evaluate_mod
 from pure_rl import gates as G
-from pure_rl.curriculum import GatedCurriculum, entropy_floor
+from pure_rl.curriculum import N_LEVELS, PHASE_B_LEVEL, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
 from pure_rl.env import (
     DRConfig,
     PureRLPickPlace10HzEnv,
@@ -366,6 +366,18 @@ def test_reward_return_ordering_invariant() -> None:
     assert RewardWeights.from_config({"gamma": 0.99, "collision_penalty": -2.0}).obstacle_collision_penalty == -2.0
     with pytest.raises(KeyError):
         RewardWeights.from_config({"not_a_weight": 1.0})
+    # Phase 2C exploration balance (config + dataclass defaults).
+    assert (_W.prog_scale, _W.smooth_diff_coef, _W.smooth_mag_coef) == (4.0, 0.005, 0.001)
+    assert float(cfg["reward"]["prog_scale"]) == 4.0 and float(cfg["reward"]["prog_gamma"]) == 1.0
+    assert float(cfg["reward"]["smooth_diff_coef"]) == 0.005 and float(cfg["reward"]["smooth_mag_coef"]) == 0.001
+    assert (_W.lift_milestone, _W.success_bonus, _W.time_penalty, _W.out_of_ws_penalty) == (3.0, 20.0, -0.02, -3.0)
+    rsi = _rsi(0.5, 0.75)
+    rsi.action = np.ones(6)
+    rew_s, terms_s, _ = compute_step_reward(rsi, _W)
+    assert list(terms_s) == TERM_KEYS and abs(sum(terms_s.values()) - rew_s) < 1e-12
+    assert terms_s["prog"] == pytest.approx(4.0 * 0.25)
+    assert terms_s["smooth_diff"] == pytest.approx(-0.005 * 6.0)
+    assert terms_s["smooth_mag"] == pytest.approx(-0.001 * 6.0)
 
     phi_ready = _phi()
     phi_approach = _phi(d3_eef_cube=0.03, psi_ee=0.0)
@@ -476,7 +488,16 @@ def test_reward_return_ordering_invariant() -> None:
 # Phase 2: training-only per-stage horizons (eval always 300 steps / 30.0 s)
 # =============================================================================
 def test_stage_dependent_train_vs_eval_horizons() -> None:
-    expected = {"ready": 150, "pre_grasp": 90, "grasped_lifted": 90, "above_target": 70, "soft_drop_release": 50}
+    expected = {
+        "ready": 150,
+        "pre_grasp": 90,
+        "grasp_pocket": 90,
+        "grasp_closed": 90,
+        "grasped_lifted": 90,
+        "above_target": 70,
+        "soft_drop_release": 50,
+    }
+    assert set(expected) == set(RESET_STAGES)
     train = PureRLPickPlace10HzEnv(
         eval_mode=False, curriculum_enabled=True, seed_offset=26000, dr_config=DRConfig.clean()
     )
@@ -537,7 +558,68 @@ def test_stage_dependent_train_vs_eval_horizons() -> None:
 
 
 # =============================================================================
-# Phase 2: performance-gated 6-level reverse curriculum + env override
+# Phase 2C: training-only bridge resets (grasp_pocket / grasp_closed)
+# =============================================================================
+def test_bridge_resets_grasp_pocket_and_closed() -> None:
+    assert RESET_STAGES == (
+        "ready",
+        "pre_grasp",
+        "grasp_pocket",
+        "grasp_closed",
+        "grasped_lifted",
+        "above_target",
+        "soft_drop_release",
+    )
+    seeds = [int(s) for s in DEV_SEEDS[:8]]
+    assert all(100 <= s < 130 for s in seeds)  # DEV seeds only (Seed 0..9 stays sealed)
+    train = PureRLPickPlace10HzEnv(
+        eval_mode=False, curriculum_enabled=True, seed_offset=28000, dr_config=DRConfig.clean()
+    )
+    ev = PureRLPickPlace10HzEnv(eval_mode=True)
+    try:
+        for stage in ("grasp_pocket", "grasp_closed"):
+            assert train.compute_episode_max_steps(stage) == 90
+            assert ev.compute_episode_max_steps(stage) == 300
+            hits = 0
+            for seed in seeds:
+                obs, info = train.reset(seed=seed, options={"reset_stage": stage})
+                assert obs.shape == (66,) and obs.dtype == np.float32 and np.all(np.isfinite(obs))
+                if info["reset_stage"] != stage:
+                    continue  # fell back to ready
+                hits += 1
+                c = train.mon.contacts(train.data)
+                assert not c["robot_obstacle"], (stage, seed)
+                assert train._episode_max_steps == info["episode_max_steps"] == 90
+                assert not train._has_lifted and not train._lift_milestone_paid
+                assert train.mon.cube_bottom_above_surface(train.data) < 0.025  # cube still on the floor
+                assert info["is_latched"]  # vision init identical to pre_grasp (latched near the cube)
+                if stage == "grasp_closed":
+                    assert c["fixed"] and c["moving"], seed
+                    assert info["stage_idx"] == 1
+                # Anti-free-milestone: ZeroAction never pays the lift milestone on a bridge stage.
+                for _ in range(3):
+                    _, rew, term, trunc, step_info = train.step(np.zeros(6, dtype=np.float32))
+                    assert step_info["reward_terms"]["milestone"] <= 0.0, (stage, seed)
+                    assert not step_info["has_lifted"]
+                    assert list(step_info["reward_terms"]) == TERM_KEYS
+                    assert abs(sum(step_info["reward_terms"].values()) - rew) < 1e-12
+                    assert not term and not trunc
+            assert hits >= 7, f"{stage} reset succeeded only {hits}/8 DEV seeds"
+
+        # pre_grasp keeps its 90-step training horizon; eval ALWAYS resets to ready / 300 steps.
+        assert train.compute_episode_max_steps("pre_grasp") == 90
+        ev.set_curriculum_override("phase_a", {"grasp_closed": 1.0}, None, 0.0)
+        for seed in seeds[:3]:
+            _, info = ev.reset(seed=seed)
+            assert info["reset_stage"] == "ready"
+            assert ev._episode_max_steps == info["episode_max_steps"] == 300
+    finally:
+        train.close()
+        ev.close()
+
+
+# =============================================================================
+# Phase 2C: performance-gated 7-level chained reverse curriculum + env override
 # =============================================================================
 def _feed(cur: GatedCurriculum, stage: str, n_succ: int, n_fail: int, lift_succ: bool = True, lift_fail: bool = False) -> None:
     for _ in range(n_succ):
@@ -560,6 +642,11 @@ def test_gated_curriculum_progression_and_override() -> None:
         assert sum(state["stage_probs"].values()) == pytest.approx(1.0)
         assert env.dr_config == dr_half and env._curriculum_phase == "phase_b" and state["level_id"] == 41
         assert state["dr_scale"] == pytest.approx(0.5)
+        state = env.set_curriculum_override("phase_a", {"grasp_closed": 3.0, "grasp_pocket": 1.0}, None, 0.0, level_id=10)
+        assert set(state["stage_probs"]) == set(RESET_STAGES)
+        assert state["stage_probs"]["grasp_closed"] == pytest.approx(0.75)
+        assert state["stage_probs"]["grasp_pocket"] == pytest.approx(0.25)
+        assert all(env._choose_reset_stage(None) in ("grasp_closed", "grasp_pocket") for _ in range(10))
         env.set_curriculum_override("phase_a", {"soft_drop_release": 1.0}, None, 0.0, level_id=0)
         assert not env.dr_config.enabled
         assert all(env._choose_reset_stage(None) == "soft_drop_release" for _ in range(5))
@@ -578,19 +665,34 @@ def test_gated_curriculum_progression_and_override() -> None:
         env.close()
         ev.close()
 
+    assert (N_LEVELS, PHASE_B_LEVEL, PHASE_C_LEVEL) == (7, 5, 6)
     with pytest.raises(ValueError):
-        GatedCurriculum(cfg, start_level=6)
+        GatedCurriculum(cfg, start_level=N_LEVELS)
+    with pytest.raises(ValueError):
+        GatedCurriculum(cfg, start_level=-1)
     assert entropy_floor(100, None, 800_000, 0.02, 0.005) == pytest.approx(0.02)
     assert entropy_floor(400_000, 400_000, 800_000, 0.02, 0.005) == pytest.approx(0.02)
     assert entropy_floor(600_000, 400_000, 800_000, 0.02, 0.005) == pytest.approx(0.0125)
     assert entropy_floor(900_000, 400_000, 800_000, 0.02, 0.005) == pytest.approx(0.005)
 
+    # config.yaml levels == built-in defaults (L0..L4 static levels).
+    assert GatedCurriculum(cfg).static_levels == GatedCurriculum({}).static_levels
     cur = GatedCurriculum(cfg, start_level=0)
+    assert [lv.name for lv in cur.static_levels] == ["ReleaseDrop", "CarryLift", "GraspPocket", "PreGrasp", "ReadyClean"]
+    END = 985_000
+
+    def floor_now(n: int) -> float:
+        return entropy_floor(n, cur.phase_c_start_step, END, 0.02, 0.005)
+
     cur.start(0)
     ov = pickle.loads(pickle.dumps(cur.override()))  # SubprocVecEnv.env_method payload
     assert ov == cur.override()
     assert cur.level == 0 and ov["phase"] == "phase_a" and ov["dr_scale"] == 0.0 and not cur.dr_config().enabled
-    assert ov["stage_probs"]["soft_drop_release"] == pytest.approx(0.35)
+    assert set(ov["stage_probs"]) == set(RESET_STAGES) and sum(ov["stage_probs"].values()) == pytest.approx(1.0)
+    l0 = {"soft_drop_release": 0.30, "above_target": 0.40, "grasped_lifted": 0.20, "grasp_closed": 0.10}
+    for st in RESET_STAGES:
+        assert ov["stage_probs"][st] == pytest.approx(l0.get(st, 0.0)), st
+    assert floor_now(5_000) == pytest.approx(0.02)
 
     # L0 ReleaseDrop: soft_drop_release >= .85 AND above_target >= .65 (>= 20 eps, >= 10k steps)
     _feed(cur, "soft_drop_release", 19, 0)
@@ -607,68 +709,111 @@ def test_gated_curriculum_progression_and_override() -> None:
     assert all(s["n"] == 0.0 for s in cur.stage_stats().values())  # windows cleared
     assert not cur.record_episode("above_target", True, True, level_id=0)  # stale level ignored
 
-    # L1 CarryPlace: above_target >= .75 AND grasped_lifted >= .65
-    _feed(cur, "above_target", 16, 4)
-    _feed(cur, "grasped_lifted", 12, 8)  # 0.60
-    assert not cur.maybe_advance(30_000)
-    _feed(cur, "grasped_lifted", 2, 0)  # 14/22 = 0.636
-    assert not cur.maybe_advance(30_000)
-    _feed(cur, "grasped_lifted", 1, 0)  # 15/23 = 0.652
-    assert not cur.maybe_advance(19_999)
-    assert cur.maybe_advance(20_000) and cur.level == 2
+    assert floor_now(10_000) == pytest.approx(0.02)
 
-    # L2 PreGraspLift: pre_grasp >= .65 OR (lift >= .75 AND pre_grasp >= .55)
+    # L1 CarryLift: grasped_lifted >= .70 AND grasp_closed >= .65
+    ov = cur.override()
+    assert ov["phase"] == "phase_a" and ov["level_id"] == 10 and ov["dr_scale"] == 0.0
+    assert ov["stage_probs"]["grasp_closed"] == pytest.approx(0.30)
+    assert ov["stage_probs"]["grasp_pocket"] == pytest.approx(0.10)
+    assert ov["stage_probs"]["pre_grasp"] == 0.0 and ov["stage_probs"]["ready"] == 0.0
+    _feed(cur, "grasped_lifted", 14, 6)  # 0.70
+    _feed(cur, "grasp_closed", 12, 8)  # 0.60
+    assert not cur.maybe_advance(30_000)
+    _feed(cur, "grasp_closed", 2, 0)  # 14/22 = 0.636
+    assert not cur.maybe_advance(30_000)
+    _feed(cur, "grasp_closed", 1, 0)  # 15/23 = 0.652
+    assert not cur.maybe_advance(19_999)  # min_steps_per_level from the L1 anchor (10_000)
+    assert cur.maybe_advance(20_000) and cur.level == 2
+    assert floor_now(20_000) == pytest.approx(0.02)
+    l1 = GatedCurriculum(cfg, start_level=1)
+    l1.start(0)
+    _feed(l1, "grasp_closed", 20, 0)
+    _feed(l1, "grasped_lifted", 16, 7)  # 16/23 = 0.696 < 0.70
+    assert not l1.maybe_advance(1_000_000)
+    _feed(l1, "grasped_lifted", 1, 0)  # 17/24 = 0.708
+    assert l1.maybe_advance(1_000_000) and l1.level == 2
+
+    # L2 GraspPocket: grasp_pocket >= .65 OR (grasp_pocket_lift >= .75 AND grasp_pocket >= .55)
+    assert cur.stage_probs()["grasp_pocket"] == pytest.approx(0.35)
+    assert cur.stage_probs()["pre_grasp"] == pytest.approx(0.10)
     neg = GatedCurriculum(cfg, start_level=2)
     neg.start(0)
-    _feed(neg, "pre_grasp", 12, 8, lift_fail=False)  # succ .60, lift .60
+    _feed(neg, "grasp_pocket", 12, 8, lift_fail=False)  # succ .60, lift .60
+    _feed(neg, "pre_grasp", 20, 0)  # other stages never open the L2 gate
     assert not neg.maybe_advance(1_000_000)
     only_succ = GatedCurriculum(cfg, start_level=2)
     only_succ.start(0)
-    _feed(only_succ, "pre_grasp", 13, 7, lift_succ=False)  # succ .65 (clause 1)
+    _feed(only_succ, "grasp_pocket", 13, 7, lift_succ=False)  # succ .65 (clause 1)
     assert only_succ.maybe_advance(10_000) and only_succ.level == 3
+    _feed(cur, "grasp_pocket", 12, 4, lift_fail=True)
+    _feed(cur, "grasp_pocket", 0, 4, lift_fail=False)  # succ .60, lift .80 (clause 2)
+    assert not cur.maybe_advance(29_999)
+    assert cur.maybe_advance(30_000) and cur.level == 3
+    assert floor_now(30_000) == pytest.approx(0.02)
+
+    # L3 PreGrasp: pre_grasp >= .65 OR (pre_grasp_lift >= .75 AND pre_grasp >= .55)
+    assert cur.stage_probs()["pre_grasp"] == pytest.approx(0.35) and cur.stage_probs()["ready"] == pytest.approx(0.15)
+    _feed(cur, "grasp_pocket", 20, 0)  # the previous level's stage does not gate L3
+    assert not cur.maybe_advance(1_000_000)
     _feed(cur, "pre_grasp", 12, 4, lift_fail=True)
     _feed(cur, "pre_grasp", 0, 4, lift_fail=False)  # succ .60, lift .80 (clause 2)
-    assert cur.maybe_advance(30_000) and cur.level == 3
+    assert cur.maybe_advance(40_000) and cur.level == 4
+    assert floor_now(40_000) == pytest.approx(0.02)
 
-    # L3 ReadyClean: ready >= .75
+    # L4 ReadyClean: ready >= .75
+    assert cur.stage_probs()["ready"] == pytest.approx(0.60) and cur.phase == "phase_a"
     _feed(cur, "ready", 14, 6)  # 0.70
     assert not cur.maybe_advance(1_000_000)
     _feed(cur, "ready", 4, 0)  # 18/24 = 0.75
-    assert cur.maybe_advance(40_000) and cur.level == 4 and cur.substep == 0
+    assert cur.maybe_advance(50_000) and cur.level == PHASE_B_LEVEL == 5 and cur.substep == 0
 
-    # L4 PhaseB_DR sub-steps: (>= 25k steps AND ready >= .70) OR >= 60k steps
+    # L5 PhaseB_DR sub-steps: (>= 25k steps AND ready >= .70) OR >= 60k steps
     ov = cur.override()
-    assert ov["phase"] == "phase_b" and ov["dr_scale"] == pytest.approx(0.25) and ov["level_id"] == 40
+    assert ov["phase"] == "phase_b" and ov["dr_scale"] == pytest.approx(0.25) and ov["level_id"] == 50
     assert ov["stage_probs"]["ready"] == pytest.approx(0.75)
-    assert ov["stage_probs"]["pre_grasp"] == pytest.approx(0.25 * 0.15 / 0.30)
+    # The remaining 0.25 is split proportionally to ReadyClean's non-ready mix (total 0.40).
+    rc = {"soft_drop_release": 0.03, "above_target": 0.04, "grasped_lifted": 0.08, "grasp_closed": 0.05, "grasp_pocket": 0.05, "pre_grasp": 0.15}
+    for st, p in rc.items():
+        assert ov["stage_probs"][st] == pytest.approx(0.25 * p / 0.40), st
     assert sum(ov["stage_probs"].values()) == pytest.approx(1.0)
     assert cur.dr_config() == DRConfig.scaled_train(0.25)
     _feed(cur, "ready", 14, 6)  # 0.70
-    assert not cur.maybe_advance(40_000 + 24_999)
-    assert cur.maybe_advance(65_000) and (cur.level, cur.substep) == (4, 1)
+    assert not cur.maybe_advance(50_000 + 24_999)
+    assert cur.maybe_advance(75_000) and (cur.level, cur.substep) == (5, 1)
     assert cur.dr_scale() == pytest.approx(0.50) and cur.stage_probs()["ready"] == pytest.approx(0.85)
-    assert cur.level_start_step == 40_000  # level anchor unchanged by sub-steps
-    assert not cur.maybe_advance(65_000 + 59_999)  # no episodes, below the time-out
-    assert cur.maybe_advance(125_000) and (cur.level, cur.substep) == (4, 2)  # time-out advance
+    assert cur.level_start_step == 50_000  # level anchor unchanged by sub-steps
+    assert not cur.maybe_advance(75_000 + 59_999)  # no episodes, below the time-out
+    assert cur.maybe_advance(135_000) and (cur.level, cur.substep) == (5, 2)  # time-out advance
     assert cur.dr_scale() == pytest.approx(0.75) and cur.stage_probs()["ready"] == pytest.approx(0.92)
     _feed(cur, "ready", 20, 0)
-    assert cur.maybe_advance(150_000) and (cur.level, cur.substep) == (4, 3)
+    assert cur.maybe_advance(160_000) and (cur.level, cur.substep) == (5, 3)
     assert cur.stage_probs()["ready"] == pytest.approx(1.0) and cur.dr_config() == DRConfig.phase_b_std()
+    assert cur.phase_c_start_step is None and floor_now(184_999) == pytest.approx(0.02)  # L0..L5: 0.02
     _feed(cur, "ready", 20, 0)
-    assert cur.maybe_advance(175_000) and cur.level == 5
+    assert cur.maybe_advance(185_000) and cur.level == PHASE_C_LEVEL == 6
 
-    # L5 PhaseC_ExtDR: ready 1.0 + extended DR, never advances
+    # L6 PhaseC_ExtDR: ready 1.0 + extended DR, never advances; entropy floor anneals 0.02 -> 0.005
     ov = cur.override()
     assert ov["phase"] == "phase_c" and ov["stage_probs"]["ready"] == 1.0 and ov["dr_scale"] == 1.0
-    assert cur.dr_config().empty_grip_prob > 0.0 and cur.phase_c_start_step == 175_000
+    assert all(ov["stage_probs"][st] == 0.0 for st in RESET_STAGES if st != "ready")
+    assert cur.dr_config().empty_grip_prob > 0.0 and cur.phase_c_start_step == 185_000
+    assert floor_now(185_000) == pytest.approx(0.02)
+    assert floor_now(585_000) == pytest.approx(0.0125)
+    assert floor_now(END) == pytest.approx(0.005) and floor_now(END + 50_000) == pytest.approx(0.005)
     _feed(cur, "ready", 40, 0)
     assert not cur.maybe_advance(10_000_000)
-    assert [h[1:] for h in cur.history] == [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (4, 1), (4, 2), (4, 3), (5, 0)]
+    assert [h[1:] for h in cur.history] == [
+        (0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (5, 1), (5, 2), (5, 3), (6, 0)
+    ]
 
-    # --start-level 5 anchors the Phase C entropy-floor annealing at the start step.
-    c5 = GatedCurriculum(cfg, start_level=5)
+    # --start-level 5 (Phase B) keeps the 0.02 floor; --start-level 6 anchors Phase C annealing.
+    c5 = GatedCurriculum(cfg, start_level=PHASE_B_LEVEL)
     c5.start(0)
-    assert c5.phase_c_start_step == 0 and c5.phase == "phase_c"
+    assert c5.phase == "phase_b" and c5.phase_c_start_step is None
+    c6 = GatedCurriculum(cfg, start_level=PHASE_C_LEVEL)
+    c6.start(0)
+    assert c6.phase_c_start_step == 0 and c6.phase == "phase_c"
 
 
 def test_train_gradient_steps_and_delta_interval_triggers() -> None:

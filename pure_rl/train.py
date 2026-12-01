@@ -2,12 +2,14 @@
 
 Uses 100% standard Stable-Baselines3 ``SAC("MlpPolicy", ...)`` with no demos, no BC warmstart,
 and no custom policy/algorithm subclasses. Exploration across the 9-step pick-and-place chain
-is driven by the environment-internal Mixed-Stage Reverse Reset curriculum (Phase 2:
-performance-gated 6-level reverse curriculum, ``pure_rl.curriculum.GatedCurriculum``) + DR ramp.
+is driven by the environment-internal Mixed-Stage Reverse Reset curriculum (Phase 2C:
+performance-gated ``N_LEVELS``-level (7) chained reverse curriculum over 7 reset stages,
+``pure_rl.curriculum.GatedCurriculum``) + DR ramp.
 
 Phase 2 training additions (all callbacks only; the saved artifact stays a plain SAC ``.zip``):
 - ``EntropyFloorCallback``: clamps SAC's ``log_ent_coef`` to ``log(floor)``; floor = 0.02 in
-  Levels 0..4, linearly annealed 0.02 -> 0.005 over the remaining budget once Level 5 starts.
+  Levels 0..PHASE_C_LEVEL-1, linearly annealed 0.02 -> 0.005 over the remaining budget once
+  ``PHASE_C_LEVEL`` starts.
 - ``GatedCurriculumCallback``: per-reset-stage rolling success/lift gates; broadcasts
   ``set_curriculum_override`` to every vectorized env on each level/sub-step advance.
 - Every periodic trigger uses ``num_timesteps - last >= interval`` (``num_timesteps`` advances
@@ -46,7 +48,7 @@ import yaml
 from stable_baselines3.common.callbacks import BaseCallback
 
 from . import PROJECT_ROOT
-from .curriculum import N_LEVELS, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
+from .curriculum import N_LEVELS, PHASE_B_LEVEL, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
 from .env import (
     RESET_STAGES,
     DRConfig,
@@ -292,7 +294,8 @@ def main() -> None:
         type=int,
         default=0,
         choices=list(range(N_LEVELS)),
-        help="Gated-curriculum level to start from (0..5); applied to all envs before the first reset.",
+        help=f"Gated-curriculum level to start from (0..{N_LEVELS - 1}; L{PHASE_B_LEVEL} = Phase B DR, "
+        f"L{PHASE_C_LEVEL} = Phase C ext. DR); applied to all envs before the first reset.",
     )
     parser.add_argument(
         "--resume",
@@ -518,7 +521,11 @@ def main() -> None:
         return max(0, int(num_timesteps) - step_anchor["start"])
 
     class GatedCurriculumCallback(BaseCallback):
-        """Performance-gated 6-level reverse curriculum (Levels L0..L5)."""
+        """Performance-gated chained reverse curriculum (Levels L0..L{N_LEVELS-1}).
+
+        Every finished episode is recorded under its ACTUAL ``reset_stage`` (any of the 7
+        ``RESET_STAGES``, after fallback) and the ``curriculum_level_id`` it started under.
+        """
 
         def __init__(self, curriculum: GatedCurriculum) -> None:
             super().__init__()
@@ -878,7 +885,7 @@ def main() -> None:
             )
 
             progress = steps_done(self.num_timesteps) / max(1, total_steps)
-            # With the gated curriculum, only a Level 5 (Phase C ext. DR) policy may stop early.
+            # With the gated curriculum, only a PHASE_C_LEVEL (Phase C ext. DR) policy may stop early.
             level_ok = gated is None or gated.level >= PHASE_C_LEVEL
             should_stop = (
                 self.early_stop_enabled

@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from gymnasium.utils.env_checker import check_env
 
-from .env import PureRLPickPlace10HzEnv
+from .env import RESET_STAGES, PureRLPickPlace10HzEnv
 from .observation import OBSERVATION_SIZE
 from .reward import REWARD_VERSION
 
@@ -61,6 +61,33 @@ def main() -> None:
         print("Gymnasium API OK")
     finally:
         environment.close()
+
+    # Phase 2C training-only bridge resets (DEV seeds only; eval always resets to ready / 300 steps).
+    assert RESET_STAGES == (
+        "ready",
+        "pre_grasp",
+        "grasp_pocket",
+        "grasp_closed",
+        "grasped_lifted",
+        "above_target",
+        "soft_drop_release",
+    )
+    train_env = PureRLPickPlace10HzEnv(eval_mode=False, curriculum_enabled=True, seed_offset=25000)
+    try:
+        for stage in ("pre_grasp", "grasp_pocket", "grasp_closed"):
+            hits = 0
+            for seed in range(100, 108):  # DEV seeds 100..107 (Seed 0..9 stays sealed)
+                _, info = train_env.reset(seed=int(seed), options={"reset_stage": stage})
+                if info["reset_stage"] != stage:
+                    continue
+                hits += 1
+                assert info["episode_max_steps"] == 90
+                _, rew, _, _, step_info = train_env.step(np.zeros(6, dtype=np.float32))
+                assert step_info["reward_terms"]["milestone"] <= 0.0, "free lift milestone"
+                assert abs(sum(step_info["reward_terms"].values()) - rew) < 1e-12
+            print(f"bridge reset {stage:>13s}: {hits}/8 DEV seeds (horizon 90, ZeroAction milestone <= 0 OK)")
+    finally:
+        train_env.close()
 
 
 if __name__ == "__main__":

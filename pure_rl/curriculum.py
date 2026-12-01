@@ -1,18 +1,22 @@
-"""Performance-gated 6-level reverse curriculum (Phase 2) + entropy-floor schedule.
+"""Performance-gated 7-level chained reverse curriculum (Phase 2C) + entropy-floor schedule.
 
 Pure-Python state machine (no SB3 dependency) so it is unit-testable; ``train.py`` wraps it in a
 callback that feeds finished episodes and broadcasts ``override()`` to every vectorized env via
 ``training_env.env_method("set_curriculum_override", **override)``.
 
-Levels
-------
-L0 ReleaseDrop   (phase_a, DR 0)  gate: soft_drop_release >= .85 AND above_target >= .65
-L1 CarryPlace    (phase_a, DR 0)  gate: above_target >= .75 AND grasped_lifted >= .65
-L2 PreGraspLift  (phase_a, DR 0)  gate: pre_grasp >= .65 OR (pre_grasp_lift >= .75 AND pre_grasp >= .55)
-L3 ReadyClean    (phase_a, DR 0)  gate: ready >= .75
-L4 PhaseB_DR     (phase_b, 4 sub-steps, dr_scale .25/.50/.75/1.0, ready .75/.85/.92/1.0)
+Levels (L0..L4 static ``phase_a`` levels, DR 0)
+-----------------------------------------------
+L0 ReleaseDrop   gate: soft_drop_release >= .85 AND above_target >= .65
+L1 CarryLift     gate: grasped_lifted >= .70 AND grasp_closed >= .65
+L2 GraspPocket   gate: grasp_pocket >= .65 OR (grasp_pocket_lift >= .75 AND grasp_pocket >= .55)
+L3 PreGrasp      gate: pre_grasp >= .65 OR (pre_grasp_lift >= .75 AND pre_grasp >= .55)
+L4 ReadyClean    gate: ready >= .75
+L5 PhaseB_DR     (phase_b, 4 sub-steps, dr_scale .25/.50/.75/1.0, ready .75/.85/.92/1.0;
+                 the remaining ``1 - ready_p`` is split proportionally to ReadyClean's non-ready mix)
                  sub-step gate: (>= 25k steps AND ready >= .70) OR >= 60k steps
-L5 PhaseC_ExtDR  (phase_c, ready 1.0, DRConfig.phase_c_ext()) — trains to budget.
+L6 PhaseC_ExtDR  (phase_c, ready 1.0, DRConfig.phase_c_ext()) — trains to budget.
+
+Entropy floor: ``min_ent_coef`` (0.02) on L0..L5, linearly annealed 0.02 -> 0.005 on L6.
 
 Every gate also needs ``>= min_episodes`` episodes (per gating stage) collected *inside* the
 current level/sub-step and ``>= min_steps_per_level`` env steps in the current level. Rolling
@@ -31,9 +35,9 @@ import numpy as np
 
 from .env import RESET_STAGES, DRConfig
 
-N_LEVELS = 6
-PHASE_B_LEVEL = 4
-PHASE_C_LEVEL = 5
+N_LEVELS = 7
+PHASE_B_LEVEL = 5
+PHASE_C_LEVEL = 6
 
 DEFAULT_GATED_CONFIG: dict[str, Any] = {
     "window": 40,
@@ -44,35 +48,52 @@ DEFAULT_GATED_CONFIG: dict[str, Any] = {
             "name": "ReleaseDrop",
             "phase": "phase_a",
             "stage_probs": {
-                "soft_drop_release": 0.35,
-                "above_target": 0.35,
-                "grasped_lifted": 0.15,
-                "pre_grasp": 0.10,
-                "ready": 0.05,
+                "soft_drop_release": 0.30,
+                "above_target": 0.40,
+                "grasped_lifted": 0.20,
+                "grasp_closed": 0.10,
             },
             "advance_any": [{"success": {"soft_drop_release": 0.85, "above_target": 0.65}}],
         },
         {
-            "name": "CarryPlace",
+            "name": "CarryLift",
             "phase": "phase_a",
             "stage_probs": {
-                "soft_drop_release": 0.10,
+                "soft_drop_release": 0.05,
                 "above_target": 0.20,
                 "grasped_lifted": 0.35,
-                "pre_grasp": 0.25,
-                "ready": 0.10,
+                "grasp_closed": 0.30,
+                "grasp_pocket": 0.10,
             },
-            "advance_any": [{"success": {"above_target": 0.75, "grasped_lifted": 0.65}}],
+            "advance_any": [{"success": {"grasped_lifted": 0.70, "grasp_closed": 0.65}}],
         },
         {
-            "name": "PreGraspLift",
+            "name": "GraspPocket",
             "phase": "phase_a",
             "stage_probs": {
                 "soft_drop_release": 0.05,
                 "above_target": 0.10,
+                "grasped_lifted": 0.20,
+                "grasp_closed": 0.20,
+                "grasp_pocket": 0.35,
+                "pre_grasp": 0.10,
+            },
+            "advance_any": [
+                {"success": {"grasp_pocket": 0.65}},
+                {"success": {"grasp_pocket": 0.55}, "lift": {"grasp_pocket": 0.75}},
+            ],
+        },
+        {
+            "name": "PreGrasp",
+            "phase": "phase_a",
+            "stage_probs": {
+                "soft_drop_release": 0.05,
+                "above_target": 0.05,
                 "grasped_lifted": 0.15,
-                "pre_grasp": 0.45,
-                "ready": 0.25,
+                "grasp_closed": 0.10,
+                "grasp_pocket": 0.15,
+                "pre_grasp": 0.35,
+                "ready": 0.15,
             },
             "advance_any": [
                 {"success": {"pre_grasp": 0.65}},
@@ -83,11 +104,13 @@ DEFAULT_GATED_CONFIG: dict[str, Any] = {
             "name": "ReadyClean",
             "phase": "phase_a",
             "stage_probs": {
-                "soft_drop_release": 0.05,
-                "above_target": 0.05,
-                "grasped_lifted": 0.05,
+                "soft_drop_release": 0.03,
+                "above_target": 0.04,
+                "grasped_lifted": 0.08,
+                "grasp_closed": 0.05,
+                "grasp_pocket": 0.05,
                 "pre_grasp": 0.15,
-                "ready": 0.70,
+                "ready": 0.60,
             },
             "advance_any": [{"success": {"ready": 0.75}}],
         },
@@ -171,7 +194,8 @@ def entropy_floor(
     min_ent_coef: float,
     min_ent_coef_final: float,
 ) -> float:
-    """Entropy-coefficient floor: ``min_ent_coef`` before Level 5, then linear -> ``final``."""
+    """Entropy-coefficient floor: ``min_ent_coef`` on L0..L5 (before ``PHASE_C_LEVEL`` starts at
+    ``phase_c_start_step``), then linear ``min_ent_coef -> min_ent_coef_final`` until ``end_step``."""
     if phase_c_start_step is None or num_timesteps <= phase_c_start_step:
         return float(min_ent_coef)
     span = max(1, int(end_step) - int(phase_c_start_step))
@@ -206,7 +230,9 @@ class GatedCurriculum:
             raise ValueError("min_episodes must be <= window")
         self.static_levels: list[StaticLevel] = [_parse_level(lv) for lv in gcfg["levels"]]
         if len(self.static_levels) != PHASE_B_LEVEL:
-            raise ValueError(f"curriculum.gated.levels must define exactly {PHASE_B_LEVEL} levels (L0..L3)")
+            raise ValueError(
+                f"curriculum.gated.levels must define exactly {PHASE_B_LEVEL} levels (L0..L{PHASE_B_LEVEL - 1})"
+            )
 
         pb = gcfg["phase_b"]
         self.phase_b_name = str(pb["name"])
