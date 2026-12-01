@@ -372,11 +372,14 @@ evaluation:
   default_mode: clean        # clean | std_stress | hard_stress | dual | all
 ```
 
-### 4.4 Callback 구성 및 산출물 (`outputs/<run_name>/`, Week 11 1:1 호환)
+### 4.4 Callback 구성, 텐서보드 스테이지 모니터링 및 산출물 (`outputs/<run_name>/`, Week 11 1:1 호환)
 
-- **`CurriculumCallback`**: 글로벌 `num_timesteps / total_timesteps`에 따라 병렬 환경의 리셋 분포·DR 스케일 갱신.
-- **`ProgressCallback`**: `progress_interval`마다 `Progress N/Total (%) | elapsed ... | ETA ... | phase ... | ready_p ... | dr ...` 출력.
-- **`ValidationCallback`**: 매 `validation_interval` 글로벌 스텝마다 단일 공유 평가 환경(`eval_mode=True`, 100% `ready`)으로 `DEV_SEEDS (100..129)` Clean(30) + Std-Stress(30) 평가, `evaluations/history.csv` 기록, 사전식 스코어 갱신 시 **`policy_best.zip`** 저장:
+- **`CurriculumCallback`**: 글로벌 `num_timesteps / total_timesteps`에 따라 병렬 환경의 리셋 분포·DR 스케일 갱신 및 텐서보드 `curriculum/progress`, `curriculum/ready_prob`, `curriculum/dr_scale` 기록.
+- **`StageMonitorCallback` (텐서보드 스테이지별 도달률 모니터링)**: 매 에피소드 종료 시 `info`의 `max_stage_reached` (`0..5`), `reset_stage`, `reached_grasp` (Stage ≥ 1), `reached_lift` (Stage ≥ 2), `reached_place` (Stage ≥ 3), `reached_release` (Stage ≥ 5), `is_success`를 최근 100에피소드 이동평균으로 집계하여 텐서보드에 기록:
+  - 전체 학습 에피소드: `stage/max_stage_mean`, `stage/grasp_rate`, `stage/lift_rate`, `stage/place_rate`, `stage/release_rate`, `stage/success_rate`
+  - 정상 `ready` 시작 에피소드 전용: `stage_ready/max_stage_mean`, `stage_ready/grasp_rate`, `stage_ready/lift_rate`, `stage_ready/success_rate` → 어느 관문(`Stage 0→1` 파지, `1→2` 인양, `2→3` 운반, `3→4` 안착, `4→5` 해제)에서 병목이 생기는지 실시간 진단.
+- **`ProgressCallback`**: `progress_interval`마다 `Progress N/Total (%) | elapsed ... | ETA ... | phase ... | ready_p ... | dr ... | ready_stage ... | lift ...%` 출력.
+- **`ValidationCallback`**: 매 `validation_interval` 글로벌 스텝마다 단일 공유 평가 환경(`eval_mode=True`, 100% `ready`)으로 `DEV_SEEDS (100..129)` Clean(30) + Std-Stress(30) 평가, `evaluations/history.csv` 기록, 텐서보드 `eval/{clean,stress}_{success,collision,margin_mm,max_stage,lift_rate,rms_da}` 기록, 사전식 스코어 갱신 시 **`policy_best.zip`** 저장:
   ```python
   score = (
       round(c_succ + s_succ - 2.0 * (c_col + s_col), 4),          # 1순위: 성공률 합 - 2 × 충돌률 합
@@ -403,12 +406,19 @@ evaluation:
   - `outputs/latest_run.txt` (최종 정책 저장 완료된 최근 실행 이름)
   - `evaluation_final/{evaluation_summary.json, evaluation_episodes.csv}`
 
-### 4.5 성능 미달 시 보강 전략 및 크로스-환경 CPU 이식성
+### 4.5 성능 미달 시 보강 전략 (Plan B: 특권정보 Teacher → 66D Student 증류 포함) 및 CPU 이식성
 
-- **성능 미달 시 단계적 보강 전략 (모두 `config.yaml` / CLI 옵션만 조정, 알고리즘 무수정)**:
-  1. 스텝 예산 확대 (`--steps 1000000`, Phase A/B/C 비율 유지)
-  2. `n_critics: 3` (`config.yaml` 내장 `policy_kwargs` — Q 과대추정 억제)
-  3. Phase C `phase_c_zero_bias_deg: 1.0`, `phase_c_empty_grip_prob: 0.25` 상향
+1. **1차 보강 (설정·예산 조정, 알고리즘 무수정)**:
+   - 스텝 예산 확대 (`--steps 1000000`, Phase A/B/C 비율 유지)
+   - `n_critics: 3` (`config.yaml` 내장 `policy_kwargs` — Q 과대추정 억제)
+   - Phase A `pre_grasp` 비율 확대 또는 Phase C DR(`phase_c_zero_bias_deg: 1.0`, `phase_c_empty_grip_prob: 0.25`) 조정
+2. **Plan B — 특권정보 전문가 증류 학습 (Privileged Teacher → 66D Student Distillation)**:
+   - **발동 기준**: 1차 순수 66D 온라인 학습에서 Phase A/B 진행 중 텐서보드 `stage_ready/lift_rate < 30%`로 정체되거나, Phase C 종료 시 `eval/clean_success < 80%`로 66D 부분관측·래칭 탐색이 병목임이 확인될 때 적용.
+   - **Step B-1 (특권 Teacher 학습)**: 동일한 `PureRLPickPlace10HzEnv(obs_mode="privileged")`에서 `66D + 특권 25D = 91D`(정확 큐브 3D 좌표·속도·밑면 높이·마진·접촉 4종·인양/유지 상태·DR 파라미터·영점 오차)를 입력받는 **표준 SB3 `SAC("MlpPolicy")` Teacher**를 학습하여 매 10 Hz 스텝 6D EE pose + 그리퍼 행동을 직접 출력하는 고성능 전문가(`teacher_best.zip`) 확보.
+   - **Step B-2 (66D Student 증류 → 온라인 DR SAC 파인튜닝)**:
+     - 실물 센서 전용 `66D`만 보는 **표준 SB3 `SAC("MlpPolicy")` Student**가 Teacher의 결정적 행동 $\pi_{\text{teacher}}(o_{\text{priv}})$를 **DAgger(온라인 롤아웃 + 전문가 라벨링)**로 증류(모방)하여 `ready → grasp → lift → place → release` 초기 정책을 즉시 확보.
+     - 이어서 증류된 Student를 일반 `PureRLPickPlace10HzEnv(obs_mode="actor_66d")`의 Extended Stress DR 환경에서 표준 `SAC.learn()`으로 온라인 파인튜닝해 비전 래칭·노이즈·빈 그립 복구에 완전 적응시킴.
+   - **추론 순수성**: 최종 산출물(`policy_best.zip`)은 **특권 정보 0%, Teacher 의존 0%, 스크립트 0%**의 순수 66D 표준 `SAC("MlpPolicy")` 1개이며, `SAC.load(..., device="cpu")` + `model.predict(obs_66d, deterministic=True)`로 동일하게 평가·실물 배포됩니다.
 - **크로스-환경 CPU 이식성 수칙**:
   - 저장된 `policy_best.zip` / `policy_final.zip`은 커스텀 클래스가 없는 순수 SB3 `SACPolicy`이므로 `SAC.load(str(policy_path), env=environment, device="cpu")`로 즉시 로드됩니다.
   - 서로 다른 Python/NumPy 버전 간 피클 메타데이터 차이가 발생할 경우 `evaluate.py`의 로더는 기본 `SAC.load(..., device="cpu")` 호출 후 필요 시 `custom_objects={"observation_space": env.observation_space, "action_space": env.action_space}` 폴백을 제공하며, 배포 환경은 `requirements.txt`(`numpy==1.26.4`) 기준 버전 일치를 권장합니다.

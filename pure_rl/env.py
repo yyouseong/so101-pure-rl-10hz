@@ -1,0 +1,1174 @@
+"""PureRLPickPlace10HzEnv: Week-11-aligned 10 Hz 6-DOF Pick-and-Place environment.
+
+- Single 1D observation space: ``Box(-1.0, 1.0, (66,), float32)`` (100% real-sensor only).
+- Action space: ``Box(-1.0, 1.0, (6,), float32)`` -> 6D delta-pose + gripper through
+  ``SafetyShield`` -> 50-substep linear interpolation in MuJoCo.
+- Zero-loophole success judge (§2.3) + Monotone potential reward (§3.4).
+- Environment-internal Mixed-Stage Reverse Reset curriculum + gradual DR ramp-up (§4.2) so
+  standard SB3 ``SAC("MlpPolicy", ...)`` trains end-to-end without demos or custom algorithms.
+  Evaluation mode (``eval_mode=True``) ALWAYS resets to 100% normal ``ready`` pose.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import gymnasium as gym
+import mujoco
+import numpy as np
+import yaml
+from gymnasium import spaces
+
+from . import DEFAULT_CONFIG_PATH, PROJECT_ROOT
+from .kinematics import (
+    CUBE_CENTER_Z,
+    CUBE_HALF,
+    SPAWN_X,
+    SPAWN_Y,
+    SURFACE_Z,
+    TARGET_XY,
+    SceneMonitor,
+    SO101AnalyticalIK,
+    yaw_mod_90,
+)
+from .observation import OBSERVATION_SIZE, WS_HI, WS_LO, ObservationBuilder
+from .reward import PotentialInput, RewardStepInput, compute_potential, compute_step_reward
+from .shield import (
+    ACTION_SCALE,
+    DT,
+    GRIP_BOUNDS_RAD,
+    MAX_TCP_LEAD_M,
+    MAX_VEL_NOMINAL,
+    MIN_MONITOR_CLEARANCE_MM,
+    PITCH_BOUNDS_RAD,
+    Q4_BOUNDS_RAD,
+    READY_GRIP_RAD,
+    READY_PITCH_RAD,
+    READY_Q4_RAD,
+    READY_TCP,
+    TCP_BOUNDS_HI,
+    TCP_BOUNDS_LO,
+    CommandState,
+    SafetyShield,
+    solve_nearest,
+)
+
+ACTION_DIM = 6
+FRAME_SKIP = 50
+MAX_STEPS = 300
+EPISODE_TIME_LIMIT_S = 30.0
+OFFICIAL_SEED_RANGE = (0, 10)
+
+# Judge thresholds (§2.3)
+LIFT_HEIGHT_M = 0.025
+LIFT_STREAK_REQUIRED = 2
+PUSH_RESET_BOTTOM_M = 0.002
+RELEASE_GRIP_RAD = 0.25
+RELEASE_DIST_M = 0.035
+RETREAT_DXY_M = 0.090
+HOLD_STEPS_REQUIRED = 21
+MONITOR_CHECK_SUBSTEPS = (25, 50)
+
+# Vision latching (§3.3 ③)
+UNLATCH_DXY_M = 0.090
+READY_UNLATCH_X_MAX = 0.235
+READY_UNLATCH_Z_MIN = 0.120
+
+# Empty-grip perturbation (Phase C DR / Gate 3)
+EMPTY_GRIP_Z_MAX = SURFACE_Z + 0.055
+EMPTY_GRIP_GRIP_MIN = 0.30
+EMPTY_GRIP_DISP_RANGE_M = (0.012, 0.018)
+EMPTY_GRIP_BOX_LO = np.array([0.255, -0.080], dtype=np.float64)
+EMPTY_GRIP_BOX_HI = np.array([0.345, 0.080], dtype=np.float64)
+EMPTY_GRIP_MIN_TCP_DIST_M = 0.025
+RIGID_Q5_STOP_RANGE = (0.05, 0.15)
+
+RESET_STAGES = ("ready", "pre_grasp", "grasped_lifted", "above_target", "soft_drop_release")
+IMAGE_WIDTH = 640
+IMAGE_HEIGHT = 480
+
+
+def load_config(config_path: Optional[str | Path] = None) -> dict[str, Any]:
+    path = Path(config_path or DEFAULT_CONFIG_PATH).resolve()
+    with path.open("r", encoding="utf-8") as stream:
+        return yaml.safe_load(stream) or {}
+
+
+def _closing_q4(
+    ik: SO101AnalyticalIK, q0: float, pitch_rad: float, yaw_base: float, q4_ref: float = 0.0
+) -> float:
+    """Wrist roll aligning closing axis with ``yaw_base + k*90deg`` nearest ``q4_ref``."""
+    best: Optional[float] = None
+    best_d = np.inf
+    for k in range(-2, 3):
+        q4 = float(ik.roll_for_closing_yaw(q0, pitch_rad, yaw_base + k * 0.5 * np.pi))
+        if abs(q4) > 1.75:
+            continue
+        d = abs(q4 - q4_ref)
+        if d < best_d:
+            best, best_d = q4, d
+    if best is None:
+        best = float(np.clip(ik.roll_for_closing_yaw(q0, pitch_rad, yaw_base), -1.75, 1.75))
+    return best
+
+
+@dataclass
+class DRConfig:
+    """Domain randomization configuration. ``enabled=False`` disables all perturbations."""
+
+    enabled: bool = False
+    xy_bias_max_m: float = 0.0
+    xy_jitter_std_m: float = 0.0
+    yaw_bias_max_deg: float = 0.0
+    friction_scale_range: tuple[float, float] = (1.0, 1.0)
+    mass_scale_range: tuple[float, float] = (1.0, 1.0)
+    latency_ms_range: tuple[float, float] = (0.0, 0.0)
+    vel_scale_range: tuple[float, float] = (1.0, 1.0)
+    joint_zero_bias_deg: float = 0.0
+    empty_grip_prob: float = 0.0
+    rigid_q5_aug_prob: float = 0.0
+    rigid_q5_fixed_rad: Optional[float] = None
+
+    @staticmethod
+    def clean() -> "DRConfig":
+        return DRConfig(enabled=False)
+
+    @staticmethod
+    def scaled_train(scale: float) -> "DRConfig":
+        """Interpolate linearly from Clean (scale=0) to Phase B Train DR (scale=1)."""
+        s = float(np.clip(scale, 0.0, 1.0))
+        if s <= 1e-9:
+            return DRConfig.clean()
+        return DRConfig(
+            enabled=True,
+            xy_bias_max_m=0.005 * s,
+            xy_jitter_std_m=0.0010 * s,
+            yaw_bias_max_deg=10.0 * s,
+            friction_scale_range=(1.0 - 0.30 * s, 1.0 + 0.30 * s),
+            mass_scale_range=(1.0 - 0.15 * s, 1.0 + 0.15 * s),
+            latency_ms_range=(0.0, 80.0 * s),
+            vel_scale_range=(1.0 - 0.30 * s, 1.0),
+        )
+
+    @staticmethod
+    def phase_c_ext(
+        zero_bias_deg: float = 0.75,
+        empty_grip_prob: float = 0.15,
+        rigid_q5_aug_prob: float = 0.50,
+    ) -> "DRConfig":
+        return DRConfig(
+            enabled=True,
+            xy_bias_max_m=0.006,
+            xy_jitter_std_m=0.0015,
+            yaw_bias_max_deg=12.0,
+            friction_scale_range=(0.65, 1.35),
+            mass_scale_range=(0.85, 1.15),
+            latency_ms_range=(0.0, 100.0),
+            vel_scale_range=(0.70, 1.00),
+            joint_zero_bias_deg=float(zero_bias_deg),
+            empty_grip_prob=float(empty_grip_prob),
+            rigid_q5_aug_prob=float(rigid_q5_aug_prob),
+        )
+
+    @staticmethod
+    def eval_standard_stress() -> "DRConfig":
+        return DRConfig(
+            enabled=True,
+            xy_bias_max_m=0.005,
+            xy_jitter_std_m=0.0010,
+            yaw_bias_max_deg=10.0,
+            friction_scale_range=(0.70, 1.30),
+            mass_scale_range=(0.90, 1.10),
+            latency_ms_range=(50.0, 50.0),
+            vel_scale_range=(1.00, 1.00),
+        )
+
+    @staticmethod
+    def eval_hard_stress() -> "DRConfig":
+        return DRConfig(
+            enabled=True,
+            xy_bias_max_m=0.007,
+            xy_jitter_std_m=0.0015,
+            yaw_bias_max_deg=15.0,
+            friction_scale_range=(0.60, 1.40),
+            mass_scale_range=(0.85, 1.15),
+            latency_ms_range=(80.0, 80.0),
+            vel_scale_range=(0.70, 0.70),
+            joint_zero_bias_deg=1.0,
+        )
+
+
+def compute_curriculum_schedule(
+    progress: float, curriculum_cfg: dict[str, Any]
+) -> tuple[str, dict[str, float], DRConfig, float]:
+    """Map global training progress ``p in [0, 1]`` -> ``(phase_name, stage_probs, dr_cfg, dr_scale)``."""
+    p = float(np.clip(progress, 0.0, 1.0))
+    p_a = float(curriculum_cfg.get("phase_a_end", 0.25))
+    p_b = float(curriculum_cfg.get("phase_b_end", 0.60))
+    base_probs_raw = curriculum_cfg.get(
+        "phase_a_probs",
+        {
+            "ready": 0.30,
+            "pre_grasp": 0.20,
+            "grasped_lifted": 0.20,
+            "above_target": 0.15,
+            "soft_drop_release": 0.15,
+        },
+    )
+    base_probs = {k: float(base_probs_raw.get(k, 0.0)) for k in RESET_STAGES}
+    total = sum(base_probs.values())
+    if total <= 0.0:
+        base_probs = {"ready": 1.0, "pre_grasp": 0.0, "grasped_lifted": 0.0, "above_target": 0.0, "soft_drop_release": 0.0}
+    else:
+        base_probs = {k: v / total for k, v in base_probs.items()}
+
+    if p < p_a:
+        return "PhaseA", base_probs, DRConfig.clean(), 0.0
+    elif p < p_b:
+        u = float(np.clip((p - p_a) / max(1e-9, p_b - p_a), 0.0, 1.0))
+        ready_p = base_probs["ready"] + (1.0 - base_probs["ready"]) * u
+        rem_scale = 1.0 - u
+        probs = {k: (ready_p if k == "ready" else base_probs[k] * rem_scale) for k in RESET_STAGES}
+        s = sum(probs.values())
+        probs = {k: v / s for k, v in probs.items()}
+        return "PhaseB", probs, DRConfig.scaled_train(u), u
+    else:
+        probs = {k: (1.0 if k == "ready" else 0.0) for k in RESET_STAGES}
+        dr = DRConfig.phase_c_ext(
+            zero_bias_deg=float(curriculum_cfg.get("phase_c_zero_bias_deg", 0.75)),
+            empty_grip_prob=float(curriculum_cfg.get("phase_c_empty_grip_prob", 0.15)),
+            rigid_q5_aug_prob=float(curriculum_cfg.get("phase_c_rigid_q5_aug_prob", 0.50)),
+        )
+        return "PhaseC", probs, dr, 1.0
+
+
+class PureRLPickPlace10HzEnv(gym.Env):
+    """10 Hz 6-DOF Pick-and-Place Gymnasium environment (Week 11 standard SB3 SAC compatible)."""
+
+    metadata = {"render_modes": ["rgb_array"], "render_fps": 10}
+
+    def __init__(
+        self,
+        *,
+        config_path: Optional[str | Path] = None,
+        model_xml_path: Optional[str | Path] = None,
+        dr_config: Optional[DRConfig] = None,
+        eval_mode: bool = True,
+        curriculum_enabled: Optional[bool] = None,
+        seed_offset: int = 0,
+        allow_official_seeds: bool = False,
+        render_mode: Optional[str] = None,
+        fixed_latency_ms: Optional[float] = None,
+        fixed_vel_scale: Optional[float] = None,
+    ) -> None:
+        super().__init__()
+        if render_mode not in (None, "rgb_array"):
+            raise ValueError("render_mode must be None or 'rgb_array'")
+        self.render_mode = render_mode
+        self.full_config = load_config(config_path)
+        self.config = self.full_config["task"]
+        self.reward_config = self.full_config["reward"]
+        self.curriculum_config = self.full_config.get("curriculum", {})
+        self.environment_version = str(
+            self.full_config.get("environment_version", "pure_rl_6dof_10hz_obs66_v1")
+        )
+
+        xml_rel = self.config.get("model_xml", "models_pick_place/pick_place_scene.xml")
+        xml_path = Path(model_xml_path) if model_xml_path is not None else (PROJECT_ROOT / xml_rel)
+        self.model_xml_path = xml_path.resolve()
+        if not self.model_xml_path.is_file():
+            raise FileNotFoundError(f"MuJoCo scene XML not found: {self.model_xml_path}")
+
+        self.eval_mode = bool(eval_mode)
+        if curriculum_enabled is None:
+            self.curriculum_enabled = (not self.eval_mode) and bool(
+                self.curriculum_config.get("enabled", True)
+            )
+        else:
+            self.curriculum_enabled = (not self.eval_mode) and bool(curriculum_enabled)
+
+        self.dr_config = dr_config if dr_config is not None else DRConfig.clean()
+        self._explicit_dr = dr_config is not None
+        self.seed_offset = int(seed_offset)
+        self.allow_official_seeds = bool(allow_official_seeds)
+        self.fixed_latency_ms = None if fixed_latency_ms is None else float(fixed_latency_ms)
+        self.fixed_vel_scale = None if fixed_vel_scale is None else float(fixed_vel_scale)
+
+        ctrl = self.config["control"]
+        ep = self.config["episode"]
+        ready = self.config["ready_pose"]
+
+        self.max_steps = int(ep.get("max_steps", MAX_STEPS))
+        self._frame_skip = int(ctrl.get("frame_skip", FRAME_SKIP))
+        self._dt = float(ctrl.get("dt_s", DT))
+
+        self.model = mujoco.MjModel.from_xml_path(str(self.model_xml_path))
+        self.data = mujoco.MjData(self.model)
+        self.ik = SO101AnalyticalIK(self.model)
+        self.mon = SceneMonitor(self.model)
+        self.shield = SafetyShield(
+            self.model,
+            ik=self.ik,
+            mon=self.mon,
+            dt=self._dt,
+            action_scale=np.asarray(ctrl.get("action_scale", ACTION_SCALE), dtype=np.float64),
+            max_vel=np.asarray(ctrl.get("max_vel_nominal_rad_s", MAX_VEL_NOMINAL), dtype=np.float64),
+            tcp_bounds_lo=np.asarray(ctrl.get("tcp_bounds_lo", TCP_BOUNDS_LO), dtype=np.float64),
+            tcp_bounds_hi=np.asarray(ctrl.get("tcp_bounds_hi", TCP_BOUNDS_HI), dtype=np.float64),
+            pitch_bounds_rad=(
+                float(np.radians(ctrl.get("pitch_bounds_deg", [30.0, 82.0])[0])),
+                float(np.radians(ctrl.get("pitch_bounds_deg", [30.0, 82.0])[1])),
+            ),
+            q4_bounds_rad=tuple(float(v) for v in ctrl.get("q4_bounds_rad", Q4_BOUNDS_RAD)),
+            grip_bounds_rad=tuple(float(v) for v in ctrl.get("grip_bounds_rad", GRIP_BOUNDS_RAD)),
+            max_tcp_lead_m=float(ctrl.get("max_tcp_lead_m", MAX_TCP_LEAD_M)),
+            min_monitor_clearance_mm=float(ctrl.get("min_monitor_clearance_mm", MIN_MONITOR_CLEARANCE_MM)),
+            ready_tcp=np.asarray(ready.get("tcp_m", READY_TCP), dtype=np.float64),
+            ready_pitch_rad=float(np.radians(ready.get("pitch_deg", np.degrees(READY_PITCH_RAD)))),
+            ready_q4_rad=float(ready.get("q4_rad", READY_Q4_RAD)),
+            ready_grip_rad=float(ready.get("grip_rad", READY_GRIP_RAD)),
+        )
+        self.q_ready = self.shield.q_ready.copy()
+        self._qadr_grip = int(self.ik.qadrs[5])
+        self._q_lo = self.ik.ranges[:, 0].copy()
+        self._q_hi = self.ik.ranges[:, 1].copy()
+        self._timestep = float(self.model.opt.timestep)
+        assert abs(self._timestep * self._frame_skip - self._dt) < 1e-12
+
+        self._default_cube_friction = self.model.geom_friction[self.mon.cube_gid].copy()
+        self._default_cube_mass = float(self.model.body_mass[self.mon.cube_bid])
+        self._default_cube_inertia = self.model.body_inertia[self.mon.cube_bid].copy()
+
+        self._obs_builder = ObservationBuilder(self.ik, dt=self._dt)
+        self.observation_space = self._obs_builder.space
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(ACTION_DIM,), dtype=np.float32)
+
+        self._rng = np.random.default_rng([self.seed_offset, 0x5EED])
+        self._dr_rng = np.random.default_rng([self.seed_offset, 0xD12])
+        self._curr_rng = np.random.default_rng([self.seed_offset, 0xC012])
+
+        self._curriculum_progress = 0.0
+        self._curriculum_phase = "Eval" if self.eval_mode else "PhaseA"
+        self._curriculum_dr_scale = 0.0
+        self._stage_probs: dict[str, float] = {k: (1.0 if k == "ready" else 0.0) for k in RESET_STAGES}
+        if self.curriculum_enabled:
+            self.set_curriculum_state(0.0)
+
+        self._renderer: Optional[mujoco.Renderer] = None
+        self.cmd_state: CommandState = self.shield.make_ready_state()
+        self._init_episode_state()
+
+    # ------------------------------------------------------------ curriculum & DR API
+    def set_dr_config(self, dr_config: DRConfig) -> None:
+        self.dr_config = dr_config
+        self._explicit_dr = True
+
+    def set_curriculum_state(self, progress: float) -> dict[str, Any]:
+        """Update Mixed-Stage reset probabilities and DR ramp from global training progress ``[0, 1]``."""
+        self._curriculum_progress = float(np.clip(progress, 0.0, 1.0))
+        if self.eval_mode or not self.curriculum_enabled:
+            self._curriculum_phase = "Eval" if self.eval_mode else "Fixed"
+            self._stage_probs = {k: (1.0 if k == "ready" else 0.0) for k in RESET_STAGES}
+            return self.get_curriculum_state()
+        phase, probs, dr, dr_scale = compute_curriculum_schedule(
+            self._curriculum_progress, self.curriculum_config
+        )
+        self._curriculum_phase = phase
+        self._stage_probs = probs
+        self._curriculum_dr_scale = dr_scale
+        if not self._explicit_dr:
+            self.dr_config = dr
+        return self.get_curriculum_state()
+
+    def get_curriculum_state(self) -> dict[str, Any]:
+        return {
+            "progress": float(self._curriculum_progress),
+            "phase": str(self._curriculum_phase),
+            "ready_prob": float(self._stage_probs["ready"]),
+            "dr_scale": float(self._curriculum_dr_scale),
+            "stage_probs": dict(self._stage_probs),
+        }
+
+    # ------------------------------------------------------------------ state init
+    def _init_episode_state(self) -> None:
+        self._step_count = 0
+        self._spawn = (0.30, 0.0, 0.0)
+        self._reset_stage = "ready"
+        self._xy_bias = np.zeros(2, dtype=np.float64)
+        self._yaw_bias = 0.0
+        self._friction_scale = 1.0
+        self._mass_scale = 1.0
+        self._latency_ms = 0.0
+        self._delay_steps = 0
+        self._vel_scale = 1.0
+        self._joint_zero_bias = np.zeros(6, dtype=np.float64)
+        self._empty_grip_armed = False
+        self._empty_grip_triggered = False
+        self._rigid_q5_active = False
+        self._rigid_q5_stop = 0.0
+        self._driver_cmd = self.q_ready.copy()
+        self._cmd_queue: deque[np.ndarray] = deque([self.q_ready.copy()])
+        # Judge
+        self._has_lifted = False
+        self._lift_streak = 0
+        self._lift_reset_count = 0
+        self._lift_milestone_paid = False
+        self._hold_steps = 0
+        self._hold_steps_rule = 0
+        self._episode_collision = False
+        self._episode_robot_floor = False
+        self._episode_monitor_hit = False
+        self._min_monitor_clear_mm = 999.0
+        # Stage tracking (for TensorBoard)
+        self._max_stage_reached = 0
+        self._reached_grasp = False
+        self._reached_lift = False
+        self._reached_place = False
+        self._reached_release = False
+        # Vision latch
+        self._latched_xy = np.array([0.30, 0.0], dtype=np.float64)
+        self._latched_yaw = 0.0
+        self._is_latched = False
+        # Observation history
+        self._prev_action = np.zeros(ACTION_DIM, dtype=np.float64)
+        self._q_obs_last = self.q_ready.copy()
+        self._history: list[np.ndarray] = []
+        self._phi_prev = 0.0
+        self._stage_idx = 0
+
+    # --------------------------------------------------------------- sensors
+    def get_q_meas(self) -> np.ndarray:
+        return (self.data.qpos[self.ik.qadrs] - self._joint_zero_bias).astype(np.float64)
+
+    def _observed_q(self, q_meas: np.ndarray, both_jaws: bool) -> np.ndarray:
+        q_obs = q_meas.copy()
+        if self._rigid_q5_active and both_jaws:
+            q_obs[5] = max(q_obs[5], self._rigid_q5_stop)
+        return q_obs
+
+    def _tcp_gt(self) -> np.ndarray:
+        return self.data.site_xpos[self.ik.sid_tcp].copy()
+
+    def _cube_pos(self) -> np.ndarray:
+        return self.data.xpos[self.mon.cube_bid].copy()
+
+    def _update_vision(self, *, force: bool = False) -> None:
+        tcp_meas = self.shield.fk_tcp(self.get_q_meas())
+        gt_xy = self.data.xpos[self.mon.cube_bid][:2].copy()
+        d_xy = float(np.linalg.norm(tcp_meas[:2] - gt_xy))
+        in_ready = bool(tcp_meas[0] <= READY_UNLATCH_X_MAX and tcp_meas[2] >= READY_UNLATCH_Z_MIN)
+        if force or d_xy >= UNLATCH_DXY_M or in_ready:
+            cfg = self.dr_config
+            if cfg.enabled and cfg.xy_jitter_std_m > 0.0:
+                jitter = self._dr_rng.normal(0.0, cfg.xy_jitter_std_m, size=2)
+            else:
+                jitter = np.zeros(2, dtype=np.float64)
+            self._latched_xy = gt_xy + self._xy_bias + jitter
+            self._latched_yaw = float(self.mon.cube_yaw(self.data) + self._yaw_bias)
+            self._is_latched = False
+        else:
+            self._is_latched = True
+
+    def _sample_dr(self) -> None:
+        cfg = self.dr_config
+        self.model.geom_friction[self.mon.cube_gid] = self._default_cube_friction
+        self.model.body_mass[self.mon.cube_bid] = self._default_cube_mass
+        self.model.body_inertia[self.mon.cube_bid] = self._default_cube_inertia
+        self._xy_bias = np.zeros(2, dtype=np.float64)
+        self._yaw_bias = 0.0
+        self._friction_scale = 1.0
+        self._mass_scale = 1.0
+        self._latency_ms = 0.0
+        self._vel_scale = 1.0
+        self._joint_zero_bias = np.zeros(6, dtype=np.float64)
+        self._empty_grip_armed = False
+        self._rigid_q5_active = False
+        self._rigid_q5_stop = 0.0
+
+        if cfg.enabled:
+            r = self._dr_rng
+            self._friction_scale = float(r.uniform(*cfg.friction_scale_range))
+            self._mass_scale = float(r.uniform(*cfg.mass_scale_range))
+            if cfg.xy_bias_max_m > 0.0:
+                self._xy_bias = r.uniform(-cfg.xy_bias_max_m, cfg.xy_bias_max_m, size=2)
+            if cfg.yaw_bias_max_deg > 0.0:
+                self._yaw_bias = float(np.radians(r.uniform(-cfg.yaw_bias_max_deg, cfg.yaw_bias_max_deg)))
+            self._latency_ms = float(r.uniform(*cfg.latency_ms_range))
+            self._vel_scale = float(r.uniform(*cfg.vel_scale_range))
+            if cfg.joint_zero_bias_deg > 0.0:
+                self._joint_zero_bias[:5] = np.radians(
+                    r.uniform(-cfg.joint_zero_bias_deg, cfg.joint_zero_bias_deg, size=5)
+                )
+            self._empty_grip_armed = bool(r.uniform() < cfg.empty_grip_prob)
+            if cfg.rigid_q5_fixed_rad is not None:
+                self._rigid_q5_active = True
+                self._rigid_q5_stop = float(cfg.rigid_q5_fixed_rad)
+            elif cfg.rigid_q5_aug_prob > 0.0 and r.uniform() < cfg.rigid_q5_aug_prob:
+                self._rigid_q5_active = True
+                self._rigid_q5_stop = float(r.uniform(*RIGID_Q5_STOP_RANGE))
+
+            self.model.geom_friction[self.mon.cube_gid, 0] = (
+                self._default_cube_friction[0] * self._friction_scale
+            )
+            self.model.body_mass[self.mon.cube_bid] = self._default_cube_mass * self._mass_scale
+            self.model.body_inertia[self.mon.cube_bid] = self._default_cube_inertia * self._mass_scale
+
+        if self.fixed_latency_ms is not None:
+            self._latency_ms = self.fixed_latency_ms
+        if self.fixed_vel_scale is not None:
+            self._vel_scale = self.fixed_vel_scale
+        self._delay_steps = int(round((self._latency_ms * 1e-3) / self._timestep))
+
+    # ------------------------------------------------------- Mixed-Stage resets
+    def _set_cube_pose(self, x: float, y: float, z: float, yaw: float) -> None:
+        hy = 0.5 * float(yaw)
+        self.data.qpos[self.mon.cube_qadr : self.mon.cube_qadr + 7] = (
+            float(x),
+            float(y),
+            float(z),
+            float(np.cos(hy)),
+            0.0,
+            0.0,
+            float(np.sin(hy)),
+        )
+        self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 6] = 0.0
+
+    def _set_robot_pose(self, q_cmd: np.ndarray) -> np.ndarray:
+        q_phys = np.clip(q_cmd + self._joint_zero_bias, self._q_lo, self._q_hi)
+        self.data.qpos[self.ik.qadrs] = q_phys
+        self.data.qvel[self.ik.qadrs] = 0.0
+        self.data.ctrl[self.ik.act_ids] = q_phys
+        return q_phys
+
+    def _reset_ready(self, sx: float, sy: float, syaw: float) -> np.ndarray:
+        mujoco.mj_resetData(self.model, self.data)
+        self._set_robot_pose(self.q_ready)
+        self._set_cube_pose(sx, sy, CUBE_CENTER_Z, syaw)
+        mujoco.mj_forward(self.model, self.data)
+        if self.mon.contacts(self.data)["robot_cube"]:
+            raise AssertionError("robot-cube contact at reset (ready pose must be contact-free)")
+        for _ in range(self._frame_skip):
+            mujoco.mj_step(self.model, self.data)
+        mujoco.mj_forward(self.model, self.data)
+        self._has_lifted = False
+        self._lift_milestone_paid = False
+        self._reset_stage = "ready"
+        return self.q_ready.copy()
+
+    def _try_reset_pre_grasp(self, sx: float, sy: float, syaw: float) -> Optional[np.ndarray]:
+        r = self._curr_rng
+        ym90 = yaw_mod_90(syaw)
+        q0_est = float(-np.arctan2(sy - self.ik.p_pan[1], sx - self.ik.p_pan[0]))
+        pitch_deg = float(np.clip(75.0 + r.uniform(-4.0, 3.0), 55.0, 80.0))
+        pitch_rad = float(np.radians(pitch_deg))
+        q4 = _closing_q4(self.ik, q0_est, pitch_rad, ym90, READY_Q4_RAD)
+        q4 = float(np.clip(q4 + np.radians(r.uniform(-5.0, 5.0)), -1.75, 1.75))
+        c_axis = self.ik.closing_axis_world(q0_est, pitch_rad, q4)
+        a_axis = self.ik.approach_axis_world(q0_est, pitch_rad)
+
+        grasp_tcp = np.array([sx, sy, SURFACE_Z + CUBE_HALF], dtype=np.float64) - 0.020 * c_axis
+        grasp_tcp[2] = max(float(grasp_tcp[2]), SURFACE_Z + 0.011)
+        pre_tcp = grasp_tcp - float(r.uniform(0.028, 0.048)) * a_axis
+        pre_tcp += np.array([r.uniform(-0.005, 0.005), r.uniform(-0.005, 0.005), r.uniform(-0.003, 0.005)])
+        pre_tcp = np.clip(pre_tcp, self.shield.tcp_bounds_lo, self.shield.tcp_bounds_hi)
+
+        q5 = solve_nearest(self.ik, pre_tcp, pitch_rad, q4, self.q_ready)
+        if q5 is None:
+            return None
+        q_cmd = np.concatenate([q5, [float(r.uniform(0.42, 0.55))]]).astype(np.float64)
+        if self.shield.min_monitor_clearance_mm(q_cmd) < self.shield.min_clearance_mm + 2.0:
+            return None
+
+        mujoco.mj_resetData(self.model, self.data)
+        self._set_robot_pose(q_cmd)
+        self._set_cube_pose(sx, sy, CUBE_CENTER_Z, syaw)
+        mujoco.mj_forward(self.model, self.data)
+        c0 = self.mon.contacts(self.data)
+        if c0["robot_cube"] or c0["robot_obstacle"]:
+            return None
+        for _ in range(25):
+            mujoco.mj_step(self.model, self.data)
+        mujoco.mj_forward(self.model, self.data)
+        c1 = self.mon.contacts(self.data)
+        if c1["robot_cube"] or c1["robot_obstacle"]:
+            return None
+
+        self._has_lifted = False
+        self._lift_milestone_paid = False
+        self._reset_stage = "pre_grasp"
+        return q_cmd
+
+    def _try_reset_grasped(
+        self,
+        cube_xy: np.ndarray,
+        cube_yaw: float,
+        h_bottom_range: tuple[float, float],
+        pitch_deg_range: tuple[float, float],
+        c_offset: float,
+        stage_name: str,
+        min_h_after: float,
+    ) -> Optional[np.ndarray]:
+        r = self._curr_rng
+        ym90 = yaw_mod_90(cube_yaw)
+        cx, cy = float(cube_xy[0]), float(cube_xy[1])
+        h_bot = float(r.uniform(*h_bottom_range))
+        cz = SURFACE_Z + CUBE_HALF + h_bot
+        q0_est = float(-np.arctan2(cy - self.ik.p_pan[1], cx - self.ik.p_pan[0]))
+        pitch_deg = float(r.uniform(*pitch_deg_range))
+        pitch_rad = float(np.radians(pitch_deg))
+        q4 = _closing_q4(self.ik, q0_est, pitch_rad, ym90, READY_Q4_RAD)
+        c_axis = self.ik.closing_axis_world(q0_est, pitch_rad, q4)
+        tcp = np.array([cx, cy, cz], dtype=np.float64) - float(c_offset) * c_axis
+        tcp = np.clip(tcp, self.shield.tcp_bounds_lo, self.shield.tcp_bounds_hi)
+
+        q5 = solve_nearest(self.ik, tcp, pitch_rad, q4, self.q_ready)
+        if q5 is None:
+            return None
+        q_open = np.concatenate([q5, [0.42]]).astype(np.float64)
+        q_close = np.concatenate([q5, [0.05]]).astype(np.float64)
+        if self.shield.min_monitor_clearance_mm(q_close) < self.shield.min_clearance_mm + 2.0:
+            return None
+
+        mujoco.mj_resetData(self.model, self.data)
+        self._set_robot_pose(q_open)
+        mujoco.mj_forward(self.model, self.data)
+        # Place cube at the measured in-jaw pocket flush with the jaw axes (a_act, c_act, h_act)
+        q_act = self.data.qpos[self.ik.qadrs]
+        p_act = float(q_act[1] + q_act[2] + q_act[3])
+        c_act = self.ik.closing_axis_world(float(q_act[0]), p_act, float(q_act[4]))
+        a_act = self.ik.approach_axis_world(float(q_act[0]), p_act)
+        c_act = c_act / max(float(np.linalg.norm(c_act)), 1e-9)
+        a_act = a_act / max(float(np.linalg.norm(a_act)), 1e-9)
+        h_act = np.cross(a_act, c_act)
+        h_act = h_act / max(float(np.linalg.norm(h_act)), 1e-9)
+        c_act = np.cross(h_act, a_act)
+        rot_mat = np.column_stack([c_act, h_act, a_act]).reshape(9)
+        cube_quat = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mat2Quat(cube_quat, rot_mat)
+
+        tcp_act = self.data.site_xpos[self.ik.sid_tcp].copy()
+        cube_p = tcp_act + 0.0020 * a_act + 0.0105 * c_act
+
+        def _place_in_jaws() -> None:
+            self.data.qpos[self.mon.cube_qadr : self.mon.cube_qadr + 3] = cube_p
+            self.data.qpos[self.mon.cube_qadr + 3 : self.mon.cube_qadr + 7] = cube_quat
+            self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 6] = 0.0
+
+        _place_in_jaws()
+        mujoco.mj_forward(self.model, self.data)
+        if self.mon.contacts(self.data)["robot_obstacle"]:
+            return None
+
+        # Close jaws smoothly onto the cube, then let physics settle under gravity
+        q_open_phys = np.clip(q_open + self._joint_zero_bias, self._q_lo, self._q_hi)
+        q_close_phys = np.clip(q_close + self._joint_zero_bias, self._q_lo, self._q_hi)
+        for k in range(1, 61):
+            u = min(1.0, k / 50.0)
+            self.data.ctrl[self.ik.act_ids] = q_open_phys + u * (q_close_phys - q_open_phys)
+            if k <= 38:
+                _place_in_jaws()
+            mujoco.mj_step(self.model, self.data)
+        self.data.ctrl[self.ik.act_ids] = q_close_phys
+        for _ in range(35):
+            mujoco.mj_step(self.model, self.data)
+        mujoco.mj_forward(self.model, self.data)
+
+        c_end = self.mon.contacts(self.data)
+        if not (c_end["fixed"] and c_end["moving"]):
+            return None
+        if c_end["robot_obstacle"] or c_end["cube_floor"]:
+            return None
+        if self.mon.cube_bottom_above_surface(self.data) < min_h_after:
+            return None
+
+        self._has_lifted = True
+        self._lift_milestone_paid = True  # anti-free-milestone guard
+        self._reset_stage = stage_name
+        return q_close
+
+    def _try_reset_soft_drop_release(self) -> Optional[np.ndarray]:
+        r = self._curr_rng
+        cx = float(TARGET_XY[0] + r.uniform(-0.008, 0.008))
+        cy = float(TARGET_XY[1] + r.uniform(-0.008, 0.008))
+        cyaw = float(np.radians(r.uniform(-10.0, 10.0)))
+        q0_est = float(-np.arctan2(cy - self.ik.p_pan[1], cx - self.ik.p_pan[0]))
+        pitch_rad = float(np.radians(r.uniform(47.0, 53.0)))
+        q4 = _closing_q4(self.ik, q0_est, pitch_rad, cyaw, READY_Q4_RAD)
+        c_axis = self.ik.closing_axis_world(q0_est, pitch_rad, q4)
+        a_axis = self.ik.approach_axis_world(q0_est, pitch_rad)
+
+        # Two sub-variants: (a) right above resting cube with half-open jaws (Stage 4 -> 5),
+        # (b) slightly retracted with open jaws (Stage 5 -> 2.0s hold).
+        if float(r.uniform()) < 0.55:
+            tcp = np.array([cx, cy, SURFACE_Z + CUBE_HALF + float(r.uniform(0.006, 0.016))]) - 0.013 * c_axis
+            tcp -= float(r.uniform(0.010, 0.025)) * a_axis
+            grip = float(r.uniform(0.18, 0.30))
+        else:
+            tcp = np.array([cx, cy, SURFACE_Z + CUBE_HALF + float(r.uniform(0.022, 0.045))]) - 0.013 * c_axis
+            tcp -= float(r.uniform(0.030, 0.065)) * a_axis
+            grip = float(r.uniform(0.28, 0.45))
+        tcp = np.clip(tcp, self.shield.tcp_bounds_lo, self.shield.tcp_bounds_hi)
+
+        q5 = solve_nearest(self.ik, tcp, pitch_rad, q4, self.q_ready)
+        if q5 is None:
+            return None
+        q_cmd = np.concatenate([q5, [grip]]).astype(np.float64)
+        if self.shield.min_monitor_clearance_mm(q_cmd) < self.shield.min_clearance_mm + 2.0:
+            return None
+
+        mujoco.mj_resetData(self.model, self.data)
+        self._set_robot_pose(q_cmd)
+        self._set_cube_pose(cx, cy, CUBE_CENTER_Z, cyaw)
+        mujoco.mj_forward(self.model, self.data)
+        c0 = self.mon.contacts(self.data)
+        if c0["robot_obstacle"] or c0["robot_cube"]:
+            return None
+        for _ in range(30):
+            mujoco.mj_step(self.model, self.data)
+        mujoco.mj_forward(self.model, self.data)
+        c1 = self.mon.contacts(self.data)
+        if c1["robot_obstacle"] or self.mon.target_margin_mm(self.data) < 0.0:
+            return None
+        if not self.mon.resting_on_floor(self.data):
+            return None
+
+        self._has_lifted = True
+        self._lift_milestone_paid = True  # anti-free-milestone guard
+        self._reset_stage = "soft_drop_release"
+        return q_cmd
+
+    def _choose_reset_stage(self, requested: Optional[str]) -> str:
+        if requested is not None:
+            if requested not in RESET_STAGES:
+                raise ValueError(f"Unknown reset_stage {requested!r}; expected one of {RESET_STAGES}")
+            return requested
+        if self.eval_mode or not self.curriculum_enabled:
+            return "ready"
+        probs = np.array([self._stage_probs[s] for s in RESET_STAGES], dtype=np.float64)
+        probs = probs / max(float(np.sum(probs)), 1e-12)
+        return str(self._curr_rng.choice(RESET_STAGES, p=probs))
+
+    # ------------------------------------------------------------------ reset
+    def reset(self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None):
+        if seed is not None:
+            seed = int(seed)
+            if OFFICIAL_SEED_RANGE[0] <= seed < OFFICIAL_SEED_RANGE[1] and not self.allow_official_seeds:
+                raise ValueError(
+                    f"Seed {seed} is a sealed official evaluation seed (0..9); "
+                    "pass allow_official_seeds=True only for the final Gate 5 evaluation."
+                )
+        super().reset(seed=seed)
+        if seed is not None:
+            self._rng = np.random.default_rng(seed)
+            self._dr_rng = np.random.default_rng([seed, 101])
+            self._curr_rng = np.random.default_rng([seed, 202])
+
+        self._init_episode_state()
+
+        sx = float(self._rng.uniform(*SPAWN_X))
+        sy = float(self._rng.uniform(*SPAWN_Y))
+        syaw = float(self._rng.uniform(-np.pi, np.pi))
+        self._spawn = (sx, sy, syaw)
+        self._sample_dr()
+
+        opts = options or {}
+        req_stage = opts.get("reset_stage")
+        stage_choice = self._choose_reset_stage(req_stage)
+
+        q_cmd_init: Optional[np.ndarray] = None
+        if stage_choice == "pre_grasp":
+            q_cmd_init = self._try_reset_pre_grasp(sx, sy, syaw)
+        elif stage_choice == "grasped_lifted":
+            xy = np.array([
+                float(np.clip(sx + self._curr_rng.uniform(-0.01, 0.01), 0.265, 0.335)),
+                float(np.clip(sy + self._curr_rng.uniform(-0.01, 0.01), -0.065, 0.065)),
+            ])
+            q_cmd_init = self._try_reset_grasped(
+                xy, syaw, (0.042, 0.068), (62.0, 75.0), 0.020, "grasped_lifted", 0.025
+            )
+        elif stage_choice == "above_target":
+            xy = TARGET_XY + self._curr_rng.uniform(-0.008, 0.008, size=2)
+            yaw_t = float(np.radians(self._curr_rng.uniform(-10.0, 10.0)))
+            q_cmd_init = self._try_reset_grasped(
+                xy, yaw_t, (0.026, 0.052), (48.0, 54.0), 0.013, "above_target", 0.020
+            )
+        elif stage_choice == "soft_drop_release":
+            q_cmd_init = self._try_reset_soft_drop_release()
+
+        if q_cmd_init is None:
+            q_cmd_init = self._reset_ready(sx, sy, syaw)
+
+        self.data.time = 0.0
+        self.cmd_state = self.shield.make_command_state(q_cmd_init)
+        self._driver_cmd = q_cmd_init.copy()
+        self._cmd_queue = deque([q_cmd_init.copy() for _ in range(max(1, self._delay_steps))])
+        self._min_monitor_clear_mm = float(self.mon.min_monitor_clearance_mm(self.data))
+
+        # Vision initialization matching real rollout perception at each reset stage
+        if self._reset_stage == "ready":
+            self._update_vision(force=True)
+        elif self._reset_stage == "pre_grasp":
+            # In a real rollout arriving at pre_grasp, the cube was observed before entering 90 mm.
+            self._update_vision(force=True)
+            self._update_vision(force=False)
+        else:
+            # Carrying / releasing: prior spawn was observed before occlusion; then apply real latch rule.
+            self._latched_xy = np.array([sx, sy], dtype=np.float64) + self._xy_bias
+            self._latched_yaw = float(syaw + self._yaw_bias)
+            self._is_latched = True
+            self._update_vision(force=False)
+
+        c = self.mon.contacts(self.data)
+        both_jaws = bool(c["fixed"] and c["moving"])
+        q_meas = self.get_q_meas()
+        q_obs = self._observed_q(q_meas, both_jaws)
+        snap0 = self._obs_builder.make_snap(q_obs, self.cmd_state.grip_cmd, self._prev_action)
+        self._history = [snap0, snap0.copy()]  # replicate padding
+        obs = self._build_obs(q_obs, None, is_first_step=True)
+        self._q_obs_last = q_obs
+
+        geo = self._judge_geometry(c)
+        geo["resting_inside"] = bool(geo["margin_mm"] >= 0.0 and self.mon.resting_on_floor(self.data))
+        geo["fully_released"] = bool(
+            (not c["robot_cube"])
+            and self.data.qpos[self._qadr_grip] >= RELEASE_GRIP_RAD
+            and geo["d3_eef_cube"] >= RELEASE_DIST_M
+        )
+        self._phi_prev, self._stage_idx = compute_potential(self._potential_input(geo, both_jaws))
+        self._max_stage_reached = int(self._stage_idx)
+        self._reached_grasp = bool(self._stage_idx >= 1 or both_jaws)
+        self._reached_lift = bool(self._has_lifted)
+        self._reached_place = bool(self._stage_idx >= 3)
+        self._reached_release = bool(self._stage_idx >= 5)
+
+        info = {
+            "spawn_xy": (sx, sy),
+            "spawn_yaw_rad": syaw,
+            "reset_stage": self._reset_stage,
+            "curriculum_phase": self._curriculum_phase,
+            "phi": float(self._phi_prev),
+            "stage_idx": int(self._stage_idx),
+            "max_stage_reached": int(self._max_stage_reached),
+            "is_latched": bool(self._is_latched),
+            "latched_xy": self._latched_xy.copy(),
+            "latched_yaw": float(self._latched_yaw),
+            "empty_grip_triggered": False,
+            "is_success": False,
+            "failure_reason": "",
+        }
+        return obs, info
+
+    def _build_obs(
+        self, q_obs: np.ndarray, q_obs_prev: Optional[np.ndarray], *, is_first_step: bool
+    ) -> np.ndarray:
+        tcp_meas = self.shield.fk_tcp(q_obs)
+        obs = self._obs_builder.build(
+            q_meas=q_obs,
+            q_meas_prev=q_obs_prev,
+            tcp_meas=tcp_meas,
+            tcp_cmd=self.cmd_state.tcp_cmd,
+            grip_cmd=self.cmd_state.grip_cmd,
+            latched_xy=self._latched_xy,
+            latched_yaw=self._latched_yaw,
+            is_latched=self._is_latched,
+            prev_action=self._prev_action,
+            elapsed_time_s=float(self.data.time),
+            hist_t1=self._history[0],
+            hist_t2=self._history[1],
+            is_first_step=is_first_step,
+        )
+        assert obs.shape == (OBSERVATION_SIZE,)
+        return obs
+
+    def _judge_geometry(self, c_end: dict[str, bool]) -> dict[str, Any]:
+        tcp = self._tcp_gt()
+        cube = self._cube_pos()
+        q = self.data.qpos[self.ik.qadrs]
+        pitch = float(q[1] + q[2] + q[3])
+        c_axis = self.ik.closing_axis_world(float(q[0]), pitch, float(q[4]))
+        return {
+            "d3_eef_cube": float(np.linalg.norm(tcp - cube)),
+            "dxy_eef_cube": float(np.linalg.norm(tcp[:2] - cube[:2])),
+            "dxy_cube_tgt": float(np.linalg.norm(cube[:2] - TARGET_XY)),
+            "h_bottom": float(self.mon.cube_bottom_above_surface(self.data)),
+            "margin_mm": float(self.mon.target_margin_mm(self.data)),
+            "psi_ee": float(np.arctan2(c_axis[1], c_axis[0])),
+            "psi_cube": float(self.mon.cube_yaw(self.data)),
+            "q_grip": float(self.data.qpos[self._qadr_grip]),
+            "resting_inside": False,
+            "fully_released": False,
+        }
+
+    def _potential_input(self, geo: dict[str, Any], both_jaws: bool) -> PotentialInput:
+        return PotentialInput(
+            has_lifted=bool(self._has_lifted),
+            resting_inside=bool(geo["resting_inside"]),
+            fully_released=bool(geo["fully_released"]),
+            bottom_xy_inside=bool(geo["margin_mm"] >= 0.0),
+            both_jaws=bool(both_jaws),
+            hold_steps=int(self._hold_steps),
+            q_grip=float(geo["q_grip"]),
+            d3_eef_cube=float(geo["d3_eef_cube"]),
+            dxy_eef_cube=float(geo["dxy_eef_cube"]),
+            dxy_cube_tgt=float(geo["dxy_cube_tgt"]),
+            h_bottom=float(geo["h_bottom"]),
+            margin_mm=float(geo["margin_mm"]),
+            psi_ee=float(geo["psi_ee"]),
+            psi_cube=float(geo["psi_cube"]),
+        )
+
+    def inject_cube_displacement(self, disp_m: float, rng: Optional[np.random.Generator] = None) -> bool:
+        r = rng if rng is not None else self._dr_rng
+        q_adr = self.mon.cube_qadr
+        old_qpos = self.data.qpos[q_adr : q_adr + 7].copy()
+        cube_xy = old_qpos[:2].copy()
+        tcp_xy = self._tcp_gt()[:2]
+        for _ in range(32):
+            ang = float(r.uniform(-np.pi, np.pi))
+            new_xy = cube_xy + float(disp_m) * np.array([np.cos(ang), np.sin(ang)])
+            new_xy = np.clip(new_xy, EMPTY_GRIP_BOX_LO, EMPTY_GRIP_BOX_HI)
+            if float(np.linalg.norm(new_xy - tcp_xy)) < EMPTY_GRIP_MIN_TCP_DIST_M:
+                continue
+            self.data.qpos[q_adr : q_adr + 2] = new_xy
+            self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 6] = 0.0
+            mujoco.mj_forward(self.model, self.data)
+            if self.mon.contacts(self.data)["robot_cube"]:
+                self.data.qpos[q_adr : q_adr + 7] = old_qpos
+                mujoco.mj_forward(self.model, self.data)
+                continue
+            self._empty_grip_triggered = True
+            return True
+        return False
+
+    # -------------------------------------------------------------------- step
+    def step(self, action: np.ndarray):
+        a = np.asarray(action, dtype=np.float64).reshape(ACTION_DIM)
+        if not np.all(np.isfinite(a)):
+            raise ValueError("action contains NaN or infinity")
+        a = np.clip(a, -1.0, 1.0)
+
+        snap_t = self._obs_builder.make_snap(self._q_obs_last, self.cmd_state.grip_cmd, self._prev_action)
+        self._history = [snap_t, self._history[0]]
+        q_obs_prev = self._q_obs_last.copy()
+        prev_action = self._prev_action.copy()
+        prev_has_lifted = bool(self._has_lifted)
+
+        res = self.shield.step(self.cmd_state, a, self.get_q_meas())
+        q_from = self.cmd_state.q_cmd.copy()
+        q_to = res.q_next.copy()
+        self.cmd_state = res.state
+
+        cube_xy_before = self.data.xpos[self.mon.cube_bid][:2].copy()
+        any_robot_cube = False
+        any_obstacle = False
+        any_floor = False
+        any_monitor = False
+        step_min_clr = 999.0
+        max_step = self._vel_scale * self.shield.max_vel * self._timestep
+
+        for k in range(1, self._frame_skip + 1):
+            q_interp = q_from + (k / self._frame_skip) * (q_to - q_from)
+            if self._delay_steps <= 0:
+                delayed = q_interp
+            else:
+                self._cmd_queue.append(q_interp.copy())
+                if len(self._cmd_queue) > self._delay_steps:
+                    delayed = self._cmd_queue.popleft()
+                else:
+                    delayed = self._cmd_queue[0]
+            self._driver_cmd = self._driver_cmd + np.clip(delayed - self._driver_cmd, -max_step, max_step)
+            self.data.ctrl[self.ik.act_ids] = np.clip(
+                self._driver_cmd + self._joint_zero_bias, self._q_lo, self._q_hi
+            )
+            mujoco.mj_step(self.model, self.data)
+
+            c = self.mon.contacts(self.data)
+            any_robot_cube |= c["robot_cube"]
+            any_obstacle |= c["robot_obstacle"]
+            any_floor |= c["robot_floor"]
+            any_monitor |= c["monitor_hit"]
+
+            if self._has_lifted and c["cube_floor"]:
+                if (
+                    self.mon.cube_bottom_above_surface(self.data) <= PUSH_RESET_BOTTOM_M
+                    and not (self.mon.target_margin_mm(self.data) >= 0.0)
+                ):
+                    self._has_lifted = False
+                    self._lift_streak = 0
+                    self._lift_reset_count += 1
+
+            if k in MONITOR_CHECK_SUBSTEPS:
+                clr = self.mon.min_monitor_clearance_mm(self.data)
+                step_min_clr = min(step_min_clr, clr)
+
+        self._step_count += 1
+        self._min_monitor_clear_mm = min(self._min_monitor_clear_mm, step_min_clr)
+        self._episode_collision |= any_obstacle
+        self._episode_robot_floor |= any_floor
+        self._episode_monitor_hit |= any_monitor
+        cube_xy_disp_mm = float(np.linalg.norm(self.data.xpos[self.mon.cube_bid][:2] - cube_xy_before) * 1000.0)
+
+        if self._empty_grip_armed and not self._empty_grip_triggered and not self._has_lifted:
+            q_m = self.get_q_meas()
+            tcp_m = self.shield.fk_tcp(q_m)
+            if (
+                self._is_latched
+                and tcp_m[2] <= EMPTY_GRIP_Z_MAX
+                and not any_robot_cube
+                and q_m[5] >= EMPTY_GRIP_GRIP_MIN
+            ):
+                disp = float(self._dr_rng.uniform(*EMPTY_GRIP_DISP_RANGE_M))
+                self.inject_cube_displacement(disp)
+
+        c_end = self.mon.contacts(self.data)
+        both_jaws = bool(c_end["fixed"] and c_end["moving"])
+
+        if both_jaws and self.mon.cube_bottom_above_surface(self.data) >= LIFT_HEIGHT_M:
+            self._lift_streak += 1
+        else:
+            self._lift_streak = 0
+        if self._lift_streak >= LIFT_STREAK_REQUIRED:
+            self._has_lifted = True
+
+        geo = self._judge_geometry(c_end)
+        tcp_gt = self._tcp_gt()
+        cube = self._cube_pos()
+        bottom_xy_inside = geo["margin_mm"] >= 0.0
+        resting_inside = bool(bottom_xy_inside and self.mon.resting_on_floor(self.data))
+        fully_released = bool(
+            (not any_robot_cube)
+            and self.data.qpos[self._qadr_grip] >= RELEASE_GRIP_RAD
+            and float(np.linalg.norm(tcp_gt - cube)) >= RELEASE_DIST_M
+        )
+        retreated = bool(geo["dxy_eef_cube"] >= RETREAT_DXY_M)
+        geo["resting_inside"] = resting_inside
+        geo["fully_released"] = fully_released
+
+        base_ok = self._has_lifted and resting_inside and fully_released
+        self._hold_steps = self._hold_steps + 1 if (base_ok and retreated) else 0
+        self._hold_steps_rule = self._hold_steps_rule + 1 if base_ok else 0
+        within_time = float(self.data.time) <= EPISODE_TIME_LIMIT_S + 1e-9
+        is_success = bool(self._hold_steps >= HOLD_STEPS_REQUIRED and within_time)
+        is_success_rule = bool(self._hold_steps_rule >= HOLD_STEPS_REQUIRED and within_time)
+
+        out_of_ws = bool(
+            not (WS_LO[0] <= cube[0] <= WS_HI[0])
+            or not (WS_LO[1] <= cube[1] <= WS_HI[1])
+            or cube[2] < SURFACE_Z - 0.01
+        )
+
+        self._update_vision()
+        q_meas = self.get_q_meas()
+        q_obs = self._observed_q(q_meas, both_jaws)
+        self._prev_action = a.copy()
+        obs = self._build_obs(q_obs, q_obs_prev, is_first_step=False)
+        self._q_obs_last = q_obs
+
+        phi_next, stage_idx = compute_potential(self._potential_input(geo, both_jaws))
+        final_yaw = float(geo["psi_cube"])
+        reward, terms, paid = compute_step_reward(
+            RewardStepInput(
+                phi_prev=self._phi_prev,
+                phi_next=phi_next,
+                is_success=is_success,
+                out_of_workspace=out_of_ws,
+                prev_has_lifted=prev_has_lifted,
+                has_lifted=bool(self._has_lifted),
+                lift_milestone_paid=self._lift_milestone_paid,
+                both_jaws=both_jaws,
+                margin_mm=float(geo["margin_mm"]),
+                final_yaw=final_yaw,
+                any_robot_obstacle_in_step=any_obstacle,
+                step_min_mon_clr_mm=step_min_clr,
+                cube_xy_disp_mm=cube_xy_disp_mm,
+                shield_hard=res.shield_hard,
+                shield_vel_scale=res.shield_vel_scale,
+                action=a,
+                prev_action=prev_action,
+            ),
+            config=self.reward_config,
+        )
+        phi_prev_val = float(self._phi_prev)
+        self._lift_milestone_paid = paid
+        self._phi_prev = phi_next
+        self._stage_idx = stage_idx
+        self._max_stage_reached = max(self._max_stage_reached, int(stage_idx))
+        self._reached_grasp |= bool(stage_idx >= 1 or both_jaws)
+        self._reached_lift |= bool(self._has_lifted)
+        self._reached_place |= bool(stage_idx >= 3)
+        self._reached_release |= bool(stage_idx >= 5)
+
+        terminated = bool(is_success or out_of_ws)
+        truncated = bool((not terminated) and self._step_count >= self.max_steps)
+        failure_reason = "out_of_workspace" if (out_of_ws and not is_success) else ""
+
+        info: dict[str, Any] = {
+            "is_success": is_success,
+            "is_success_rule": is_success_rule,
+            "failure_reason": failure_reason,
+            "reset_stage": self._reset_stage,
+            "curriculum_phase": self._curriculum_phase,
+            "has_lifted": bool(self._has_lifted),
+            "lift_reset_count": int(self._lift_reset_count),
+            "hold_steps": int(self._hold_steps),
+            "hold_steps_rule": int(self._hold_steps_rule),
+            "resting_inside": resting_inside,
+            "fully_released": fully_released,
+            "retreated": retreated,
+            "both_jaws": both_jaws,
+            "margin_mm": float(geo["margin_mm"]),
+            "final_yaw_deg": float(np.degrees(final_yaw)),
+            "elapsed_time_s": float(self.data.time),
+            "elapsed_steps": int(self._step_count),
+            "any_robot_obstacle": bool(any_obstacle),
+            "any_robot_floor": bool(any_floor),
+            "any_monitor_hit": bool(any_monitor),
+            "episode_collision": bool(self._episode_collision),
+            "episode_robot_floor": bool(self._episode_robot_floor),
+            "episode_monitor_hit": bool(self._episode_monitor_hit),
+            "min_monitor_clear_mm": float(self._min_monitor_clear_mm),
+            "step_min_monitor_clear_mm": float(step_min_clr),
+            "shield_hard": bool(res.shield_hard),
+            "shield_vel_scale": float(res.shield_vel_scale),
+            "shield_ik_projected": bool(res.ik_projected),
+            "shield_monitor_clamped": bool(res.monitor_clamped),
+            "shield_max_vel_ratio": float(res.max_vel_ratio),
+            "is_latched": bool(self._is_latched),
+            "latched_xy": self._latched_xy.copy(),
+            "latched_yaw": float(self._latched_yaw),
+            "out_of_workspace": out_of_ws,
+            "stage_idx": int(stage_idx),
+            "max_stage_reached": int(self._max_stage_reached),
+            "reached_grasp": bool(self._reached_grasp),
+            "reached_lift": bool(self._reached_lift),
+            "reached_place": bool(self._reached_place),
+            "reached_release": bool(self._reached_release),
+            "phi_prev": phi_prev_val,
+            "phi": float(phi_next),
+            "empty_grip_triggered": bool(self._empty_grip_triggered),
+            "spawn_xy": (self._spawn[0], self._spawn[1]),
+            "spawn_yaw_rad": float(self._spawn[2]),
+            "cube_xy_disp_mm": cube_xy_disp_mm,
+            "reward_terms": terms,
+        }
+        return obs, float(reward), terminated, truncated, info
+
+    # --------------------------------------------------------------- rendering
+    def render_camera(self, camera_name: str = "top_view") -> Optional[np.ndarray]:
+        if self.render_mode != "rgb_array":
+            return None
+        if self._renderer is None:
+            self._renderer = mujoco.Renderer(self.model, height=IMAGE_HEIGHT, width=IMAGE_WIDTH)
+        self._renderer.update_scene(self.data, camera=camera_name)
+        return self._renderer.render().copy()
+
+    def render(self) -> Optional[np.ndarray]:
+        return self.render_camera("top_view")
+
+    def close(self) -> None:
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None

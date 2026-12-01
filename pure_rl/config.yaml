@@ -1,0 +1,109 @@
+environment_version: pure_rl_6dof_10hz_obs66_v1
+
+task:
+  model_xml: models_pick_place/pick_place_scene.xml
+  surface_z_m: -0.0048495945
+  cube_half_size_m: 0.0125
+  spawn:
+    x_m: [0.270, 0.330]
+    y_m: [-0.060, 0.060]
+    yaw_rad: [-3.141592653589793, 3.141592653589793]
+  target:
+    xy_m: [0.390, 0.000]
+    half_size_m: 0.025
+  ready_pose:
+    tcp_m: [0.230, 0.000, 0.140]
+    pitch_deg: 55.0
+    q4_rad: 0.0
+    grip_rad: 0.50
+  control:
+    dt_s: 0.10
+    frame_skip: 50
+    action_scale: [0.015, 0.015, 0.015, 0.13962634, 0.200, 0.200]
+    max_vel_nominal_rad_s: [1.0, 1.0, 1.0, 1.5, 2.0, 2.0]
+    max_tcp_lead_m: 0.030
+    min_monitor_clearance_mm: 18.0
+    tcp_bounds_lo: [0.15, -0.14, 0.0041504055]   # SURFACE_Z + 0.009
+    tcp_bounds_hi: [0.44, 0.14, 0.1951504055]    # SURFACE_Z + 0.200
+    pitch_bounds_deg: [30.0, 82.0]
+    q4_bounds_rad: [-1.80, 1.80]
+    grip_bounds_rad: [0.00, 0.65]
+  episode:
+    max_steps: 300
+    time_limit_s: 30.0
+    lift_height_m: 0.025
+    lift_streak_required: 2
+    release_grip_rad: 0.25
+    release_dist_m: 0.035
+    retreat_dxy_m: 0.090
+    hold_steps_required: 21
+
+reward:
+  gamma: 0.99
+  prog_scale: 4.0
+  lift_milestone: 2.0
+  lift_reset_penalty: -3.0
+  quality_margin_coef: 0.20
+  quality_margin_cap_mm: 12.5
+  quality_yaw_coef: 0.80
+  collision_penalty: -1.5
+  monitor_soft_mm: 25.0
+  monitor_soft_coef: 0.5
+  push_coef: 0.03
+  push_deadzone_mm: 0.5
+  shield_hard_penalty: 0.05
+  shield_vel_coef: 0.03
+  time_penalty: -0.015
+  smooth_diff_coef: 0.06
+  smooth_mag_coef: 0.01
+  success_bonus: 15.0
+  out_of_ws_penalty: -2.0
+
+curriculum:
+  enabled: true
+  update_interval_steps: 1000
+  phase_a_end: 0.25
+  phase_b_end: 0.60
+  phase_a_probs:
+    ready: 0.30
+    pre_grasp: 0.20
+    grasped_lifted: 0.20
+    above_target: 0.15
+    soft_drop_release: 0.15
+  phase_c_zero_bias_deg: 0.75
+  phase_c_empty_grip_prob: 0.15
+  phase_c_rigid_q5_aug_prob: 0.50
+
+training:
+  total_timesteps: 600000
+  seed: 42
+  train_seed_base: 20000
+  device: auto
+  n_envs: 16
+  threads: 1
+  learning_rate: 0.0003
+  buffer_size: 500000
+  learning_starts: 5000
+  batch_size: 512
+  gamma: 0.99
+  tau: 0.005
+  ent_coef: auto_0.1
+  target_entropy: -6.0
+  train_freq: 1
+  gradient_steps: 8
+  network_architecture: [256, 256]
+  n_critics: 2
+  log_interval: 20
+  progress_interval: 10000
+  checkpoint_frequency: 50000
+  validation_interval: 25000
+  validation_seeds: [100, 130]
+  early_stop_after_progress: 0.75
+  early_stop_clean_success: 0.967
+  early_stop_stress_success: 0.933
+  early_stop_max_collision: 0.0
+
+evaluation:
+  dev_seeds: [100, 130]
+  official_seeds: [0, 10]
+  default_mode: clean
