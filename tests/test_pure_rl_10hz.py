@@ -1580,14 +1580,18 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
             seed=20901,
             verbose=0,
         )
-        ds = DAggerDataset(64)
+        ds = DAggerDataset(64)  # stores the FULL 91D obs; the actor sees obs_91d[:, :66]
+        assert ds.obs_91d.shape == (64, PRIVILEGED_OBS_SIZE) and ds.target_actions.shape == (64, 6)
+        assert ds.obs is ds.obs_91d and ds.act is ds.target_actions  # zero-copy aliases
         rng_np = np.random.default_rng(3)
-        ds.add_batch(
-            rng_np.uniform(-1.0, 1.0, (16, OBSERVATION_SIZE)).astype(np.float32),
-            rng_np.uniform(-0.9, 0.9, (16, 6)).astype(np.float32),
-        )
+        obs91_np = rng_np.uniform(-1.0, 1.0, (16, PRIVILEGED_OBS_SIZE)).astype(np.float32)
+        ds.add_batch(obs91_np, rng_np.uniform(-0.9, 0.9, (16, 6)).astype(np.float32))
+        assert np.array_equal(ds.obs_66d[: ds.size], obs91_np[:, :OBSERVATION_SIZE])
+        assert np.shares_memory(ds.obs_66d, ds.obs_91d)  # no duplicate 66D storage
+        with pytest.raises(ValueError):  # a 66D batch is refused (no silent reshape)
+            ds.add_batch(obs91_np[:, :OBSERVATION_SIZE], np.zeros((16, 6), dtype=np.float32))
         with torch.no_grad():
-            obs_t = torch.as_tensor(ds.obs[: ds.size])
+            obs_t = torch.as_tensor(ds.obs[: ds.size, :OBSERVATION_SIZE])
             act_t = torch.as_tensor(ds.act[: ds.size])
             mean, log_std, _ = student.policy.actor.get_action_dist_params(obs_t)
             pred = torch.tanh(mean)
@@ -1683,6 +1687,187 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
     finally:
         env66.close()
         tenv.close()
+
+
+# =============================================================================
+# Joint Actor + 3-Critic distillation (91D teacher critic -> 66D student critic)
+# =============================================================================
+def _joint_sd_clone(module: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {k: v.detach().clone() for k, v in module.state_dict().items()}
+
+
+def _joint_sd_equal(a: dict[str, torch.Tensor], b: dict[str, torch.Tensor]) -> bool:
+    return a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+
+
+def test_dagger_joint_actor_and_critic_distill_gate1_compatible(tmp_path: Path) -> None:
+    import json
+    import math
+
+    import yaml
+
+    import pure_rl.distill as distill_mod
+    from pure_rl.distill import CRITIC_METRIC_KEYS, DAggerDataset, distill_student_critic, run_distillation
+
+    # ---- tiny 91D teacher: 3 critics, gamma=0.99, training seed >= 20000 (never Seed 0..9).
+    tenv = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged")
+    try:
+        teacher = SAC(
+            "MlpPolicy",
+            tenv,
+            learning_starts=10,
+            batch_size=16,
+            buffer_size=200,
+            gamma=0.99,
+            policy_kwargs={"net_arch": [32, 32], "n_critics": 3},
+            device="cpu",
+            seed=20951,
+            verbose=0,
+        )
+        teacher.environment_version = TEACHER_ENV_VERSION
+        teacher.save(str(tmp_path / "teacher_joint"))
+    finally:
+        tenv.close()
+    teacher_zip = tmp_path / "teacher_joint.zip"
+    teacher_gamma = float(teacher.gamma)
+    assert teacher_gamma == pytest.approx(0.99)
+
+    common: dict[str, Any] = dict(
+        iterations=2,
+        episodes_per_iter=2,
+        epochs_per_iter=2,
+        critic_epochs=2,
+        batch_size=64,
+        max_steps=15,
+        eval_episodes=2,
+        n_envs=1,
+        eval_workers=1,
+        net_arch=[32, 32],
+        device="cpu",
+        seed=20953,
+        output_root=tmp_path,
+        verbose=False,
+    )
+    for bad in ({"critic_epochs": -1}, {"critic_lr": 0.0}, {"critic_lr": float("nan")}, {"critic_lr_end": -1.0}):
+        with pytest.raises(ValueError):
+            run_distillation(teacher_path=teacher_zip, run_name="dagger_joint_bad", **{**common, **bad})
+        assert not (tmp_path / "dagger_joint_bad").exists()
+
+    run_name = "dagger_joint"
+    out = tmp_path / run_name
+    probe_obs = np.random.default_rng(20952).uniform(-1.0, 1.0, (8, OBSERVATION_SIZE)).astype(np.float32)
+    snap: dict[str, Any] = {}
+    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    try:
+        orig_distill = distill_mod.distill_student_critic
+
+        def _snapshot_then_distill(*args: Any, **kwargs: Any) -> dict[str, float]:
+            # policy_best.zip exactly as the DAgger loop saved it, BEFORE critic distillation.
+            best_pre = SAC.load(str(out / "policy_best.zip"), env=env66, device="cpu")
+            snap["best_actor"] = _joint_sd_clone(best_pre.policy.actor)
+            snap["best_critic"] = _joint_sd_clone(best_pre.policy.critic)
+            snap["best_pred"] = np.array(best_pre.predict(probe_obs, deterministic=True)[0], copy=True)
+            student = kwargs["student"]
+            snap["student_actor_before"] = _joint_sd_clone(student.policy.actor)
+            res = orig_distill(*args, **kwargs)
+            snap["student_actor_after"] = _joint_sd_clone(student.policy.actor)
+            snap["student_critic_after"] = _joint_sd_clone(student.policy.critic)
+            snap["result"] = dict(res)
+            return res
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(distill_mod, "distill_student_critic", _snapshot_then_distill)
+            metrics = run_distillation(teacher_path=teacher_zip, run_name=run_name, **common)
+        assert "result" in snap  # critic distillation ran exactly through the public function
+
+        # ---- metrics: finite critic summary (metrics dict, metrics.json, run_config.yaml).
+        assert metrics["critic_epochs"] == 2
+        for key in CRITIC_METRIC_KEYS:
+            assert isinstance(metrics[key], float) and math.isfinite(metrics[key]), key
+            assert metrics[key] == snap["result"][key], key
+        assert metrics["critic_distill_loss"] >= 0.0 and metrics["critic_rmse"] >= 0.0
+        assert metrics["critic_q_gap_rand"] == pytest.approx(
+            metrics["critic_q_mean_teacher"] - metrics["critic_q_mean_rand"]
+        )
+        assert sorted(metrics["critic_applied_to"]) == ["policy_best.zip", "policy_final.zip"]
+        mjson = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
+        run_cfg = yaml.safe_load((out / "run_config.yaml").read_text(encoding="utf-8"))["distillation"]
+        for blob in (mjson, run_cfg):
+            assert blob["critic_epochs"] == 2
+            for key in CRITIC_METRIC_KEYS:
+                assert blob[key] == pytest.approx(metrics[key]), key
+        assert run_cfg["critic_lr"] == pytest.approx(3e-4) and run_cfg["critic_lr_end"] == pytest.approx(3e-5)
+
+        # ---- the critic distillation never touched the in-memory (final) actor.
+        assert _joint_sd_equal(snap["student_actor_before"], snap["student_actor_after"])
+
+        # ---- both zips: plain SAC, CPU load (custom_objects=None), distilled critic == critic_target.
+        loaded: dict[str, SAC] = {}
+        for name in ("policy_best.zip", "policy_final.zip"):
+            model = SAC.load(str(out / name), env=env66, device="cpu", custom_objects=None)
+            assert type(model) is SAC and type(model.policy).__module__.startswith("stable_baselines3.")
+            assert model.environment_version == ENV_VERSION
+            assert model.observation_space.shape == (OBSERVATION_SIZE,)
+            assert model.gamma == pytest.approx(teacher_gamma)
+            assert model.policy.critic.n_critics == 3
+            crit = list(model.policy.critic.parameters())
+            crit_t = list(model.policy.critic_target.parameters())
+            assert len(crit) == len(crit_t) > 0
+            assert all(torch.equal(a, b) for a, b in zip(crit, crit_t)), name
+            assert _joint_sd_equal(_joint_sd_clone(model.policy.critic), snap["student_critic_after"]), name
+            a, _ = model.predict(probe_obs[0], deterministic=True)
+            assert a.shape == (6,) and np.all(np.isfinite(a)) and np.all(np.abs(a) <= 1.0)
+            load_policy_cpu(out / name, env66)  # version-checked deploy loader
+            loaded[name] = model
+        assert G.gate1_portability(out / "policy_final.zip", env66).criteria[1].passed is True
+
+        # policy_final.zip carries the final in-memory actor.
+        assert _joint_sd_equal(_joint_sd_clone(loaded["policy_final.zip"].policy.actor), snap["student_actor_after"])
+        # policy_best.zip keeps its WINNING-iteration actor 100% bit-identically (only critic changed).
+        best = loaded["policy_best.zip"]
+        assert _joint_sd_equal(_joint_sd_clone(best.policy.actor), snap["best_actor"])
+        assert np.array_equal(best.predict(probe_obs, deterministic=True)[0], snap["best_pred"])
+        assert not _joint_sd_equal(_joint_sd_clone(best.policy.critic), snap["best_critic"])
+
+        # ---- direct distill_student_critic on a loaded policy_best.zip: actor bit-identical,
+        #      critic trained, critic_target synced, gamma copied from the teacher.
+        teacher2 = distill_mod.load_teacher(teacher_zip, "cpu")
+        teacher2.gamma = 0.985
+        best2 = SAC.load(str(out / "policy_best.zip"), env=env66, device="cpu")
+        actor_before = _joint_sd_clone(best2.policy.actor)
+        critic_before = _joint_sd_clone(best2.policy.critic)
+        pred_before = np.array(best2.predict(probe_obs, deterministic=True)[0], copy=True)
+        rng = np.random.default_rng(20954)
+        ds = DAggerDataset(256)
+        obs91 = rng.uniform(-1.0, 1.0, (40, PRIVILEGED_OBS_SIZE)).astype(np.float32)
+        acts = np.asarray(teacher2.policy.scale_action(teacher2.predict(obs91, deterministic=True)[0]), np.float32)
+        ds.add_batch(obs91, acts)
+        assert ds.size == 40 and np.array_equal(ds.obs_66d[: ds.size], obs91[:, :OBSERVATION_SIZE])
+        res = distill_student_critic(best2, teacher2, ds, 3, 16, lr=3e-4, lr_end=3e-5, seed=20955)
+        for key in CRITIC_METRIC_KEYS:
+            assert isinstance(res[key], float) and math.isfinite(res[key]), key
+        assert res["critic_distill_loss"] >= 0.0 and res["critic_rmse"] >= 0.0
+        assert res["critic_eval_rows"] == 40
+        assert _joint_sd_equal(_joint_sd_clone(best2.policy.actor), actor_before)
+        assert np.array_equal(best2.predict(probe_obs, deterministic=True)[0], pred_before)
+        assert not _joint_sd_equal(_joint_sd_clone(best2.policy.critic), critic_before)
+        assert all(
+            torch.equal(a, b)
+            for a, b in zip(best2.policy.critic.parameters(), best2.policy.critic_target.parameters())
+        )
+        assert best2.gamma == pytest.approx(0.985) and not best2.policy.critic.training
+        # Deterministic for a fixed seed.
+        best3 = SAC.load(str(out / "policy_best.zip"), env=env66, device="cpu")
+        res3 = distill_student_critic(best3, teacher2, ds, 3, 16, lr=3e-4, lr_end=3e-5, seed=20955)
+        assert all(res3[k] == res[k] for k in CRITIC_METRIC_KEYS)
+        assert _joint_sd_equal(_joint_sd_clone(best3.policy.critic), _joint_sd_clone(best2.policy.critic))
+        for bad_kwargs in ({"epochs": 0}, {"lr": 0.0}, {"lr_end": -1.0}):
+            with pytest.raises(ValueError):
+                distill_student_critic(best3, teacher2, ds, **{"epochs": 1, "batch_size": 16, **bad_kwargs})
+        with pytest.raises(ValueError):  # empty dataset
+            distill_student_critic(best3, teacher2, DAggerDataset(8), 1, 16)
+    finally:
+        env66.close()
 
 
 # =============================================================================

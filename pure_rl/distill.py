@@ -18,6 +18,16 @@ DAgger v2 (Stage B-3):
 - Cosine-annealed distillation lr (``--lr`` -> ``--lr-end``) and an outlier-robust
   ``0.5 * MSE + 0.5 * SmoothL1(beta=0.1)`` actor loss with a ``log_std -> -2.2`` anchor.
 
+Joint Actor + Critic distillation:
+- ``DAggerDataset`` stores the FULL privileged ``obs_91d`` (the actor input is the bit-identical
+  prefix ``obs_91d[:, :66]``; no duplicate 66D storage).
+- After the DAgger actor loop, ``distill_student_critic`` regresses ONLY ``student.policy.critic``
+  (all ``n_critics`` heads) onto the teacher's 91D critic on 3 action distributions per state
+  (teacher action / ``clip(a + 0.25 N)`` / ``U(-1, 1)``), syncs ``critic_target`` and copies the
+  teacher's ``gamma``. The distilled critic is written into BOTH ``policy_final.zip`` and
+  ``policy_best.zip`` (the latter keeps its winning actor weights bit-identically), so an SAC
+  fine-tune resumed from either zip starts with a calibrated critic.
+
 Run: ``python3 -m pure_rl.distill --teacher outputs/<teacher_run>/policy_best.zip --run-name <name>``
 """
 
@@ -65,6 +75,24 @@ STD_ANCHOR_COEF = 0.01
 SMOOTH_L1_BETA = 0.1
 KEEP_FAILED_STEPS_DEFAULT = 80
 LR_END_DEFAULT = 3e-5
+OBS_SIZE = OBSERVATION_SIZE  # 66D actor obs == obs_91d[:, :OBS_SIZE] (bit-identical prefix)
+
+# Critic distillation (runs once after the DAgger actor loop).
+CRITIC_EPOCHS_DEFAULT = 40
+CRITIC_LR_DEFAULT = 3e-4
+CRITIC_LR_END_DEFAULT = 3e-5
+CRITIC_BATCH_SIZE_DEFAULT = 512
+CRITIC_NOISE_STD = 0.25
+CRITIC_GRAD_CLIP = 5.0
+CRITIC_HUBER_BETA = 1.0
+CRITIC_EVAL_MAX_ROWS = 16384
+CRITIC_METRIC_KEYS = (
+    "critic_distill_loss",
+    "critic_rmse",
+    "critic_q_mean_teacher",
+    "critic_q_mean_rand",
+    "critic_q_gap_rand",
+)
 
 
 # ============================================================================ helpers
@@ -130,21 +158,58 @@ def parse_net_arch(text: str | Sequence[int]) -> list[int]:
 
 
 class DAggerDataset:
-    """Ring buffer of ``(obs_66d, teacher_action)`` pairs capped at ``capacity``."""
+    """Ring buffer of ``(obs_91d, target_action)`` pairs capped at ``capacity``.
 
-    def __init__(self, capacity: int, obs_dim: int = OBSERVATION_SIZE, act_dim: int = ACTION_DIM) -> None:
+    ``obs_91d`` (``(capacity, 91)`` float32) is the FULL privileged observation; the student's 66D
+    actor input is its bit-identical prefix ``obs_91d[:, :OBS_SIZE]`` (exposed as the zero-copy view
+    ``obs_66d``), so nothing is stored twice. ``target_actions`` (``(capacity, 6)`` float32) are the
+    teacher's actions in the policy's scaled ``[-1, 1]`` space. ``obs`` / ``act`` are aliases of
+    ``obs_91d`` / ``target_actions`` (same arrays).
+    """
+
+    def __init__(self, capacity: int, obs_dim: int = PRIVILEGED_OBS_SIZE, act_dim: int = ACTION_DIM) -> None:
         if int(capacity) <= 0:
             raise ValueError("capacity must be positive")
+        if int(obs_dim) < OBS_SIZE:
+            raise ValueError(f"obs_dim must be >= {OBS_SIZE} (the 66D actor obs is its prefix)")
+        if int(act_dim) <= 0:
+            raise ValueError("act_dim must be positive")
         self.capacity = int(capacity)
-        self.obs = np.zeros((self.capacity, int(obs_dim)), dtype=np.float32)
-        self.act = np.zeros((self.capacity, int(act_dim)), dtype=np.float32)
+        self.obs_dim = int(obs_dim)
+        self.act_dim = int(act_dim)
+        self.obs_91d = np.zeros((self.capacity, self.obs_dim), dtype=np.float32)
+        self.target_actions = np.zeros((self.capacity, self.act_dim), dtype=np.float32)
         self.ptr = 0
         self.size = 0
         self.total_added = 0
 
+    # Zero-copy aliases (legacy names).
+    @property
+    def obs(self) -> np.ndarray:
+        return self.obs_91d
+
+    @property
+    def act(self) -> np.ndarray:
+        return self.target_actions
+
+    @property
+    def obs_66d(self) -> np.ndarray:
+        """View (no copy) of the 66D actor observations: ``obs_91d[:, :OBS_SIZE]``."""
+        return self.obs_91d[:, :OBS_SIZE]
+
     def add_batch(self, obs: np.ndarray, act: np.ndarray) -> None:
-        obs = np.asarray(obs, dtype=np.float32).reshape(-1, self.obs.shape[1])
-        act = np.asarray(act, dtype=np.float32).reshape(-1, self.act.shape[1])
+        obs = np.asarray(obs, dtype=np.float32)
+        act = np.asarray(act, dtype=np.float32)
+        if obs.ndim == 1:
+            obs = obs[None, :]
+        if act.ndim == 1:
+            act = act[None, :]
+        if obs.ndim != 2 or obs.shape[1] != self.obs_dim:
+            raise ValueError(f"obs must have shape (n, {self.obs_dim}), got {obs.shape}")
+        if act.ndim != 2 or act.shape[1] != self.act_dim:
+            raise ValueError(f"act must have shape (n, {self.act_dim}), got {act.shape}")
+        if obs.shape[0] != act.shape[0]:
+            raise ValueError(f"obs / act batch sizes differ: {obs.shape[0]} != {act.shape[0]}")
         n = int(obs.shape[0])
         if n == 0:
             return
@@ -153,8 +218,8 @@ class DAggerDataset:
             obs, act = obs[-self.capacity :], act[-self.capacity :]
             n = self.capacity
         idx = (self.ptr + np.arange(n)) % self.capacity
-        self.obs[idx] = obs
-        self.act[idx] = act
+        self.obs_91d[idx] = obs
+        self.target_actions[idx] = act
         self.ptr = int((self.ptr + n) % self.capacity)
         self.size = int(min(self.capacity, self.size + n))
 
@@ -205,7 +270,8 @@ def collect_dagger_episodes(
     Each step: ``a_teacher = teacher(obs_91d)``, ``a_student = student(obs_91d[:, :66])``; the executed
     action is ``a_teacher`` with probability ``beta`` (per env, per step), else ``a_student``.
 
-    Labelled ``(obs_66d, target_action)`` pairs are buffered PER ENV / PER EPISODE and only written to
+    Labelled ``(obs_91d, target_action)`` pairs (full privileged obs; the actor input is its
+    ``[:66]`` prefix) are buffered PER ENV / PER EPISODE and only written to
     ``dataset`` when that episode finishes: a successful episode (``info["is_success"]``) contributes
     ALL of its steps; a failed one contributes all steps if ``keep_failed_steps <= 0`` else only its
     FIRST ``keep_failed_steps`` steps (the rest are counted as ``steps_dropped``). The per-env buffer
@@ -213,6 +279,8 @@ def collect_dagger_episodes(
     """
     if int(seed_start) < ROLLOUT_SEED_BASE:
         raise ValueError(f"DAgger rollout seeds must be >= {ROLLOUT_SEED_BASE} (Seed 0..9 sealed)")
+    if int(dataset.obs_dim) != PRIVILEGED_OBS_SIZE:
+        raise ValueError(f"DAgger dataset must store the full {PRIVILEGED_OBS_SIZE}D obs, got {dataset.obs_dim}")
     keep_failed = int(keep_failed_steps)
     n_envs = int(vec_env.num_envs)
     obs = np.zeros((n_envs, PRIVILEGED_OBS_SIZE), dtype=np.float32)
@@ -254,7 +322,7 @@ def collect_dagger_episodes(
             # Targets in the policy's scaled [-1, 1] space (identity for Box(-1, 1, (6,))).
             targets = np.asarray(student.policy.scale_action(a_teacher), dtype=np.float32).reshape(n_envs, -1)
             for i in np.flatnonzero(active):
-                ep_obs[i].append(np.array(obs_66d[i], dtype=np.float32, copy=True))
+                ep_obs[i].append(np.array(obs[i], dtype=np.float32, copy=True))  # full obs_91d
                 ep_act[i].append(np.array(targets[i], dtype=np.float32, copy=True))
             steps += int(active.sum())
             teacher_steps += int((use_teacher & active).sum())
@@ -313,7 +381,8 @@ def train_student_actor(
         return float("nan")
     actor = student.policy.actor
     device = student.device
-    obs_all = torch.as_tensor(dataset.obs[: dataset.size], device=device)
+    # 66D actor obs == obs_91d[:, :OBS_SIZE] (bit-identical prefix of the stored privileged obs).
+    obs_all = torch.as_tensor(np.ascontiguousarray(dataset.obs[: dataset.size, :OBS_SIZE]), device=device)
     act_all = torch.as_tensor(dataset.act[: dataset.size], device=device)
     n = int(dataset.size)
     bs = max(1, int(batch_size))
@@ -344,6 +413,177 @@ def train_student_actor(
     finally:
         student.policy.set_training_mode(False)
     return float(np.mean(last_epoch_losses)) if last_epoch_losses else float("nan")
+
+
+def _critic_action_triplet(obs91_t: Any, a_t: Any, gen: Any) -> Tuple[Any, Any]:
+    """``(obs91_3, act_3)``: each state paired with ``a_t``, ``clip(a_t + 0.25 N, -1, 1)`` and ``U(-1, 1)``.
+
+    Noise is drawn from the CPU ``gen`` (deterministic for a given seed) and moved to ``a_t.device``.
+    """
+    import torch
+
+    noise = torch.randn(tuple(a_t.shape), generator=gen, dtype=a_t.dtype).to(a_t.device)
+    a_noisy = torch.clamp(a_t + CRITIC_NOISE_STD * noise, -1.0, 1.0)
+    a_rand = torch.empty(tuple(a_t.shape), dtype=a_t.dtype).uniform_(-1.0, 1.0, generator=gen).to(a_t.device)
+    obs91_3 = torch.cat([obs91_t, obs91_t, obs91_t], dim=0)
+    act_3 = torch.cat([a_t, a_noisy, a_rand], dim=0)
+    return obs91_3, act_3
+
+
+def _teacher_q_targets(teacher: Any, obs91_3: Any, act_3: Any, n_student: int, n_teacher: int) -> Any:
+    """Teacher critic targets ``(3B, n_student)``; min-over-heads broadcast if the head counts differ."""
+    import torch
+
+    with torch.no_grad():
+        t_dev = teacher.device
+        q_targ = torch.cat(teacher.policy.critic(obs91_3.to(t_dev), act_3.to(t_dev)), dim=1)
+        if int(n_student) != int(n_teacher):
+            q_targ = q_targ.min(dim=1, keepdim=True).values.expand(-1, int(n_student))
+        return q_targ.to(obs91_3.device)
+
+
+def distill_student_critic(
+    student: Any,
+    teacher: Any,
+    dataset: DAggerDataset,
+    epochs: int,
+    batch_size: int = CRITIC_BATCH_SIZE_DEFAULT,
+    lr: float = CRITIC_LR_DEFAULT,
+    lr_end: float = CRITIC_LR_END_DEFAULT,
+    seed: int = 42,
+) -> Dict[str, float]:
+    """Regress ONLY ``student.policy.critic`` (66D obs) onto the 91D teacher critic.
+
+    Per minibatch ``(obs91_t, a_t)`` the critic sees ``3B`` pairs (teacher action / Gaussian-perturbed
+    teacher action / uniform random action) and minimises
+    ``SmoothL1(cat(Q_student(obs91[:, :66], a)), cat(Q_teacher(obs91, a)), beta=1.0)`` with Adam,
+    cosine lr ``lr -> lr_end`` over ``epochs`` and grad-norm clip 5.0. The actor is never touched
+    (only critic parameters are in the optimizer; a shared actor/critic parameter is refused).
+
+    Afterwards: ``critic.eval()``, ``critic_target <- critic`` and ``student.gamma = teacher.gamma``.
+    Returns ``critic_distill_loss`` (final-epoch mean), ``critic_rmse``, ``critic_q_mean_teacher``,
+    ``critic_q_mean_rand``, ``critic_q_gap_rand`` (evaluated deterministically on <= 16384 rows).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    epochs = int(epochs)
+    if epochs < 1:
+        raise ValueError("critic distillation epochs must be >= 1")
+    if int(batch_size) < 1:
+        raise ValueError("critic distillation batch_size must be >= 1")
+    if not (math.isfinite(float(lr)) and float(lr) > 0.0):
+        raise ValueError("critic lr must be a positive finite float")
+    if not (math.isfinite(float(lr_end)) and float(lr_end) >= 0.0):
+        raise ValueError("critic lr_end must be a finite float >= 0")
+    if int(dataset.size) <= 0:
+        raise ValueError("critic distillation needs a non-empty dataset")
+    if int(dataset.obs_dim) != PRIVILEGED_OBS_SIZE:
+        raise ValueError(f"critic distillation needs {PRIVILEGED_OBS_SIZE}D obs, dataset has {dataset.obs_dim}")
+
+    critic = student.policy.critic
+    critic_params = list(critic.parameters())
+    actor_param_ids = {id(p) for p in student.policy.actor.parameters()}
+    if any(id(p) in actor_param_ids for p in critic_params):
+        raise ValueError("student critic shares parameters with the actor (share_features_extractor?)")
+    n_student = int(critic.n_critics)
+    n_teacher = int(teacher.policy.critic.n_critics)
+    device = student.device
+    n = int(dataset.size)
+    bs = max(1, int(batch_size))
+    obs_all = torch.as_tensor(dataset.obs_91d[:n], device=device)
+    act_all = torch.as_tensor(dataset.target_actions[:n], device=device)
+
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(seed))
+    optimizer = torch.optim.Adam(critic_params, lr=float(lr))
+    teacher.policy.eval()
+    critic.train()
+    last_epoch_losses: list[float] = []
+    try:
+        for epoch in range(epochs):
+            lr_e = cosine_lr(epoch, epochs, float(lr), float(lr_end))
+            for group in optimizer.param_groups:
+                group["lr"] = lr_e
+            perm = torch.randperm(n, generator=gen).to(device)
+            last_epoch_losses = []
+            for start in range(0, n, bs):
+                idx = perm[start : start + bs]
+                obs91_3, act_3 = _critic_action_triplet(obs_all[idx], act_all[idx], gen)
+                q_targ = _teacher_q_targets(teacher, obs91_3, act_3, n_student, n_teacher)
+                q_pred = torch.cat(critic(obs91_3[:, :OBS_SIZE], act_3), dim=1)
+                loss = F.smooth_l1_loss(q_pred, q_targ, beta=CRITIC_HUBER_BETA)
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(critic_params, CRITIC_GRAD_CLIP)
+                optimizer.step()
+                last_epoch_losses.append(float(loss.detach().cpu().item()))
+    finally:
+        critic.eval()
+        optimizer.zero_grad(set_to_none=True)
+
+    # Target network == distilled critic; teacher discount (the critic's Q scale depends on it).
+    student.policy.critic_target.load_state_dict(critic.state_dict())
+    student.gamma = float(teacher.gamma)
+
+    # ---- deterministic evaluation summary (<= CRITIC_EVAL_MAX_ROWS rows).
+    eval_gen = torch.Generator(device="cpu")
+    eval_gen.manual_seed(int(seed) + 7919)
+    if n > CRITIC_EVAL_MAX_ROWS:
+        rows = torch.sort(torch.randperm(n, generator=eval_gen)[:CRITIC_EVAL_MAX_ROWS]).values
+    else:
+        rows = torch.arange(n)
+    rows = rows.to(device)
+    sq_sum = 0.0
+    sq_count = 0
+    q_teacher_sum = 0.0
+    q_rand_sum = 0.0
+    n_eval = 0
+    with torch.no_grad():
+        for start in range(0, int(rows.shape[0]), bs):
+            idx = rows[start : start + bs]
+            b = int(idx.shape[0])
+            obs91_3, act_3 = _critic_action_triplet(obs_all[idx], act_all[idx], eval_gen)
+            q_targ = _teacher_q_targets(teacher, obs91_3, act_3, n_student, n_teacher)
+            q_pred = torch.cat(critic(obs91_3[:, :OBS_SIZE], act_3), dim=1)
+            sq_sum += float(((q_pred - q_targ) ** 2).double().sum().item())
+            sq_count += int(q_pred.numel())
+            q_min = q_pred.min(dim=1).values.double()
+            q_teacher_sum += float(q_min[:b].sum().item())
+            q_rand_sum += float(q_min[2 * b :].sum().item())
+            n_eval += b
+    q_mean_teacher = q_teacher_sum / max(1, n_eval)
+    q_mean_rand = q_rand_sum / max(1, n_eval)
+    return {
+        "critic_distill_loss": float(np.mean(last_epoch_losses)) if last_epoch_losses else float("nan"),
+        "critic_rmse": float(math.sqrt(sq_sum / max(1, sq_count))),
+        "critic_q_mean_teacher": float(q_mean_teacher),
+        "critic_q_mean_rand": float(q_mean_rand),
+        "critic_q_gap_rand": float(q_mean_teacher - q_mean_rand),
+        "critic_epochs": int(epochs),
+        "critic_eval_rows": int(n_eval),
+        "critic_n_critics_student": int(n_student),
+        "critic_n_critics_teacher": int(n_teacher),
+        "gamma": float(student.gamma),
+    }
+
+
+def apply_distilled_critic_to_zip(
+    zip_path: Path, source: Any, gamma: float, env_66d: PureRLPickPlace10HzEnv, device: str
+) -> None:
+    """Re-save ``zip_path`` with ``source``'s critic / critic_target and ``gamma``.
+
+    Only the critic, critic_target, ``gamma`` and ``environment_version`` change: the zip's actor
+    (e.g. the winning DAgger iteration of ``policy_best.zip``) is preserved bit-identically.
+    """
+    from stable_baselines3 import SAC
+
+    target = SAC.load(str(zip_path), env=env_66d, device=device)  # custom_objects=None
+    target.policy.critic.load_state_dict(source.policy.critic.state_dict())
+    target.policy.critic_target.load_state_dict(source.policy.critic_target.state_dict())
+    target.gamma = float(gamma)
+    target.environment_version = ACTOR_ENV_VERSION
+    target.save(str(zip_path))
 
 
 def evaluate_student(
@@ -404,7 +644,12 @@ def verify_student_zip(path: Path, env_66d: PureRLPickPlace10HzEnv) -> Dict[str,
         raise ValueError(f"Student {path.name} observation shape {tuple(model.observation_space.shape)} != (66,)")
     if type(model.policy).__module__.split(".")[0] != "stable_baselines3":
         raise ValueError(f"Student {path.name} policy class is not a standard SB3 policy")
-    return {"path": str(path), "environment_version": ver, "policy_class": type(model.policy).__name__}
+    return {
+        "path": str(path),
+        "environment_version": ver,
+        "policy_class": type(model.policy).__name__,
+        "gamma": float(model.gamma),
+    }
 
 
 # ============================================================================ main loop
@@ -432,10 +677,18 @@ def run_distillation(
     seed: int = 42,
     max_dataset: int = 300_000,
     max_steps: int = 300,
+    critic_epochs: int = CRITIC_EPOCHS_DEFAULT,
+    critic_lr: float = CRITIC_LR_DEFAULT,
+    critic_lr_end: float = CRITIC_LR_END_DEFAULT,
     output_root: Optional[Path | str] = None,
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """Online DAgger: 91D teacher -> standard 66D SB3 SAC student. Returns the metrics dict."""
+    """Online DAgger: 91D teacher -> standard 66D SB3 SAC student. Returns the metrics dict.
+
+    ``critic_epochs > 0``: after the actor loop the student critic is distilled from the teacher
+    critic (``distill_student_critic``) and written into BOTH ``policy_final.zip`` and
+    ``policy_best.zip``; ``critic_epochs = 0`` disables critic distillation.
+    """
     import torch
     from stable_baselines3 import SAC
 
@@ -462,6 +715,12 @@ def run_distillation(
         raise ValueError("lr_end must be a finite float >= 0")
     if int(keep_failed_steps) < 0:
         raise ValueError("keep_failed_steps must be >= 0 (0 = keep every step of failed episodes)")
+    if int(critic_epochs) < 0:
+        raise ValueError("critic_epochs must be >= 0 (0 = no critic distillation)")
+    if not (math.isfinite(float(critic_lr)) and float(critic_lr) > 0.0):
+        raise ValueError("critic_lr must be a positive finite float")
+    if not (math.isfinite(float(critic_lr_end)) and float(critic_lr_end) >= 0.0):
+        raise ValueError("critic_lr_end must be a finite float >= 0")
     arch = parse_net_arch(net_arch)
     cfg_path = None if config_path is None else str(Path(config_path).resolve())
     # Phase C DR of THIS run's --config (every curriculum.phase_c_* key; stock values if omitted).
@@ -510,10 +769,25 @@ def run_distillation(
             f"0.5 * mse(tanh(mean), a_teacher) + 0.5 * smooth_l1(tanh(mean), a_teacher, beta={SMOOTH_L1_BETA}) "
             f"+ {STD_ANCHOR_COEF} * mse(log_std, {STD_ANCHOR_LOG_STD})"
         ),
+        "critic_epochs": int(critic_epochs),
+        "critic_lr": float(critic_lr),
+        "critic_lr_end": float(critic_lr_end),
+        "critic_batch_size": int(batch_size),
+        "critic_loss": (
+            f"smooth_l1(cat(Q_student(obs91[:, :{OBS_SIZE}], a)), cat(Q_teacher(obs91, a)), "
+            f"beta={CRITIC_HUBER_BETA}); a in {{a_teacher, clip(a_teacher + {CRITIC_NOISE_STD} N, -1, 1), "
+            f"U(-1, 1)}}; cosine lr critic_lr -> critic_lr_end over critic_epochs; clip_grad_norm "
+            f"{CRITIC_GRAD_CLIP}; min-over-heads target if n_critics differ"
+        ),
+        "teacher_gamma": float(teacher.gamma),
     }
-    (out_dir / "run_config.yaml").write_text(
-        yaml.safe_dump({"distillation": settings}, sort_keys=False, allow_unicode=True), encoding="utf-8"
-    )
+
+    def write_run_config() -> None:
+        (out_dir / "run_config.yaml").write_text(
+            yaml.safe_dump({"distillation": settings}, sort_keys=False, allow_unicode=True), encoding="utf-8"
+        )
+
+    write_run_config()
 
     # ---------------------------------------------------------------- models / envs
     env_66d = PureRLPickPlace10HzEnv(config_path=cfg_path, eval_mode=True)
@@ -592,7 +866,8 @@ def run_distillation(
             f"eps/iter={episodes_per_iter} epochs={epochs_per_iter} dr={dr_mode} n_envs={n_envs} "
             f"eval={len(eval_seeds)} DEV seeds x2 (workers={eval_workers}) | device={student.device} | "
             f"lr={float(lr):g}->{float(lr_end):g} (cosine) keep_failed={int(keep_failed_steps)} "
-            f"max_steps={int(max_steps)}"
+            f"max_steps={int(max_steps)} | critic_epochs={int(critic_epochs)} "
+            f"critic_lr={float(critic_lr):g}->{float(critic_lr_end):g}"
         )
         for k in range(int(iterations)):
             t0 = time.monotonic()
@@ -679,12 +954,58 @@ def run_distillation(
                 + (" *NEW BEST*" if improved else "")
             )
 
-        student.save(str(out_dir / "policy_final"))
+        # ---------------------------------------------------------------- critic distillation
+        critic_metrics: Dict[str, Any] = {key: None for key in CRITIC_METRIC_KEYS}
+        critic_applied_to: list[str] = []
+        critic_seconds = 0.0
+        if int(critic_epochs) > 0 and dataset.size > 0:
+            t_c = time.monotonic()
+            critic_metrics = distill_student_critic(
+                student=student,
+                teacher=teacher,
+                dataset=dataset,
+                epochs=int(critic_epochs),
+                batch_size=int(batch_size),
+                lr=float(critic_lr),
+                lr_end=float(critic_lr_end),
+                seed=int(seed),
+            )
+            critic_seconds = time.monotonic() - t_c
+            log(
+                f"  [Critic distill] epochs={int(critic_epochs)} lr={float(critic_lr):g}->{float(critic_lr_end):g} "
+                f"|D|={dataset.size} loss={critic_metrics['critic_distill_loss']:.5f} "
+                f"rmse={critic_metrics['critic_rmse']:.5f} Q(a_teacher)={critic_metrics['critic_q_mean_teacher']:.4f} "
+                f"Q(a_rand)={critic_metrics['critic_q_mean_rand']:.4f} gap={critic_metrics['critic_q_gap_rand']:.4f} "
+                f"gamma={float(student.gamma):g} ({critic_seconds:.1f}s)"
+            )
+        elif int(critic_epochs) > 0:
+            log("  [Critic distill] skipped: empty DAgger dataset")
+
         final_zip = out_dir / "policy_final.zip"
         best_zip = out_dir / "policy_best.zip"
+        student.environment_version = ACTOR_ENV_VERSION
+        student.save(str(out_dir / "policy_final"))
+        if critic_metrics["critic_distill_loss"] is not None:
+            critic_applied_to.append(final_zip.name)
+            # policy_best.zip holds the WINNING iteration's actor (the in-memory student holds the
+            # final one): transplant only critic / critic_target / gamma, keep its actor bit-identical.
+            if best_zip.is_file() and best_zip.resolve() != final_zip.resolve():
+                apply_distilled_critic_to_zip(best_zip, student, float(teacher.gamma), env_66d, str(device))
+                critic_applied_to.append(best_zip.name)
         verified = [verify_student_zip(final_zip, env_66d)]
         if best_zip.is_file():
             verified.append(verify_student_zip(best_zip, env_66d))
+        critic_summary: Dict[str, Any] = {
+            "critic_epochs": int(critic_epochs),
+            "critic_lr": float(critic_lr),
+            "critic_lr_end": float(critic_lr_end),
+            **{key: critic_metrics.get(key) for key in CRITIC_METRIC_KEYS},
+            "critic_applied_to": critic_applied_to,
+            "critic_seconds": float(critic_seconds),
+            "gamma": float(student.gamma),
+        }
+        settings.update(critic_summary)
+        write_run_config()
         elapsed = time.monotonic() - started
         metrics: Dict[str, Any] = {
             "run_name": str(run_name),
@@ -705,6 +1026,8 @@ def run_distillation(
             "policy_best": str(best_zip) if best_zip.is_file() else None,
             "policy_final": str(final_zip),
             "verified_cpu_load": verified,
+            **critic_summary,
+            "teacher_gamma": float(teacher.gamma),
             "seconds": elapsed,
             "history": history,
         }
@@ -714,6 +1037,14 @@ def run_distillation(
         log(
             f"Saved: {final_zip}" + (f" | best: {best_zip} (iter {best_iteration})" if best_zip.is_file() else "")
             + f" | steps kept={steps_kept_total} dropped={steps_dropped_total}"
+            + (
+                f" | critic distilled into {', '.join(critic_applied_to)} "
+                f"(critic_epochs={int(critic_epochs)} loss={critic_summary['critic_distill_loss']:.5f} "
+                f"rmse={critic_summary['critic_rmse']:.5f} q_teacher={critic_summary['critic_q_mean_teacher']:.4f} "
+                f"q_rand={critic_summary['critic_q_mean_rand']:.4f} gap={critic_summary['critic_q_gap_rand']:.4f})"
+                if critic_applied_to
+                else f" | critic distillation off (critic_epochs={int(critic_epochs)})"
+            )
         )
         return metrics
     finally:
@@ -764,6 +1095,16 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-dataset", type=int, default=300_000)
     parser.add_argument("--max-steps", type=int, default=300, help="Rollout episode horizon (<= 300)")
+    parser.add_argument(
+        "--critic-epochs",
+        type=int,
+        default=CRITIC_EPOCHS_DEFAULT,
+        help="Epochs of teacher->student critic distillation after the DAgger loop (0 = disabled)",
+    )
+    parser.add_argument("--critic-lr", type=float, default=CRITIC_LR_DEFAULT, help="Critic distillation lr (epoch 0)")
+    parser.add_argument(
+        "--critic-lr-end", type=float, default=CRITIC_LR_END_DEFAULT, help="Cosine-annealed critic lr at the last epoch"
+    )
     args = parser.parse_args()
 
     teacher_path = Path(args.teacher).expanduser().resolve()
@@ -775,6 +1116,12 @@ def main() -> int:
         parser.error("--keep-failed-steps must be >= 0 (0 = keep all)")
     if not (math.isfinite(args.lr_end) and args.lr_end >= 0.0):
         parser.error("--lr-end must be a finite float >= 0")
+    if args.critic_epochs < 0:
+        parser.error("--critic-epochs must be >= 0 (0 = disabled)")
+    if not (math.isfinite(args.critic_lr) and args.critic_lr > 0.0):
+        parser.error("--critic-lr must be a positive finite float")
+    if not (math.isfinite(args.critic_lr_end) and args.critic_lr_end >= 0.0):
+        parser.error("--critic-lr-end must be a finite float >= 0")
     try:
         net_arch = parse_net_arch(args.net_arch)
     except ValueError as exc:
@@ -802,6 +1149,9 @@ def main() -> int:
         seed=args.seed,
         max_dataset=args.max_dataset,
         max_steps=args.max_steps,
+        critic_epochs=args.critic_epochs,
+        critic_lr=args.critic_lr,
+        critic_lr_end=args.critic_lr_end,
     )
     return 0
 
