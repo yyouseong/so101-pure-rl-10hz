@@ -33,7 +33,12 @@ from pure_rl.reward import (
     compute_potential,
     compute_step_reward,
 )
-from pure_rl.train import ActorFreezeCallback, apply_resume_overrides, resolve_gradient_steps
+from pure_rl.train import (
+    ActorAnchorCallback,
+    ActorFreezeCallback,
+    apply_resume_overrides,
+    resolve_gradient_steps,
+)
 
 ENV_VERSION = "pure_rl_6dof_10hz_obs66_v1"
 POLISH_CONFIG_PATH = Path(__file__).resolve().parents[1] / "pure_rl" / "config_polish.yaml"
@@ -2091,4 +2096,272 @@ def test_actor_freeze_locks_ent_coef_and_max_ent_coef_clamp(tmp_path: Path) -> N
         assert np.allclose(a1, a2, atol=1e-6) and np.allclose(a1, a3, atol=1e-6)
     finally:
         vec.close()
+        env.close()
+
+
+# =============================================================================
+# ActorAnchorCallback (decaying anchor to the start-of-learn actor) + --gamma resume override
+# =============================================================================
+def test_actor_anchor_callback_and_gamma_override(tmp_path: Path) -> None:
+    import copy
+    import math
+    import zipfile
+
+    from stable_baselines3.common.callbacks import BaseCallback, CallbackList
+    from stable_baselines3.common.vec_env import DummyVecEnv
+
+    from pure_rl.train import collect_policy_warmup
+
+    # ---- (0) constructor validation.
+    for bad in (
+        {"anchor_steps": -1},
+        {"anchor_steps": 8, "anchor_lr": 0.0},
+        {"anchor_steps": 8, "anchor_lr": float("nan")},
+        {"anchor_steps": 8, "anchor_updates": 0},
+        {"anchor_steps": 8, "log_std_coef": -0.1},
+        {"anchor_steps": 8, "batch_size": 0},
+    ):
+        with pytest.raises(ValueError):
+            ActorAnchorCallback(**bad)
+    assert ActorAnchorCallback(0).ref_actor is None  # anchor_steps=0 -> disabled no-op
+
+    def _make_vec() -> DummyVecEnv:
+        return DummyVecEnv(
+            [lambda: PureRLPickPlace10HzEnv(eval_mode=True), lambda: PureRLPickPlace10HzEnv(eval_mode=True)]
+        )
+
+    def _snapshot(module: Any) -> list[torch.Tensor]:
+        return [p.detach().clone() for p in module.parameters()]
+
+    def _same(snap: list[torch.Tensor], module: Any) -> bool:
+        params = list(module.parameters())
+        return len(snap) == len(params) and all(torch.equal(a, b.detach()) for a, b in zip(snap, params))
+
+    def _drift(actor: Any, ref: Any, obs: torch.Tensor) -> tuple[float, float]:
+        with torch.no_grad():
+            mean, _, _ = actor.get_action_dist_params(obs)
+            ref_mean, _, _ = ref.get_action_dist_params(obs)
+            d = (torch.tanh(mean) - torch.tanh(ref_mean)).abs()
+        return float(d.mean().item()), float(d.max().item())
+
+    def _no_anchor_attrs(m: SAC) -> None:
+        for name in ("ref_actor", "anchor_opt"):
+            assert not hasattr(m, name) and name not in vars(m), name
+            assert not hasattr(m.policy, name) and name not in vars(m.policy), name
+        children = {n for n, _ in m.policy.named_children()}
+        assert not any("ref" in n or "anchor" in n for n in children), children
+        assert not any("ref_actor" in k or "anchor" in k for k in m.policy.state_dict()), "extra policy state"
+
+    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    vecs: list[DummyVecEnv] = []
+    try:
+        src = SAC(
+            "MlpPolicy",
+            env,
+            learning_rate=3e-4,
+            batch_size=8,
+            buffer_size=1000,
+            learning_starts=10,
+            ent_coef="auto_0.05",
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=20711,  # never a sealed Seed 0..9
+            verbose=0,
+        )
+        src.environment_version = ENV_VERSION
+        assert src.gamma == pytest.approx(0.99)
+        src.save(str(tmp_path / "anchor_src"))
+        src_zip = tmp_path / "anchor_src.zip"
+
+        def _resume(lr: float, gradient_steps: int, batch_size: int, seed: int) -> tuple[SAC, dict[str, Any]]:
+            vec = _make_vec()
+            vecs.append(vec)
+            m = SAC.load(str(src_zip), env=vec, device="cpu")
+            m.set_random_seed(seed)  # DEV/training-range reset seeds only
+            summ = apply_resume_overrides(
+                m,
+                learning_rate=lr,
+                batch_size=batch_size,
+                gradient_steps=gradient_steps,
+                buffer_size=2000,
+                train_freq=1,
+                learning_starts=0,
+                gamma=0.98,
+            )
+            return m, summ
+
+        # ---- (1a) gamma override validation; None keeps the checkpoint's gamma.
+        plain = SAC.load(str(src_zip), env=env, device="cpu")
+        for bad_gamma in (0.0, -0.5, 1.5, float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                apply_resume_overrides(
+                    plain, learning_rate=1e-4, batch_size=8, gradient_steps=1, buffer_size=2000, gamma=bad_gamma
+                )
+        assert plain.gamma == pytest.approx(0.99)  # rejected before any mutation
+        keep = apply_resume_overrides(plain, learning_rate=1e-4, batch_size=8, gradient_steps=1, buffer_size=2000)
+        assert plain.gamma == pytest.approx(0.99) and keep["gamma"] == pytest.approx(0.99)
+        assert keep["gamma_override_applied"] is False
+        one = apply_resume_overrides(
+            plain, learning_rate=1e-4, batch_size=8, gradient_steps=1, buffer_size=2000, gamma=1.0
+        )
+        assert plain.gamma == 1.0 and one["gamma"] == 1.0 and one["prev_gamma"] == pytest.approx(0.99)
+
+        model, summary = _resume(lr=3e-4, gradient_steps=2, batch_size=8, seed=20755)
+        assert isinstance(model.gamma, float) and model.gamma == pytest.approx(0.98)
+        assert summary["prev_gamma"] == pytest.approx(0.99) and summary["gamma"] == pytest.approx(0.98)
+        assert summary["gamma_override_applied"] is True
+        collect_policy_warmup(model, 16, det_frac=0.5)
+        assert model.replay_buffer.size() * model.n_envs == 16
+
+        # ---- (2) real learn(): ActorFreezeCallback BEFORE ActorAnchorCallback.
+        actor_before = _snapshot(model.policy.actor)
+        F_STEPS, A_STEPS, UPD = 16, 32, 4
+        fcb = ActorFreezeCallback(F_STEPS, critic_freeze_lr=1e-4)
+        anchor_cb = ActorAnchorCallback(
+            anchor_steps=A_STEPS, anchor_lr=5e-4, anchor_updates=UPD, batch_size=8, log_interval=1
+        )
+
+        class _AnchorProbe(BaseCallback):
+            """Runs AFTER ``fcb`` and ``anchor_cb`` in the same callback step."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.records: list[dict[str, Any]] = []
+
+            def _on_step(self) -> bool:
+                values = self.model.logger.name_to_value
+                self.records.append(
+                    {
+                        "t": int(self.num_timesteps),
+                        "frozen": bool(fcb.frozen),
+                        "decay_start": anchor_cb._decay_start_step,
+                        "updates": int(anchor_cb._total_anchor_updates),
+                        "lam": float(anchor_cb._last_lambda),
+                        "loss": anchor_cb._last_loss,
+                        "logged_lam": values.get("train/anchor_lambda"),
+                        "actor_same": _same(actor_before, self.model.policy.actor),
+                    }
+                )
+                return True
+
+        probe = _AnchorProbe()
+        model.learn(total_timesteps=64, callback=CallbackList([fcb, anchor_cb, probe]), reset_num_timesteps=True)
+
+        assert [r["t"] for r in probe.records] == list(range(2, 66, 2))
+        assert fcb.unfrozen_at == F_STEPS and not fcb.frozen
+        # Snapshot: frozen eval-mode copy of the start-of-learn actor, never trained.
+        assert anchor_cb.ref_actor is not None and anchor_cb.anchor_opt is not None
+        assert anchor_cb.ref_actor is not model.policy.actor and not anchor_cb.ref_actor.training
+        assert all(not p.requires_grad for p in anchor_cb.ref_actor.parameters())
+        assert _same(actor_before, anchor_cb.ref_actor)
+        assert anchor_cb.anchor_opt is not model.policy.actor.optimizer
+
+        frozen_recs = [r for r in probe.records if r["t"] < F_STEPS]
+        assert [r["t"] for r in frozen_recs] == [2, 4, 6, 8, 10, 12, 14]
+        for r in frozen_recs:  # anchor completely inactive while the actor is frozen
+            assert r["frozen"] and r["decay_start"] is None and r["updates"] == 0, r
+            assert r["loss"] is None and r["lam"] == 1.0 and r["logged_lam"] is None, r
+            assert r["actor_same"], r  # actor stays bit-frozen (no anchor step either)
+        thawed_recs = [r for r in probe.records if r["t"] >= F_STEPS]
+        for r in thawed_recs:
+            t = r["t"]
+            assert not r["frozen"] and r["decay_start"] == F_STEPS, r
+            assert r["lam"] == pytest.approx(max(0.0, 1.0 - (t - F_STEPS) / A_STEPS)), r
+            assert r["logged_lam"] == pytest.approx(r["lam"]), r
+            if t < F_STEPS + A_STEPS:
+                assert r["updates"] == UPD * ((t - F_STEPS) // 2 + 1), r
+                assert r["loss"] is not None and math.isfinite(r["loss"]), r
+            else:  # lambda reached 0 at step 48: no further anchor updates
+                assert r["lam"] == 0.0 and r["updates"] == UPD * (A_STEPS // 2), r
+        by_t = {r["t"]: r for r in probe.records}
+        assert by_t[16]["lam"] == 1.0 and by_t[32]["lam"] == pytest.approx(0.5) and by_t[48]["lam"] == 0.0
+        lams = [r["lam"] for r in probe.records]
+        assert all(a >= b for a, b in zip(lams, lams[1:]))  # monotone 1.0 -> 0.0
+        assert anchor_cb._decay_start_step == F_STEPS
+        assert anchor_cb._total_anchor_updates == UPD * (A_STEPS // 2) > 0
+        # Anchor Adam lr scaled by lambda (last update at step 46: lambda = 1 - 30/32).
+        assert all(
+            float(g["lr"]) == pytest.approx(5e-4 * (1.0 - 30.0 / A_STEPS)) for g in anchor_cb.anchor_opt.param_groups
+        )
+        # SB3's own actor optimizer back at the base lr, actor trainable and actually trained.
+        assert all(float(g["lr"]) == pytest.approx(3e-4) for g in model.policy.actor.optimizer.param_groups)
+        assert all(p.requires_grad for p in model.policy.actor.parameters())
+        assert all(p.grad is None for p in anchor_cb.ref_actor.parameters())
+        assert not _same(actor_before, model.policy.actor)
+        assert model.gamma == pytest.approx(0.98)
+        _no_anchor_attrs(model)
+
+        # ---- (1b) gamma survives save / SAC.load(custom_objects=None); no anchor state in the zip.
+        model.save(str(tmp_path / "anchored_gamma"))
+        zip_g = tmp_path / "anchored_gamma.zip"
+        with zipfile.ZipFile(zip_g) as zf:
+            names = zf.namelist()
+            data_txt = zf.read("data").decode("utf-8")
+        assert not any("anchor" in n or "ref_actor" in n for n in names), names
+        assert "ref_actor" not in data_txt and "anchor_opt" not in data_txt
+        reloaded = SAC.load(str(zip_g), env=env, device="cpu", custom_objects=None)
+        assert type(reloaded) is SAC and type(reloaded.policy).__module__.startswith("stable_baselines3.")
+        assert reloaded.environment_version == ENV_VERSION
+        assert reloaded.gamma == pytest.approx(0.98)
+        _no_anchor_attrs(reloaded)
+        assert set(reloaded.policy.state_dict()) == set(model.policy.state_dict())
+        assert {n for n, _ in reloaded.policy.named_children()} == {n for n, _ in model.policy.named_children()}
+
+        # ---- (3) anchored vs unanchored drift from the SAME checkpoint / seed / unfreeze step.
+        def _drift_run(with_anchor: bool) -> tuple[SAC, Any, Any]:
+            m, _ = _resume(lr=3e-3, gradient_steps=2, batch_size=16, seed=20777)  # aggressive SAC lr
+            collect_policy_warmup(m, 32, det_frac=0.5)
+            ref = copy.deepcopy(m.policy.actor)
+            cbs: list[Any] = [ActorFreezeCallback(F_STEPS, critic_freeze_lr=1e-4)]
+            acb = None
+            if with_anchor:
+                acb = ActorAnchorCallback(
+                    anchor_steps=100_000, anchor_lr=1e-3, anchor_updates=16, log_std_coef=0.05, batch_size=32
+                )
+                cbs.append(acb)  # strictly after ActorFreezeCallback
+            m.learn(total_timesteps=64, callback=CallbackList(cbs), reset_num_timesteps=True)
+            return m, ref, acb
+
+        model_u, ref_u, _ = _drift_run(False)
+        model_a, ref_a, acb = _drift_run(True)
+        assert acb is not None and acb._decay_start_step == F_STEPS
+        assert acb._total_anchor_updates == 16 * 25  # steps 16..64, lambda > 0 throughout
+        # Same start actor in both runs (same checkpoint; bit-frozen until the same unfreeze step).
+        assert all(torch.equal(a, b) for a, b in zip(ref_u.parameters(), ref_a.parameters()))
+        assert _same(_snapshot(ref_a), acb.ref_actor)
+        obs = torch.as_tensor(
+            np.concatenate(
+                [
+                    m.replay_buffer.observations[: m.replay_buffer.size()].reshape(-1, OBSERVATION_SIZE)
+                    for m in (model_u, model_a)
+                ],
+                axis=0,
+            ),
+            dtype=torch.float32,
+        )
+        assert obs.shape[0] >= 64
+        mean_u, max_u = _drift(model_u.policy.actor, acb.ref_actor, obs)
+        mean_a, max_a = _drift(model_a.policy.actor, acb.ref_actor, obs)
+        assert mean_u > 0.0  # SAC really moved the unanchored actor
+        assert mean_a < mean_u and max_a < max_u, (mean_a, mean_u, max_a, max_u)
+
+        # ---- (4) final anchored artifact: plain SAC zip, CPU load, version check, same actions.
+        _no_anchor_attrs(model_a)
+        model_a.save(str(tmp_path / "anchored_final"))
+        zip_a = tmp_path / "anchored_final.zip"
+        final = SAC.load(str(zip_a), env=env, device="cpu", custom_objects=None)
+        assert type(final) is SAC and type(final.policy).__module__.startswith("stable_baselines3.")
+        assert final.environment_version == ENV_VERSION and final.gamma == pytest.approx(0.98)
+        _no_anchor_attrs(final)
+        loaded_v = load_policy_cpu(zip_a, env, expected_version=ENV_VERSION)
+        for dev_seed in (114, 117):  # DEV_SEEDS only
+            ob, _ = env.reset(seed=dev_seed)
+            a1, _ = model_a.predict(ob, deterministic=True)
+            a2, _ = final.predict(ob, deterministic=True)
+            a3, _ = loaded_v.predict(ob, deterministic=True)
+            assert a1.shape == (6,) and np.all(np.isfinite(a1)) and np.all(np.abs(a1) <= 1.0)
+            assert np.allclose(a1, a2, atol=1e-6) and np.allclose(a1, a3, atol=1e-6)
+    finally:
+        for v in vecs:
+            v.close()
         env.close()

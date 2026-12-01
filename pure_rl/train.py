@@ -36,10 +36,16 @@ Zero-forgetting resume (still plain SB3 ``SAC``, callbacks / attributes only):
   ent-coef Adam state); it unfreezes at the exact frozen value with a fresh ent-coef Adam.
 - ``--max-ent-coef m`` (or ``training.max_ent_coef``): ``EntropyFloorCallback`` also clamps
   ``log_ent_coef <= log(m)`` (default ``None`` = no ceiling; ``pure_rl/config.yaml`` has no such key).
+- ``--anchor-steps N`` (``ActorAnchorCallback``, placed AFTER ``ActorFreezeCallback``): from the first
+  unfrozen step, extra Adam steps pull ``tanh(mean)`` / ``log_std`` of the live actor towards a frozen
+  snapshot of the start-of-``learn()`` actor with weight ``lambda`` linearly decayed 1 -> 0 over N
+  timesteps. The snapshot / optimizer live ONLY on the callback (never on ``model`` / ``model.policy``).
+- ``--gamma g`` (``0 < g <= 1``): discount override for fresh runs and ``--resume`` (``model.gamma``).
 """
 
 from __future__ import annotations
 
+import copy
 import os
 
 os.environ.setdefault("MUJOCO_GL", "egl")
@@ -398,6 +404,156 @@ class ActorFreezeCallback(BaseCallback):
             self._unfreeze_ent_coef()
 
 
+class ActorAnchorCallback(BaseCallback):
+    """Decaying behaviour anchor of the actor to its start-of-``learn()`` snapshot (anti-forgetting).
+
+    No custom SAC / policy subclass: ``ref_actor`` (a frozen ``deepcopy`` of ``model.policy.actor``)
+    and ``anchor_opt`` (a separate Adam over the live actor parameters) live ONLY on this callback, so
+    the saved ``.zip`` is a plain SB3 ``SAC`` and loads with ``SAC.load(..., custom_objects=None)``.
+
+    Each ``_on_step`` while the actor is trainable runs ``anchor_updates`` Adam steps on
+    ``MSE(tanh(mean), tanh(ref_mean)) + log_std_coef * MSE(log_std, ref_log_std)`` over replay-buffer
+    observations, at ``lr = anchor_lr * lambda`` with
+    ``lambda = max(0, 1 - (num_timesteps - decay_start) / anchor_steps)``.
+
+    Interaction with ``ActorFreezeCallback`` (must come BEFORE this callback in ``CallbackList``):
+    while every actor parameter has ``requires_grad = False`` nothing happens (no update, decay not
+    started); ``decay_start`` is the first step on which the actor is trainable (the unfreeze step).
+    Logs ``train/anchor_lambda`` and ``train/anchor_loss`` every ``log_interval`` timesteps (delta-based).
+    """
+
+    def __init__(
+        self,
+        anchor_steps: int,
+        anchor_lr: float = 1.5e-4,
+        anchor_updates: int = 4,
+        log_std_coef: float = 0.05,
+        batch_size: int = 512,
+        log_interval: int = 1000,
+        verbose: int = 0,
+    ) -> None:
+        super().__init__(verbose)
+        anchor_steps = int(anchor_steps)
+        if anchor_steps < 0:
+            raise ValueError(f"anchor_steps must be >= 0, got {anchor_steps!r}")
+        anchor_lr = float(anchor_lr)
+        if not (math.isfinite(anchor_lr) and anchor_lr > 0.0):
+            raise ValueError(f"anchor_lr must be a positive finite float, got {anchor_lr!r}")
+        anchor_updates = int(anchor_updates)
+        if anchor_updates < 1:
+            raise ValueError(f"anchor_updates must be >= 1, got {anchor_updates!r}")
+        log_std_coef = float(log_std_coef)
+        if not (math.isfinite(log_std_coef) and log_std_coef >= 0.0):
+            raise ValueError(f"log_std_coef must be a finite float >= 0, got {log_std_coef!r}")
+        batch_size = int(batch_size)
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
+        self.anchor_steps = anchor_steps
+        self.anchor_lr = anchor_lr
+        self.anchor_updates = anchor_updates
+        self.log_std_coef = log_std_coef
+        self.batch_size = batch_size
+        self.log_interval = max(1, int(log_interval))
+        self.ref_actor: Any = None
+        self.anchor_opt: Any = None
+        self._decay_start_step: Optional[int] = None
+        self._last_log_step: int = 0
+        self._last_lambda: float = 1.0
+        self._last_loss: Optional[float] = None
+        self._total_anchor_updates: int = 0
+
+    def _on_training_start(self) -> None:
+        if self.anchor_steps <= 0:
+            return
+        import torch
+
+        actor = self.model.policy.actor
+        # deepcopy memo (no mutation of the live actor): the copy gets ``optimizer = None`` and the
+        # cached tensors of ``action_dist`` (e.g. ``distribution`` / ``gaussian_actions`` left by the
+        # last SAC.train() are non-leaf grad tensors, which ``deepcopy`` refuses) become ``None``.
+        # Only ``get_action_dist_params`` (mean / log_std) is ever called on the snapshot.
+        memo: Dict[int, Any] = {}
+        sb3_actor_opt = getattr(actor, "optimizer", None)
+        if sb3_actor_opt is not None:
+            memo[id(sb3_actor_opt)] = None
+        action_dist = getattr(actor, "action_dist", None)
+        if action_dist is not None:
+            for value in vars(action_dist).values():
+                if isinstance(value, (torch.Tensor, torch.distributions.Distribution)):
+                    memo[id(value)] = None
+        ref_actor = copy.deepcopy(actor, memo).eval()
+        for p in ref_actor.parameters():
+            p.requires_grad_(False)
+        self.ref_actor = ref_actor
+        self.anchor_opt = torch.optim.Adam(actor.parameters(), lr=self.anchor_lr)
+        self._decay_start_step = None
+        self._last_log_step = int(self.num_timesteps)
+        self._last_lambda = 1.0
+        self._last_loss = None
+        self._total_anchor_updates = 0
+
+    def _anchor_update(self, lam: float) -> None:
+        import torch
+        import torch.nn.functional as F
+
+        rb = getattr(self.model, "replay_buffer", None)
+        if rb is None:
+            return
+        size = int(rb.size())
+        buf_transitions = size * int(getattr(rb, "n_envs", 1))
+        if size <= 0 or buf_transitions < self.batch_size:
+            return
+        for group in self.anchor_opt.param_groups:
+            group["lr"] = self.anchor_lr * lam
+        policy = self.model.policy
+        actor = policy.actor
+        vec_normalize_env = getattr(self.model, "_vec_normalize_env", None)
+        losses: list[float] = []
+        policy.set_training_mode(True)
+        try:
+            for _ in range(self.anchor_updates):
+                replay_data = rb.sample(self.batch_size, env=vec_normalize_env)
+                obs = replay_data.observations
+                with torch.no_grad():
+                    ref_mean, ref_log_std, _ = self.ref_actor.get_action_dist_params(obs)
+                    ref_det = torch.tanh(ref_mean)
+                mean, log_std, _ = actor.get_action_dist_params(obs)
+                pred_det = torch.tanh(mean)
+                loss = F.mse_loss(pred_det, ref_det) + self.log_std_coef * F.mse_loss(log_std, ref_log_std)
+                self.anchor_opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
+                self.anchor_opt.step()
+                losses.append(float(loss.detach().item()))
+        finally:
+            self.anchor_opt.zero_grad(set_to_none=True)  # leave no anchor grads for SAC.train()
+            policy.set_training_mode(False)
+        if losses:
+            self._last_loss = float(np.mean(losses))
+            self._total_anchor_updates += len(losses)
+
+    def _on_step(self) -> bool:
+        if self.anchor_steps <= 0 or self.ref_actor is None:
+            return True
+        if not any(p.requires_grad for p in self.model.policy.actor.parameters()):
+            return True  # frozen by ActorFreezeCallback: no update and the decay does not start
+        if self._decay_start_step is None:
+            self._decay_start_step = int(self.num_timesteps)
+            if self.verbose:
+                print(f"  [ACTOR-ANCHOR] decay starts @{self._decay_start_step} (over {self.anchor_steps})", flush=True)
+        elapsed = max(0, int(self.num_timesteps) - int(self._decay_start_step))
+        lam = max(0.0, 1.0 - float(elapsed) / float(max(1, self.anchor_steps)))
+        self._last_lambda = lam
+        if lam > 0.0:
+            self._anchor_update(lam)
+        if self.num_timesteps - self._last_log_step >= self.log_interval:
+            self.logger.record("train/anchor_lambda", float(self._last_lambda))
+            if self._last_loss is not None:
+                self.logger.record("train/anchor_loss", float(self._last_loss))
+            self._last_log_step = int(self.num_timesteps)
+        return True
+
+
 class EntropyFloorCallback(BaseCallback):
     """Keeps SAC's auto entropy coefficient inside ``[floor, max_ent_coef]`` (plain tensor clamp).
 
@@ -576,6 +732,7 @@ def apply_resume_overrides(
     learning_starts: Optional[int] = None,
     init_ent_coef: Optional[float] = None,
     target_entropy: Optional[float] = None,
+    gamma: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Make a ``SAC.load``-ed model follow THIS run's config (call BEFORE ``collect_policy_warmup``).
 
@@ -592,7 +749,9 @@ def apply_resume_overrides(
       ``distill.py`` student saved with ``buffer_size=1000``) or the existing buffer does not match;
     - ``init_ent_coef`` (optional, > 0): ``log_ent_coef <- log(init_ent_coef)`` and the ent-coef Adam
       state is cleared (no stale momentum), so e.g. a 0.20 checkpoint restarts cleanly at 0.01;
-    - ``target_entropy`` (optional, finite): ``model.target_entropy = float(target_entropy)``.
+    - ``target_entropy`` (optional, finite): ``model.target_entropy = float(target_entropy)``;
+    - ``gamma`` (optional, ``0 < gamma <= 1``): ``model.gamma = float(gamma)`` (``None`` keeps the
+      checkpoint's discount).
 
     Only plain attributes of the standard ``SAC`` object change: the saved ``.zip`` still loads with
     ``SAC.load(path, device="cpu")`` and ``custom_objects=None``. Returns a plain dict summary.
@@ -615,6 +774,10 @@ def apply_resume_overrides(
         target_entropy = float(target_entropy)
         if not math.isfinite(target_entropy):
             raise ValueError(f"target_entropy must be a finite float, got {target_entropy!r}")
+    if gamma is not None:
+        gamma = float(gamma)
+        if not (math.isfinite(gamma) and 0.0 < gamma <= 1.0):
+            raise ValueError(f"gamma must be in (0, 1], got {gamma!r}")
 
     log_ent = getattr(model, "log_ent_coef", None)
     prev_ent_coef = float(torch.exp(log_ent.detach()).item()) if log_ent is not None else None
@@ -623,6 +786,8 @@ def apply_resume_overrides(
         float(prev_target_entropy) if isinstance(prev_target_entropy, (int, float, np.floating)) else prev_target_entropy
     )
 
+    prev_gamma_raw = getattr(model, "gamma", None)
+    prev_gamma: Optional[float] = None if prev_gamma_raw is None else float(prev_gamma_raw)
     prev_lr = float(model.lr_schedule(1.0)) if getattr(model, "lr_schedule", None) is not None else None
     prev_buffer_size = int(model.buffer_size)
     summary: Dict[str, Any] = {
@@ -696,6 +861,9 @@ def apply_resume_overrides(
             )
     if target_entropy is not None:
         model.target_entropy = float(target_entropy)
+    # (6) discount factor (plain float attribute read by SAC.train(); saved in the .zip).
+    if gamma is not None:
+        model.gamma = float(gamma)
 
     cur_target_entropy = getattr(model, "target_entropy", None)
     summary.update(
@@ -715,6 +883,9 @@ def apply_resume_overrides(
             if isinstance(cur_target_entropy, (int, float, np.floating))
             else cur_target_entropy
         ),
+        prev_gamma=prev_gamma,
+        gamma=None if getattr(model, "gamma", None) is None else float(model.gamma),
+        gamma_override_applied=gamma is not None,
     )
     return summary
 
@@ -816,6 +987,26 @@ def main() -> None:
         help="Upper clamp of the auto entropy coefficient (EntropyFloorCallback: log_ent_coef <= log(m)). "
         "Default: config training.max_ent_coef, else no ceiling. Must be >= min_ent_coef.",
     )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=None,
+        help="Discount factor override (0 < gamma <= 1). Fresh run default: config training.gamma; "
+        "with --resume the checkpoint's gamma is kept unless this flag is given.",
+    )
+    parser.add_argument(
+        "--anchor-steps",
+        type=int,
+        default=0,
+        help="ActorAnchorCallback: anchor the actor to its start-of-learn() snapshot with weight decayed "
+        "linearly 1 -> 0 over N timesteps from the first unfrozen step (0 = disabled).",
+    )
+    parser.add_argument("--anchor-lr", type=float, default=1.5e-4, help="Anchor Adam lr (scaled by lambda).")
+    parser.add_argument("--anchor-updates", type=int, default=4, help="Anchor Adam steps per callback step.")
+    parser.add_argument(
+        "--anchor-log-std-coef", type=float, default=0.05, help="Weight of the log_std MSE in the anchor loss."
+    )
+    parser.add_argument("--anchor-batch-size", type=int, default=512, help="Replay batch size of the anchor loss.")
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--no-curriculum", action="store_true")
     parser.add_argument("--no-early-stop", action="store_true")
@@ -877,6 +1068,18 @@ def main() -> None:
         parser.error("--target-entropy must be a finite float")
     if args.max_ent_coef is not None and not (math.isfinite(args.max_ent_coef) and args.max_ent_coef > 0.0):
         parser.error("--max-ent-coef must be a positive finite float")
+    if args.gamma is not None and not (math.isfinite(args.gamma) and 0.0 < args.gamma <= 1.0):
+        parser.error("--gamma must be in (0, 1]")
+    if args.anchor_steps < 0:
+        parser.error("--anchor-steps must be >= 0")
+    if not (math.isfinite(args.anchor_lr) and args.anchor_lr > 0.0):
+        parser.error("--anchor-lr must be a positive finite float")
+    if args.anchor_updates < 1:
+        parser.error("--anchor-updates must be >= 1")
+    if not (math.isfinite(args.anchor_log_std_coef) and args.anchor_log_std_coef >= 0.0):
+        parser.error("--anchor-log-std-coef must be a finite float >= 0")
+    if args.anchor_batch_size < 1:
+        parser.error("--anchor-batch-size must be >= 1")
     if args.run_name and Path(args.run_name).name != args.run_name:
         parser.error("--run-name must be a directory name")
     resume_path: Optional[Path] = None
@@ -939,7 +1142,17 @@ def main() -> None:
         )
     critic_freeze_lr = None if args.critic_freeze_lr is None else float(args.critic_freeze_lr)
     warmup_det_frac = float(args.warmup_det_frac)
-    net_arch = [int(size) for size in training["network_architecture"]]
+    # gamma: fresh run -> --gamma or config; --resume -> --gamma or (None) the checkpoint's gamma.
+    gamma_override: Optional[float] = None if args.gamma is None else float(args.gamma)
+    effective_gamma: Optional[float] = (
+        gamma_override if gamma_override is not None or resume_path is not None else float(training["gamma"])
+    )
+    anchor_steps = int(args.anchor_steps)
+    anchor_lr = float(args.anchor_lr)
+    anchor_updates = int(args.anchor_updates)
+    anchor_log_std_coef = float(args.anchor_log_std_coef)
+    anchor_batch_size = int(args.anchor_batch_size)
+    net_arch =[int(size) for size in training["network_architecture"]]
     n_critics = int(training.get("n_critics", 3))
 
     torch.set_num_threads(threads)
@@ -994,6 +1207,13 @@ def main() -> None:
                     "min_ent_coef": min_ent_coef,
                     "min_ent_coef_final": min_ent_coef_final,
                     "max_ent_coef": max_ent_coef,
+                    "gamma": effective_gamma,  # None on --resume without --gamma = checkpoint's gamma
+                    "gamma_override": gamma_override is not None,
+                    "anchor_steps": anchor_steps,
+                    "anchor_lr": anchor_lr,
+                    "anchor_updates": anchor_updates,
+                    "anchor_log_std_coef": anchor_log_std_coef,
+                    "anchor_batch_size": anchor_batch_size,
                     "threads": threads,
                     "curriculum_enabled": curriculum_enabled,
                     "curriculum_mode": curriculum_mode,
@@ -1490,6 +1710,7 @@ def main() -> None:
             learning_starts=learning_starts,
             init_ent_coef=args.init_ent_coef,
             target_entropy=resume_target_entropy,
+            gamma=gamma_override,
         )
         print(
             f"[RESUME] lr={resume_overrides['learning_rate']:g} batch={resume_overrides['batch_size']} "
@@ -1497,7 +1718,8 @@ def main() -> None:
             f"(buffer re-allocated={resume_overrides['replay_buffer_reallocated']}) | "
             f"ent_coef {resume_overrides['prev_ent_coef']} -> {resume_overrides['ent_coef']} "
             f"(init applied={resume_overrides['init_ent_coef_applied']}) | target_entropy "
-            f"{resume_overrides['prev_target_entropy']} -> {resume_overrides['target_entropy']}",
+            f"{resume_overrides['prev_target_entropy']} -> {resume_overrides['target_entropy']} | gamma "
+            f"{resume_overrides['prev_gamma']} -> {resume_overrides['gamma']}",
             flush=True,
         )
         model.set_random_seed(seed)
@@ -1509,7 +1731,7 @@ def main() -> None:
             buffer_size=int(training["buffer_size"]),
             learning_starts=learning_starts,
             batch_size=batch_size,
-            gamma=float(training["gamma"]),
+            gamma=float(effective_gamma if effective_gamma is not None else training["gamma"]),
             tau=float(training["tau"]),
             ent_coef=ent_coef_cfg,
             target_entropy=target_entropy,
@@ -1556,6 +1778,20 @@ def main() -> None:
             actor_freeze_steps, critic_freeze_lr=critic_freeze_lr, verbose=1
         )
         callback_items.append(actor_freeze_callback)
+    # STRICTLY AFTER ActorFreezeCallback: on the unfreeze step the freeze callback restores
+    # requires_grad first, then the anchor sees a trainable actor and starts its decay.
+    actor_anchor_callback: Optional[ActorAnchorCallback] = None
+    if anchor_steps > 0:
+        actor_anchor_callback = ActorAnchorCallback(
+            anchor_steps,
+            anchor_lr=anchor_lr,
+            anchor_updates=anchor_updates,
+            log_std_coef=anchor_log_std_coef,
+            batch_size=anchor_batch_size,
+            log_interval=int(training.get("ent_floor_log_interval", 1000)),
+            verbose=1,
+        )
+        callback_items.append(actor_anchor_callback)
     callback_items += [
         StageMonitorCallback(),
         EntropyFloorCallback(
@@ -1593,7 +1829,14 @@ def main() -> None:
             + (f" | warmup={warmup_collected}" if warmup_collected else "")
             + (f" | actor_freeze={actor_freeze_steps}" if actor_freeze_steps else "")
             + (f" critic_freeze_lr={critic_freeze_lr:g}" if critic_freeze_lr is not None else "")
-            + (f" | max_ent_coef={max_ent_coef:g}" if max_ent_coef is not None else ""),
+            + (f" | max_ent_coef={max_ent_coef:g}" if max_ent_coef is not None else "")
+            + (f" | gamma={float(model.gamma):g}" if gamma_override is not None else "")
+            + (
+                f" | anchor={anchor_steps} anchor_lr={anchor_lr:g} anchor_updates={anchor_updates} "
+                f"anchor_log_std_coef={anchor_log_std_coef:g} anchor_batch={anchor_batch_size}"
+                if anchor_steps > 0
+                else ""
+            ),
             flush=True,
         )
         model.learn(
@@ -1630,6 +1873,19 @@ def main() -> None:
             "max_ent_coef": max_ent_coef,
             "warmup_det_frac": warmup_det_frac,
             "actor_unfrozen_at": None if actor_freeze_callback is None else actor_freeze_callback.unfrozen_at,
+            "gamma": float(model.gamma),
+            "gamma_override": gamma_override,
+            "anchor_steps": anchor_steps,
+            "anchor_lr": anchor_lr,
+            "anchor_updates": anchor_updates,
+            "anchor_log_std_coef": anchor_log_std_coef,
+            "anchor_batch_size": anchor_batch_size,
+            "anchor_decay_start_step": (
+                None if actor_anchor_callback is None else actor_anchor_callback._decay_start_step
+            ),
+            "anchor_total_updates": (
+                0 if actor_anchor_callback is None else int(actor_anchor_callback._total_anchor_updates)
+            ),
             "curriculum_mode": curriculum_mode,
             "curriculum_final_level": None if gated is None else int(gated.level),
             "curriculum_final_substep": None if gated is None else int(gated.substep),
