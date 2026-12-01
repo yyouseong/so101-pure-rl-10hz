@@ -1177,21 +1177,24 @@ def test_config_polish_dr_and_resume_overrides(tmp_path: Path) -> None:
         "phase_c_empty_grip_prob": 0.25,
     }
     assert float(polish["curriculum"]["phase_c_rigid_q5_aug_prob"]) == 0.50
-    assert set(polish["training"]) == set(base["training"])
+    assert set(polish["training"]) == set(base["training"]) | {"max_ent_coef"}
+    assert "max_ent_coef" not in base["training"]  # default config.yaml: no ceiling key (-> None)
     assert changed("training") == {
         "total_timesteps": 300000,
         "learning_rate": 0.00003,
-        "target_entropy": -5.0,
+        "target_entropy": -8.0,
         "min_ent_coef": 0.008,
         "min_ent_coef_final": 0.003,
+        "max_ent_coef": 0.05,
     }
+    assert float(polish["training"]["max_ent_coef"]) >= float(polish["training"]["min_ent_coef"])
     pt = polish["training"]
     assert isinstance(pt["learning_rate"], float) and pt["learning_rate"] == pytest.approx(3e-5)
     assert (pt["n_envs"], pt["gradient_steps"], pt["batch_size"], pt["eval_workers"]) == (48, 24, 1024, 15)
     assert (pt["validation_interval"], pt["checkpoint_frequency"], pt["buffer_size"]) == (25000, 50000, 1000000)
     assert (pt["n_critics"], pt["network_architecture"], pt["ent_coef"]) == (3, [256, 256], "auto_0.2")
     assert (float(pt["target_entropy"]), float(pt["tau"]), float(pt["gamma"]), int(pt["learning_starts"])) == (
-        -5.0,
+        -8.0,
         0.005,
         0.99,
         5000,
@@ -1860,6 +1863,229 @@ def test_resume_zero_forgetting_ent_target_critic_freeze_lr_and_warmup(tmp_path:
         loaded_v = load_policy_cpu(zip_path, env)  # version-checked single-env deploy loader
         obs, _ = env.reset(seed=112)
         a1, _ = resumed.predict(obs, deterministic=True)
+        a2, _ = reloaded.predict(obs, deterministic=True)
+        a3, _ = loaded_v.predict(obs, deterministic=True)
+        assert np.allclose(a1, a2, atol=1e-6) and np.allclose(a1, a3, atol=1e-6)
+    finally:
+        vec.close()
+        env.close()
+
+
+# =============================================================================
+# Urgent fix: ActorFreezeCallback locks log_ent_coef (exact 0.0 drift) + EntropyFloorCallback ceiling
+# =============================================================================
+def test_actor_freeze_locks_ent_coef_and_max_ent_coef_clamp(tmp_path: Path) -> None:
+    import math
+    import warnings
+
+    from stable_baselines3.common.callbacks import BaseCallback, CallbackList
+    from stable_baselines3.common.vec_env import DummyVecEnv
+
+    from pure_rl.train import EntropyFloorCallback, collect_policy_warmup
+
+    # ---- (0) max_ent_coef validation (None = floor only, the default config.yaml behaviour).
+    for bad in (0.0, -0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            EntropyFloorCallback(min_ent_coef=0.008, min_ent_coef_final=0.003, max_ent_coef=bad)
+    with pytest.raises(ValueError):  # ceiling below the floor
+        EntropyFloorCallback(min_ent_coef=0.008, min_ent_coef_final=0.003, max_ent_coef=0.005)
+    assert EntropyFloorCallback(min_ent_coef=0.008, min_ent_coef_final=0.003).max_ent_coef is None
+    assert EntropyFloorCallback(min_ent_coef=0.008, min_ent_coef_final=0.003, max_ent_coef=0.05).max_ent_coef == 0.05
+
+    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    vec = DummyVecEnv([lambda: PureRLPickPlace10HzEnv(eval_mode=True), lambda: PureRLPickPlace10HzEnv(eval_mode=True)])
+    try:
+        src = SAC(
+            "MlpPolicy",
+            env,
+            learning_rate=3e-4,
+            batch_size=8,
+            buffer_size=1000,
+            learning_starts=10,
+            ent_coef="auto_0.2",
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=20611,  # never a sealed Seed 0..9
+            verbose=0,
+        )
+        # DAgger-like low-entropy actor: state-independent log_std = -2.2.
+        with torch.no_grad():
+            src.policy.actor.log_std.weight.zero_()
+            src.policy.actor.log_std.bias.fill_(-2.2)
+        src.environment_version = ENV_VERSION
+        src.save(str(tmp_path / "dagger_like"))
+
+        model = SAC.load(str(tmp_path / "dagger_like.zip"), env=vec, device="cpu")
+        model.set_random_seed(20655)  # DEV/training-range reset seeds only
+        apply_resume_overrides(
+            model,
+            learning_rate=1e-3,  # base lr after unfreeze: ent_coef visibly moves within a few updates
+            batch_size=8,
+            gradient_steps=4,
+            buffer_size=2000,
+            train_freq=1,
+            learning_starts=0,
+            init_ent_coef=0.01,
+            target_entropy=-2.0,
+        )
+        assert model.gradient_steps == 4 and model.target_entropy == -2.0
+        log0 = float(model.log_ent_coef.detach().item())
+        assert math.exp(log0) == pytest.approx(0.01, rel=1e-6)
+        collect_policy_warmup(model, 16, det_frac=0.5)
+
+        # The squashed policy entropy is far below target_entropy = -2.0, so SAC's ent-coef loss
+        # strongly pushes ent_coef UP on every unfrozen gradient step.
+        with torch.no_grad():
+            _, log_prob = model.policy.actor.action_log_prob(model.replay_buffer.sample(64).observations)
+        assert float((-log_prob).mean().item()) < -2.0 - 1.0
+
+        actor_before = [p.detach().clone() for p in model.policy.actor.parameters()]
+        critic_before = [p.detach().clone() for p in model.policy.critic.parameters()]
+        F = 12
+        fcb = ActorFreezeCallback(F, critic_freeze_lr=3e-4)
+        floor_cb = EntropyFloorCallback(
+            min_ent_coef=0.005, min_ent_coef_final=0.005, max_ent_coef=0.05, log_interval_steps=1
+        )
+
+        class _Probe(BaseCallback):
+            def __init__(self) -> None:
+                super().__init__()
+                self.records: list[dict[str, Any]] = []
+
+            def _on_step(self) -> bool:
+                m = self.model
+                opt = m.ent_coef_optimizer
+                self.records.append(
+                    {
+                        "t": int(self.num_timesteps),
+                        "frozen": bool(fcb.frozen),
+                        "hooked": fcb._ent_grad_hook is not None,
+                        "n_updates": int(m._n_updates),
+                        "log_ent": float(m.log_ent_coef.detach().item()),
+                        "requires_grad": bool(m.log_ent_coef.requires_grad),
+                        "adam_m_zero": all(
+                            int(torch.count_nonzero(s["exp_avg"]).item()) == 0
+                            for s in opt.state.values()
+                            if "exp_avg" in s
+                        ),
+                        "critic_lr": float(m.policy.critic.optimizer.param_groups[0]["lr"]),
+                        "actor_same": all(
+                            torch.equal(a, b.detach()) for a, b in zip(actor_before, m.policy.actor.parameters())
+                        ),
+                        "critic_same": all(
+                            torch.equal(a, b.detach()) for a, b in zip(critic_before, m.policy.critic.parameters())
+                        ),
+                    }
+                )
+                return True
+
+        class _MidFreezeSaveCb(BaseCallback):
+            """Checkpoint while the zero-grad hook is installed (as PeriodicCheckpointCallback would)."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.saved = False
+                self.hook_warnings: list[str] = []
+
+            def _on_step(self) -> bool:
+                if not self.saved and fcb.frozen and self.num_timesteps >= 6:
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        self.model.save(str(tmp_path / "mid_freeze"))
+                    self.hook_warnings = [str(w.message) for w in caught if "hook" in str(w.message).lower()]
+                    self.saved = True
+                return True
+
+        before = _Probe()  # sees exactly what the previous real SAC.train() left
+        after = _Probe()  # sees the state after the freeze hold + floor / ceiling clamp
+        mid_save = _MidFreezeSaveCb()
+        # A RuntimeError from ent_coef_loss.backward() (e.g. requires_grad=False) would fail learn() here.
+        model.learn(
+            total_timesteps=24,
+            callback=CallbackList([before, fcb, mid_save, floor_cb, after]),
+            reset_num_timesteps=True,
+        )
+
+        # ---- (1) freeze window: exact 0.0 ent-coef drift after every real SAC.train() (4 grad steps each).
+        frozen_before = [r for r in before.records if r["frozen"]]
+        assert [r["t"] for r in frozen_before] == [2, 4, 6, 8, 10, 12]
+        trained_frozen = [r for r in frozen_before if r["n_updates"] > 0]
+        assert len(trained_frozen) >= 3
+        assert max(r["n_updates"] for r in trained_frozen) >= 4 * len(trained_frozen)
+        for r in frozen_before + [r for r in after.records if r["frozen"]]:
+            assert r["log_ent"] == log0, r  # bit-identical, not merely close
+            assert math.exp(r["log_ent"]) == pytest.approx(0.01, abs=1e-9)
+            assert r["hooked"] and r["requires_grad"], r
+            assert r["actor_same"], r["t"]  # actor bit-frozen
+        for r in trained_frozen:
+            assert r["adam_m_zero"], r  # zero-grad hook -> Adam first moment stays exactly 0
+            assert r["critic_lr"] == pytest.approx(3e-4)
+        assert any(not r["critic_same"] for r in trained_frozen)  # critics DO train at critic_freeze_lr
+
+        # ---- (2) after unfreeze: hook gone, ent_coef moves again (UP) but never above max_ent_coef.
+        assert fcb.unfrozen_at == F and not fcb.frozen
+        assert fcb._ent_grad_hook is None and fcb._frozen_log_ent_coef is None
+        assert not model.log_ent_coef._backward_hooks  # no leftover hook on the live tensor
+        assert model.log_ent_coef.requires_grad
+        thawed_before = [r for r in before.records if not r["frozen"]]
+        assert thawed_before and thawed_before[0]["t"] == F + 2
+        assert all(not r["hooked"] for r in thawed_before)
+        assert thawed_before[-1]["log_ent"] > log0  # ent_coef is allowed to move again
+        assert float(model.log_ent_coef.detach().item()) > math.log(0.01)
+        for r in after.records:
+            assert math.exp(r["log_ent"]) <= 0.05 + 1e-6, r
+        assert math.exp(float(model.log_ent_coef.detach().item())) <= 0.05 + 1e-6
+        assert not all(torch.equal(a, b.detach()) for a, b in zip(actor_before, model.policy.actor.parameters()))
+        assert all(float(g["lr"]) == pytest.approx(1e-3) for g in model.ent_coef_optimizer.param_groups)
+
+        # ---- (3) the ceiling actually binds: ent_coef 0.2 (> 0.05) and still pushed UP by target -2.0.
+        with torch.no_grad():
+            model.log_ent_coef.fill_(math.log(0.2))
+        model.ent_coef_optimizer.state.clear()
+        ceil_cb = EntropyFloorCallback(
+            min_ent_coef=0.005, min_ent_coef_final=0.005, max_ent_coef=0.05, log_interval_steps=1
+        )
+        ceil_probe = _Probe()
+        model.learn(total_timesteps=8, callback=CallbackList([ceil_cb, ceil_probe]), reset_num_timesteps=True)
+        assert ceil_probe.records and model._n_updates > 0
+        for r in ceil_probe.records:
+            assert math.exp(r["log_ent"]) <= 0.05 + 1e-6, r
+            assert math.exp(r["log_ent"]) == pytest.approx(0.05, rel=1e-5), r
+        final_ent = math.exp(float(model.log_ent_coef.detach().item()))
+        assert final_ent <= 0.05 + 1e-6 and final_ent == pytest.approx(0.05, rel=1e-5)  # _on_training_end clamp
+
+        # Logged ceiling (train/ent_coef_ceil) on a manual callback step.
+        model.set_logger(Logger(folder=None, output_formats=[]))
+        log_cb = EntropyFloorCallback(
+            min_ent_coef=0.005, min_ent_coef_final=0.005, max_ent_coef=0.05, log_interval_steps=1
+        )
+        log_cb.init_callback(model)
+        with torch.no_grad():
+            model.log_ent_coef.fill_(math.log(0.3))
+        log_cb.on_step()
+        assert model.logger.name_to_value["train/ent_coef_ceil"] == pytest.approx(0.05)
+        assert model.logger.name_to_value["train/ent_coef_floor"] == pytest.approx(0.005)
+        assert model.logger.name_to_value["train/ent_coef_current"] == pytest.approx(0.05, rel=1e-5)
+
+        # ---- (4) saved artifacts: plain SAC zip, CPU load with custom_objects=None, no hooks.
+        assert mid_save.saved and mid_save.hook_warnings == []
+        mid = SAC.load(str(tmp_path / "mid_freeze.zip"), env=env, device="cpu", custom_objects=None)
+        assert type(mid) is SAC and math.exp(float(mid.log_ent_coef.detach().item())) == pytest.approx(0.01, rel=1e-6)
+        assert not mid.log_ent_coef._backward_hooks
+
+        model.save(str(tmp_path / "ent_locked"))
+        zip_path = tmp_path / "ent_locked.zip"
+        reloaded = SAC.load(str(zip_path), env=env, device="cpu", custom_objects=None)
+        assert type(reloaded) is SAC and type(reloaded.policy).__module__.startswith("stable_baselines3.")
+        assert reloaded.environment_version == ENV_VERSION
+        assert float(reloaded.target_entropy) == -2.0
+        assert not reloaded.log_ent_coef._backward_hooks
+        assert float(torch.exp(reloaded.log_ent_coef.detach()).item()) == pytest.approx(
+            float(torch.exp(model.log_ent_coef.detach()).item())
+        )
+        loaded_v = load_policy_cpu(zip_path, env)  # version-checked single-env deploy loader
+        obs, _ = env.reset(seed=113)
+        a1, _ = model.predict(obs, deterministic=True)
         a2, _ = reloaded.predict(obs, deterministic=True)
         a3, _ = loaded_v.predict(obs, deterministic=True)
         assert np.allclose(a1, a2, atol=1e-6) and np.allclose(a1, a3, atol=1e-6)

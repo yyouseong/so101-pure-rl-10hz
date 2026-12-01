@@ -32,6 +32,10 @@ Zero-forgetting resume (still plain SB3 ``SAC``, callbacks / attributes only):
 - ``--critic-freeze-lr c``: while ``ActorFreezeCallback`` holds the actor bit-frozen, the critics train
   at ``c`` (via ``model.lr_schedule``, which SB3 re-applies in every ``train()``); base lr on unfreeze;
 - ``--warmup-det-frac f``: warm-up buffer from ``f`` deterministic / ``1 - f`` stochastic envs.
+- ``ActorFreezeCallback`` also freezes ``log_ent_coef`` (exact 0.0 drift: zero-grad tensor hook + cleared
+  ent-coef Adam state); it unfreezes at the exact frozen value with a fresh ent-coef Adam.
+- ``--max-ent-coef m`` (or ``training.max_ent_coef``): ``EntropyFloorCallback`` also clamps
+  ``log_ent_coef <= log(m)`` (default ``None`` = no ceiling; ``pure_rl/config.yaml`` has no such key).
 """
 
 from __future__ import annotations
@@ -156,6 +160,18 @@ def _make_constant_lr_schedule(learning_rate: float) -> Callable[[float], float]
 _constant_lr_schedule = _make_constant_lr_schedule
 
 
+def _zero_grad_hook(grad: Any) -> Any:
+    """Tensor backward hook: replaces the incoming gradient by exact zeros (same shape / dtype / device).
+
+    Registered on ``model.log_ent_coef`` by ``ActorFreezeCallback`` (wrapped with
+    ``torch.utils.hooks.unserializable_hook``: hooks are never serialized, and a mid-freeze checkpoint
+    ``model.save()`` must not warn). Removed again on unfreeze / training end.
+    """
+    import torch
+
+    return torch.zeros_like(grad)
+
+
 class ActorFreezeCallback(BaseCallback):
     """Critic-only updates for the first ``freeze_steps`` timesteps of ``learn()`` (anti critic-shock).
 
@@ -180,7 +196,19 @@ class ActorFreezeCallback(BaseCallback):
     ``lr_schedule`` and the actor / critic / ent-coef optimizer lrs are restored to the base lr captured
     at training start (on ``--resume`` that is AFTER ``apply_resume_overrides``, i.e. this run's lr).
 
-    Logs ``train/actor_frozen`` (1.0 frozen / 0.0 trainable) and ``train/active_critic_lr``.
+    Entropy coefficient freeze (exact 0.0 drift, no crash): SB3 computes
+    ``ent_coef_loss = -(log_ent_coef * (log_prob + target_entropy).detach()).mean()``; the only graph
+    leaf is ``log_ent_coef`` itself, so ``requires_grad_(False)`` would make ``ent_coef_loss.backward()``
+    raise. Instead ``log_ent_coef`` KEEPS ``requires_grad = True`` and gets a backward hook that returns
+    ``zeros_like(grad)`` on every gradient step, and the ent-coef Adam state is cleared: Adam with zero
+    first moment and zero gradient adds exactly 0.0 (no weight decay in SB3's ent-coef Adam). Every
+    frozen ``_on_step`` additionally re-copies the frozen value and clears the Adam state (belt and
+    braces). On unfreeze / training end the hook is removed, ``log_ent_coef`` is restored to the exact
+    frozen value and the ent-coef Adam starts fresh at the base lr. The hook lives only on the live
+    tensor (never in the saved ``.zip``), so ``SAC.load(..., custom_objects=None)`` is unaffected.
+
+    Logs ``train/actor_frozen`` (1.0 frozen / 0.0 trainable), ``train/ent_coef_frozen`` and
+    ``train/active_critic_lr``.
     """
 
     def __init__(self, freeze_steps: int, critic_freeze_lr: Optional[float] = None, verbose: int = 0) -> None:
@@ -199,10 +227,56 @@ class ActorFreezeCallback(BaseCallback):
         self._base_learning_rate: Any = None
         self._base_lr_schedule: Any = None
         self._lr_overridden = False
+        self._frozen_log_ent_coef: Any = None  # detached clone of log_ent_coef while frozen
+        self._ent_grad_hook: Any = None  # torch RemovableHandle of the zero-grad hook while frozen
 
     # ------------------------------------------------------------------ helpers
     def _actor(self) -> Any:
         return self.model.policy.actor
+
+    def _ent_coef_optimizer(self) -> Any:
+        return getattr(self.model, "ent_coef_optimizer", None)
+
+    def _reset_ent_coef_optimizer(self) -> None:
+        ent_opt = self._ent_coef_optimizer()
+        if ent_opt is not None:
+            ent_opt.state.clear()  # zero Adam momentum / step count
+            ent_opt.zero_grad(set_to_none=True)
+
+    def _freeze_ent_coef(self) -> None:
+        from torch.utils.hooks import unserializable_hook
+
+        log_ent = getattr(self.model, "log_ent_coef", None)
+        if log_ent is None:  # fixed (non-"auto") ent_coef: nothing to freeze
+            return
+        self._frozen_log_ent_coef = log_ent.detach().clone()
+        # Keep requires_grad=True: ent_coef_loss.backward() needs a grad-requiring leaf.
+        if not log_ent.requires_grad:
+            log_ent.requires_grad_(True)
+        if self._ent_grad_hook is None:
+            self._ent_grad_hook = log_ent.register_hook(unserializable_hook(_zero_grad_hook))
+        self._reset_ent_coef_optimizer()
+
+    def _hold_ent_coef(self) -> None:
+        log_ent = getattr(self.model, "log_ent_coef", None)
+        if log_ent is None or self._frozen_log_ent_coef is None:
+            return
+        log_ent.data.copy_(self._frozen_log_ent_coef)
+        if not log_ent.requires_grad:
+            log_ent.requires_grad_(True)
+        ent_opt = self._ent_coef_optimizer()
+        if ent_opt is not None:
+            ent_opt.state.clear()
+
+    def _unfreeze_ent_coef(self) -> None:
+        if self._ent_grad_hook is not None:
+            self._ent_grad_hook.remove()
+            self._ent_grad_hook = None
+        log_ent = getattr(self.model, "log_ent_coef", None)
+        if log_ent is not None and self._frozen_log_ent_coef is not None:
+            log_ent.data.copy_(self._frozen_log_ent_coef)  # unfreeze at the exact frozen value
+            self._reset_ent_coef_optimizer()  # fresh Adam at the (restored) base lr
+        self._frozen_log_ent_coef = None
 
     def _critic_optimizers(self) -> list[Any]:
         opts = [self.model.policy.critic.optimizer]
@@ -243,6 +317,7 @@ class ActorFreezeCallback(BaseCallback):
         self._saved_lrs = [float(group["lr"]) for group in opt.param_groups]
         self._set_lr(opt, 0.0)
         self._drop_actor_grads()
+        self._freeze_ent_coef()
         if self.critic_freeze_lr is not None:
             lr = float(self.critic_freeze_lr)
             # SB3 SAC.train() re-applies lr_schedule to every optimizer: switch the schedule itself.
@@ -260,6 +335,7 @@ class ActorFreezeCallback(BaseCallback):
                 p.requires_grad_(False)
         self._set_lr(actor.optimizer, 0.0)
         self._drop_actor_grads()
+        self._hold_ent_coef()
         if self.critic_freeze_lr is not None:
             for c_opt in self._critic_optimizers():
                 self._set_lr(c_opt, float(self.critic_freeze_lr))
@@ -268,6 +344,7 @@ class ActorFreezeCallback(BaseCallback):
         actor = self._actor()
         for p in actor.parameters():
             p.requires_grad_(True)
+        self._unfreeze_ent_coef()
         if self._lr_overridden:
             if callable(self._base_learning_rate):
                 self.model.learning_rate = self._base_learning_rate
@@ -287,6 +364,7 @@ class ActorFreezeCallback(BaseCallback):
 
     def _log_state(self) -> None:
         self.logger.record("train/actor_frozen", 1.0 if self.frozen else 0.0)
+        self.logger.record("train/ent_coef_frozen", 1.0 if self._ent_grad_hook is not None else 0.0)
         self.logger.record("train/active_critic_lr", self._active_critic_lr())
 
     # ------------------------------------------------------------------ BaseCallback hooks
@@ -314,8 +392,110 @@ class ActorFreezeCallback(BaseCallback):
 
     def _on_training_end(self) -> None:
         if self.frozen:
-            self._unfreeze()
+            self._unfreeze()  # removes the zero-grad hook and restores the frozen log_ent_coef
             self._log_state()
+        elif self._ent_grad_hook is not None:  # pragma: no cover - defensive: never leave a hook behind
+            self._unfreeze_ent_coef()
+
+
+class EntropyFloorCallback(BaseCallback):
+    """Keeps SAC's auto entropy coefficient inside ``[floor, max_ent_coef]`` (plain tensor clamp).
+
+    ``floor = entropy_floor(num_timesteps, phase_c_start_fn(), end_step_fn(), min_ent_coef,
+    min_ent_coef_final)``: ``min_ent_coef`` before Phase C, then linearly annealed to
+    ``min_ent_coef_final``. ``max_ent_coef`` (optional, ``> 0`` and ``>= min_ent_coef``) adds an upper
+    clamp ``log_ent_coef <= log(max_ent_coef)`` so a low-entropy (e.g. DAgger ``log_std = -2.2``) policy
+    cannot drive ``ent_coef`` up and blur itself. ``None`` (default) = floor only (pre-fix behaviour).
+
+    The clamp runs on every callback step (after ``learning_starts``) and once more in
+    ``_on_training_end`` (the last ``SAC.train()`` runs after the last callback step), so the saved
+    ``.zip`` respects the bounds. Only ``log_ent_coef.data`` changes: still a plain SB3 ``SAC``.
+
+    ``phase_c_start_fn`` / ``end_step_fn``: zero-arg callables (default: no Phase C anneal / the
+    model's ``_total_timesteps``). Logs ``train/ent_coef_floor``, ``train/ent_coef_current`` and (when
+    set) ``train/ent_coef_ceil`` every ``log_interval_steps`` timesteps.
+    """
+
+    def __init__(
+        self,
+        min_ent_coef: float = 0.02,
+        min_ent_coef_final: float = 0.005,
+        max_ent_coef: Optional[float] = None,
+        phase_c_start_fn: Optional[Callable[[], Optional[int]]] = None,
+        end_step_fn: Optional[Callable[[], int]] = None,
+        log_interval_steps: int = 1000,
+        verbose: int = 0,
+    ) -> None:
+        super().__init__(verbose)
+        self.min_ent_coef = float(min_ent_coef)
+        self.min_ent_coef_final = float(min_ent_coef_final)
+        if max_ent_coef is not None:
+            max_ent_coef = float(max_ent_coef)
+            if not (math.isfinite(max_ent_coef) and max_ent_coef > 0.0):
+                raise ValueError(f"max_ent_coef must be a positive finite float, got {max_ent_coef!r}")
+            if max_ent_coef < self.min_ent_coef:
+                raise ValueError(
+                    f"max_ent_coef ({max_ent_coef:g}) must be >= min_ent_coef ({self.min_ent_coef:g})"
+                )
+        self.max_ent_coef: Optional[float] = max_ent_coef
+        self.phase_c_start_fn = phase_c_start_fn
+        self.end_step_fn = end_step_fn
+        self.log_interval = max(1, int(log_interval_steps))
+        self._last_log = 0
+        self._floor = float(self.min_ent_coef)
+
+    def _phase_c_start(self) -> Optional[int]:
+        return None if self.phase_c_start_fn is None else self.phase_c_start_fn()
+
+    def _end_step(self) -> int:
+        if self.end_step_fn is not None:
+            return int(self.end_step_fn())
+        return int(getattr(self.model, "_total_timesteps", self.num_timesteps))
+
+    def _clamp(self) -> Any:
+        """Applies the floor / ceiling; returns ``log_ent_coef`` (or ``None`` if nothing was done)."""
+        import torch
+
+        log_ent = getattr(self.model, "log_ent_coef", None)
+        if log_ent is None or self.num_timesteps < self.model.learning_starts:
+            return None
+        self._floor = float(
+            entropy_floor(
+                self.num_timesteps,
+                self._phase_c_start(),
+                self._end_step(),
+                self.min_ent_coef,
+                self.min_ent_coef_final,
+            )
+        )
+        lo = math.log(self._floor)
+        with torch.no_grad():
+            if self.max_ent_coef is None:
+                log_ent.data.clamp_(min=lo)
+            else:
+                hi = math.log(self.max_ent_coef)
+                log_ent.data.clamp_(min=min(lo, hi), max=hi)
+        return log_ent
+
+    def _on_training_start(self) -> None:
+        self._last_log = self.num_timesteps
+
+    def _on_step(self) -> bool:
+        import torch
+
+        log_ent = self._clamp()
+        if log_ent is None:
+            return True
+        if self.num_timesteps - self._last_log >= self.log_interval:
+            self._last_log = self.num_timesteps
+            self.logger.record("train/ent_coef_floor", float(self._floor))
+            if self.max_ent_coef is not None:
+                self.logger.record("train/ent_coef_ceil", float(self.max_ent_coef))
+            self.logger.record("train/ent_coef_current", float(torch.exp(log_ent.detach()).item()))
+        return True
+
+    def _on_training_end(self) -> None:
+        self._clamp()
 
 
 def warmup_det_count(n_envs: int, det_frac: float) -> int:
@@ -629,6 +809,13 @@ def main() -> None:
         help="SAC target entropy (fresh and resumed runs). Default: config training.target_entropy "
         "(on --resume only a numeric config value is applied; 'auto' keeps the checkpoint's).",
     )
+    parser.add_argument(
+        "--max-ent-coef",
+        type=float,
+        default=None,
+        help="Upper clamp of the auto entropy coefficient (EntropyFloorCallback: log_ent_coef <= log(m)). "
+        "Default: config training.max_ent_coef, else no ceiling. Must be >= min_ent_coef.",
+    )
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--no-curriculum", action="store_true")
     parser.add_argument("--no-early-stop", action="store_true")
@@ -688,6 +875,8 @@ def main() -> None:
         parser.error("--init-ent-coef must be a positive finite float")
     if args.target_entropy is not None and not math.isfinite(args.target_entropy):
         parser.error("--target-entropy must be a finite float")
+    if args.max_ent_coef is not None and not (math.isfinite(args.max_ent_coef) and args.max_ent_coef > 0.0):
+        parser.error("--max-ent-coef must be a positive finite float")
     if args.run_name and Path(args.run_name).name != args.run_name:
         parser.error("--run-name must be a directory name")
     resume_path: Optional[Path] = None
@@ -727,6 +916,13 @@ def main() -> None:
     learning_starts = int(training["learning_starts"])
     min_ent_coef = float(training.get("min_ent_coef", 0.02))
     min_ent_coef_final = float(training.get("min_ent_coef_final", 0.005))
+    max_ent_coef_raw = args.max_ent_coef if args.max_ent_coef is not None else training.get("max_ent_coef", None)
+    max_ent_coef: Optional[float] = None if max_ent_coef_raw is None else float(max_ent_coef_raw)
+    if max_ent_coef is not None:
+        if not (math.isfinite(max_ent_coef) and max_ent_coef > 0.0):
+            parser.error(f"max_ent_coef must be a positive finite float, got {max_ent_coef!r}")
+        if max_ent_coef < min_ent_coef:
+            parser.error(f"max_ent_coef ({max_ent_coef:g}) must be >= min_ent_coef ({min_ent_coef:g})")
     target_entropy_raw = training.get("target_entropy", "auto")
     target_entropy: Any = target_entropy_raw if str(target_entropy_raw) == "auto" else float(target_entropy_raw)
     if args.target_entropy is not None:
@@ -795,6 +991,9 @@ def main() -> None:
                     "init_ent_coef": None if args.init_ent_coef is None else float(args.init_ent_coef),
                     "target_entropy": target_entropy if isinstance(target_entropy, float) else str(target_entropy),
                     "target_entropy_override": args.target_entropy is not None,
+                    "min_ent_coef": min_ent_coef,
+                    "min_ent_coef_final": min_ent_coef_final,
+                    "max_ent_coef": max_ent_coef,
                     "threads": threads,
                     "curriculum_enabled": curriculum_enabled,
                     "curriculum_mode": curriculum_mode,
@@ -1053,40 +1252,14 @@ def main() -> None:
                     self.logger.record(f"stage_by_reset/{st}_lift", float(np.mean(self.by_reset_lift[st])))
             return True
 
-    class EntropyFloorCallback(BaseCallback):
-        """Keeps SAC's auto entropy coefficient above a (curriculum-aware) floor."""
-
-        def __init__(self, log_interval_steps: int = 1000) -> None:
-            super().__init__()
-            self.log_interval = max(1, int(log_interval_steps))
-            self._last_log = 0
-            self._floor = float(min_ent_coef)
-
-        def _phase_c_start(self) -> Optional[int]:
-            if gated is not None:
-                return gated.phase_c_start_step
-            if curriculum_mode == "progress":
-                p_b = float(curriculum_cfg.get("phase_b_end", 0.60))
-                return step_anchor["start"] + int(round(p_b * total_steps))
-            return None
-
-        def _on_training_start(self) -> None:
-            self._last_log = self.num_timesteps
-
-        def _on_step(self) -> bool:
-            log_ent = getattr(self.model, "log_ent_coef", None)
-            if log_ent is None or self.num_timesteps < self.model.learning_starts:
-                return True
-            self._floor = entropy_floor(
-                self.num_timesteps, self._phase_c_start(), step_anchor["end"], min_ent_coef, min_ent_coef_final
-            )
-            with torch.no_grad():
-                log_ent.data.clamp_(min=math.log(self._floor))
-            if self.num_timesteps - self._last_log >= self.log_interval:
-                self._last_log = self.num_timesteps
-                self.logger.record("train/ent_coef_floor", float(self._floor))
-                self.logger.record("train/ent_coef_current", float(torch.exp(log_ent.detach()).item()))
-            return True
+    def phase_c_start_step() -> Optional[int]:
+        """Curriculum-aware Phase C start (entropy-floor anneal start) for ``EntropyFloorCallback``."""
+        if gated is not None:
+            return gated.phase_c_start_step
+        if curriculum_mode == "progress":
+            p_b = float(curriculum_cfg.get("phase_b_end", 0.60))
+            return step_anchor["start"] + int(round(p_b * total_steps))
+        return None
 
     class ProgressCallback(BaseCallback):
         def __init__(self) -> None:
@@ -1385,7 +1558,14 @@ def main() -> None:
         callback_items.append(actor_freeze_callback)
     callback_items += [
         StageMonitorCallback(),
-        EntropyFloorCallback(log_interval_steps=int(training.get("ent_floor_log_interval", 1000))),
+        EntropyFloorCallback(
+            min_ent_coef=min_ent_coef,
+            min_ent_coef_final=min_ent_coef_final,
+            max_ent_coef=max_ent_coef,
+            phase_c_start_fn=phase_c_start_step,
+            end_step_fn=lambda: step_anchor["end"],
+            log_interval_steps=int(training.get("ent_floor_log_interval", 1000)),
+        ),
         ProgressCallback(),
         validation_callback,
         PeriodicCheckpointCallback(int(training.get("checkpoint_frequency", 50000)), checkpoints),
@@ -1412,7 +1592,8 @@ def main() -> None:
             + (f" | resume={resume_path.name} reset_num_timesteps={args.reset_num_timesteps}" if resume_path else "")
             + (f" | warmup={warmup_collected}" if warmup_collected else "")
             + (f" | actor_freeze={actor_freeze_steps}" if actor_freeze_steps else "")
-            + (f" critic_freeze_lr={critic_freeze_lr:g}" if critic_freeze_lr is not None else ""),
+            + (f" critic_freeze_lr={critic_freeze_lr:g}" if critic_freeze_lr is not None else "")
+            + (f" | max_ent_coef={max_ent_coef:g}" if max_ent_coef is not None else ""),
             flush=True,
         )
         model.learn(
@@ -1446,6 +1627,7 @@ def main() -> None:
             "resume_overrides": resume_overrides,
             "actor_freeze_steps": int(actor_freeze_steps),
             "critic_freeze_lr": critic_freeze_lr,
+            "max_ent_coef": max_ent_coef,
             "warmup_det_frac": warmup_det_frac,
             "actor_unfrozen_at": None if actor_freeze_callback is None else actor_freeze_callback.unfrozen_at,
             "curriculum_mode": curriculum_mode,

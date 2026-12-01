@@ -161,9 +161,10 @@ training:
   gamma: 0.99
   tau: 0.005
   ent_coef: auto_0.2
-  target_entropy: -5.0        # POLISH (default -3.0); applied on --resume (or --target-entropy)
+  target_entropy: -8.0        # POLISH (default -3.0); ~DAgger log_std=-2.2 squashed entropy (-7.5..-8.0); applied on --resume (or --target-entropy)
   min_ent_coef: 0.008         # POLISH (default 0.02)
   min_ent_coef_final: 0.003   # POLISH (default 0.005)
+  max_ent_coef: 0.05          # POLISH (no default key -> no ceiling): EntropyFloorCallback upper clamp (or --max-ent-coef)
   train_freq: 1
   gradient_steps: 24          # UTD = gradient_steps / n_envs = 0.5
   network_architecture: [256, 256]
