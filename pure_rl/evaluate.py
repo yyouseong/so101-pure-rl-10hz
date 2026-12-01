@@ -7,7 +7,7 @@ import csv
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -75,7 +75,7 @@ def load_policy_cpu(policy_path: Path | str, environment: PureRLPickPlace10HzEnv
             },
         )
     saved_ver = getattr(model, "environment_version", None)
-    if saved_ver is not None and saved_ver != environment.environment_version:
+    if saved_ver != environment.environment_version:
         raise ValueError(
             f"Policy environment_version={saved_ver!r} != {environment.environment_version!r}; retrain required."
         )
@@ -90,12 +90,20 @@ def evaluate_policy_on_seeds(
     mode_name: str,
     dr_config: DRConfig,
     empty_grip_disp_m: Optional[float] = None,
+    step_callback: Optional[Callable[[int, int, Optional[np.ndarray], Dict[str, Any]], None]] = None,
+    episode_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    """Run deterministic episodes on ``seeds`` (100% ``ready`` start) and return ``(summary, rows)``."""
+    """Run deterministic episodes on ``seeds`` (100% ``ready`` start) and return ``(summary, rows)``.
+
+    ``step_callback(trial_index, seed, action_or_None, info)`` is called after reset (action None)
+    and after every step (used by the MP4 recorder); ``episode_callback(row)`` after each episode.
+    """
     environment.set_dr_config(dr_config)
     rows: List[Dict[str, Any]] = []
-    for seed in seeds:
+    for trial_index, seed in enumerate(seeds):
         obs, info = environment.reset(seed=int(seed), options={"reset_stage": "ready"})
+        if step_callback is not None:
+            step_callback(trial_index, int(seed), None, info)
         prev_a: Optional[np.ndarray] = None
         sq_diffs: list[float] = []
         total_reward = 0.0
@@ -119,6 +127,8 @@ def evaluate_policy_on_seeds(
             obs, reward, terminated, truncated, info = environment.step(action)
             total_reward += float(reward)
             steps += 1
+            if step_callback is not None:
+                step_callback(trial_index, int(seed), action, info)
             ik_proj_steps += int(bool(info.get("shield_ik_projected", False)))
             mon_clamp_steps += int(bool(info.get("shield_monitor_clamped", False)))
 
@@ -169,6 +179,8 @@ def evaluate_policy_on_seeds(
                 "empty_grip_injected": bool(injected),
             }
         )
+        if episode_callback is not None:
+            episode_callback(rows[-1])
 
     n = max(1, len(rows))
     succ = [r for r in rows if r["is_success"]]
@@ -201,32 +213,88 @@ def evaluate_policy_on_seeds(
 
 
 def print_summary(summaries: Dict[str, Dict[str, Any]]) -> None:
+    """One line per mode; metrics a mode did not measure (e.g. loopback yaw) are omitted."""
+    fmt = (
+        ("success_rule_rate", lambda v: f"rule={100.0 * v:5.1f}%"),
+        ("collision_rate", lambda v: f"col={100.0 * v:4.1f}%"),
+        ("mean_margin_mm", lambda v: f"margin={v:+5.2f}mm"),
+        ("min_margin_mm", lambda v: f"(min {v:+5.2f})"),
+        ("mean_yaw_dev_deg", lambda v: f"yaw={v:4.1f}°"),
+        ("mean_max_stage", lambda v: f"stage={v:.2f}"),
+        ("lift_rate", lambda v: f"lift={100.0 * v:4.1f}%"),
+        ("mean_rms_da", lambda v: f"rms_da={v:.3f}"),
+    )
     for mode, s in summaries.items():
-        print(
-            f"{mode:14s}: success={100.0*s['success_rate']:5.1f}% ({s['successes']}/{s['episodes']}), "
-            f"rule={100.0*s['success_rule_rate']:5.1f}%, col={100.0*s['collision_rate']:4.1f}%, "
-            f"margin={s['mean_margin_mm']:+5.2f}mm (min {s['min_margin_mm']:+5.2f}), "
-            f"yaw={s['mean_yaw_dev_deg']:4.1f}°, stage={s['mean_max_stage']:.2f}, "
-            f"lift={100.0*s['lift_rate']:4.1f}%, rms_da={s['mean_rms_da']:.3f}"
-        )
+        parts = [f"success={100.0 * s['success_rate']:5.1f}% ({s['successes']}/{s['episodes']})"]
+        parts += [f(s[k]) for k, f in fmt if k in s]
+        print(f"{mode:14s}: " + ", ".join(parts))
 
 
 def write_evaluation(
-    summaries: Dict[str, Dict[str, Any]], rows: List[Dict[str, Any]], directory: Path
+    summaries: Dict[str, Dict[str, Any]],
+    rows: List[Dict[str, Any]],
+    directory: Path,
+    gates: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "evaluation_summary.json").write_text(
         json.dumps(summaries, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     if rows:
+        fieldnames: List[str] = []
+        for row in rows:
+            for key in row:
+                if key not in fieldnames:
+                    fieldnames.append(key)
         with (directory / "evaluation_episodes.csv").open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer = csv.DictWriter(stream, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(rows)
+    if gates is not None:
+        (directory / "gates.json").write_text(
+            json.dumps(gates, indent=2, ensure_ascii=False, default=str), encoding="utf-8"
+        )
 
 
-def main() -> None:
+class SubmissionRecorder:
+    """1.0x MP4 of every evaluated episode (3/4 + top view, Trial/Seed/time/Hold HUD) + summary card."""
+
+    def __init__(self, environment: PureRLPickPlace10HzEnv, path: str | Path, title: str) -> None:
+        from .visualization import EpisodeVideoWriter, SceneRenderer
+
+        self.renderer = SceneRenderer(environment)
+        self.writer = EpisodeVideoWriter(path)
+        self.title = title
+        self.rows: List[Dict[str, Any]] = []
+        self._size: Optional[Tuple[int, int]] = None
+
+    def on_step(self, trial_index: int, seed: int, action: Optional[np.ndarray], info: Dict[str, Any]) -> None:
+        from .visualization import hud_lines, submission_frame
+
+        frame = submission_frame(
+            self.renderer,
+            hud_lines(trial=trial_index + 1, seed=seed, info=info, action=action, title=self.title),
+        )
+        self._size = (frame.shape[1], frame.shape[0])
+        self.writer.write(frame)
+
+    def on_episode(self, row: Dict[str, Any]) -> None:
+        self.rows.append(row)
+
+    def close(self) -> None:
+        from .visualization import summary_card
+
+        if self._size is not None:
+            self.writer.hold(summary_card(self.rows, self._size, f"{self.title} summary"), 5.0)
+        self.writer.close()
+        self.renderer.close()
+        print(f"Saved MP4: {self.writer.path} ({self.writer.frames} frames @ {self.writer.fps:.0f} fps, 1.0x)")
+
+
+def main() -> int:
     import torch
+
+    from . import gates as G
 
     parser = argparse.ArgumentParser(description="Evaluate a Week-11-style pure-RL 10 Hz SAC policy.")
     parser.add_argument("--run", default="latest")
@@ -235,13 +303,24 @@ def main() -> None:
     parser.add_argument("--mode", choices=("clean", "std_stress", "hard_stress", "dual", "all"), default="all")
     parser.add_argument("--episodes", type=int, default=None, help="First N seeds of DEV_SEEDS")
     parser.add_argument("--official-seeds", action="store_true", help="Unlock sealed Seed 0..9 (final eval only)")
-    parser.add_argument("--gates", default=None, help="Comma-separated gates to run, e.g. 0,1,2,3")
+    parser.add_argument("--gates", default=None, help="Comma-separated gates to run, e.g. 0,1,2,3,4 (5 needs --official-seeds)")
+    parser.add_argument("--record-mp4", default=None, help="Record evaluated episodes to this MP4 (1.0x, HUD)")
     args = parser.parse_args()
 
     torch.set_num_threads(1)
     cfg = load_config()
     policy_path = resolve_policy_path(args.run, args.policy, args.model)
     run_directory = policy_path.parent if args.policy else resolve_run_directory(args.run)
+
+    gate_set: set[int] = set()
+    if args.gates:
+        gate_set = {int(g.strip()) for g in args.gates.split(",") if g.strip()}
+        if not gate_set <= {0, 1, 2, 3, 4, 5}:
+            parser.error("--gates accepts 0..5")
+        if 5 in gate_set and not args.official_seeds:
+            parser.error("Gate 5 opens the sealed Seed 0..9: add --official-seeds explicitly")
+        if args.official_seeds and gate_set - {5}:
+            parser.error("--official-seeds may only be combined with Gate 5")
 
     if args.official_seeds:
         seeds = list(OFFICIAL_SEEDS)
@@ -253,62 +332,45 @@ def main() -> None:
         assert all(s >= 100 for s in seeds), "Official Seed 0..9 require --official-seeds"
 
     environment = PureRLPickPlace10HzEnv(eval_mode=True, allow_official_seeds=bool(args.official_seeds))
+    recorder: Optional[SubmissionRecorder] = None
+    gate_results: List[Any] = []
     try:
         model = load_policy_cpu(policy_path, environment)
         summaries: Dict[str, Dict[str, Any]] = {}
         all_rows: List[Dict[str, Any]] = []
+        run_dev_gates = bool(gate_set) and not args.official_seeds
+        if args.record_mp4 and run_dev_gates:
+            # Do not even open the writer: it would otherwise leave an empty 0-frame MP4 behind.
+            print("Note: --record-mp4 is ignored for Gates 0..4 (use it with a --mode run or --official-seeds).")
+        elif args.record_mp4:
+            title = "Official Seed 0-9 (Clean)" if args.official_seeds else f"DEV seeds {seeds[0]}-{seeds[-1]}"
+            recorder = SubmissionRecorder(environment, args.record_mp4, title)
+        rec_kwargs: Dict[str, Any] = (
+            {"step_callback": recorder.on_step, "episode_callback": recorder.on_episode} if recorder else {}
+        )
 
-        if args.gates:
-            gate_set = {int(g.strip()) for g in args.gates.split(",") if g.strip()}
+        if run_dev_gates:
+            clean_summary: Optional[Dict[str, Any]] = None
             if 0 in gate_set:
-                s0, r0 = evaluate_policy_on_seeds(
-                    model=None, environment=environment, seeds=seeds, mode_name="gate0_zero", dr_config=DRConfig.clean()
-                )
-                summaries["gate0_zero"] = s0
-                all_rows.extend(r0)
+                gate_results.append(G.gate0_authenticity(environment, seeds, evaluate_policy_on_seeds))
             if 1 in gate_set:
-                obs_test, _ = environment.reset(seed=100)
-                a1, _ = model.predict(obs_test, deterministic=True)
-                a2, _ = model.predict(obs_test, deterministic=True)
-                det_diff = float(np.max(np.abs(a1 - a2)))
-                summaries["gate1_cpu"] = {
-                    "mode": "gate1_cpu",
-                    "episodes": 1,
-                    "successes": int(det_diff == 0.0),
-                    "success_rate": 1.0 if det_diff == 0.0 else 0.0,
-                    "success_rule_rate": 1.0 if det_diff == 0.0 else 0.0,
-                    "collision_rate": 0.0,
-                    "mean_margin_mm": 0.0,
-                    "min_margin_mm": 0.0,
-                    "mean_yaw_dev_deg": 0.0,
-                    "mean_max_stage": 0.0,
-                    "lift_rate": 0.0,
-                    "mean_rms_da": 0.0,
-                    "deterministic_diff": det_diff,
-                    "environment_version": environment.environment_version,
-                }
+                gate_results.append(G.gate1_portability(policy_path, environment))
             if 2 in gate_set:
-                for mname, drc in (
-                    ("clean", DRConfig.clean()),
-                    ("std_stress", DRConfig.eval_standard_stress()),
-                    ("hard_stress", DRConfig.eval_hard_stress()),
-                ):
-                    sm, rm = evaluate_policy_on_seeds(
-                        model=model, environment=environment, seeds=seeds, mode_name=mname, dr_config=drc
-                    )
-                    summaries[mname] = sm
-                    all_rows.extend(rm)
+                g2, s2, r2 = G.gate2_performance(model, environment, seeds, evaluate_policy_on_seeds)
+                gate_results.append(g2)
+                summaries.update(s2)
+                all_rows.extend(r2)
+                clean_summary = s2["clean"]
             if 3 in gate_set:
-                s3, r3 = evaluate_policy_on_seeds(
-                    model=model,
-                    environment=environment,
-                    seeds=GATE3_SEEDS,
-                    mode_name="gate3_recovery",
-                    dr_config=DRConfig.clean(),
-                    empty_grip_disp_m=0.015,
-                )
+                g3, s3, r3 = G.gate3_recovery(model, environment, evaluate_policy_on_seeds)
+                gate_results.append(g3)
                 summaries["gate3_recovery"] = s3
                 all_rows.extend(r3)
+            if 4 in gate_set:
+                g4, s4, r4 = G.gate4_loopback(model, environment, seeds, evaluate_policy_on_seeds, clean_summary)
+                gate_results.append(g4)
+                summaries.update(s4)
+                all_rows.extend(r4)
         else:
             mode_map = {
                 "clean": [("clean", DRConfig.clean())],
@@ -327,18 +389,29 @@ def main() -> None:
             chosen = [("official_clean", DRConfig.clean())] if args.official_seeds else mode_map[args.mode]
             for mname, drc in chosen:
                 sm, rm = evaluate_policy_on_seeds(
-                    model=model, environment=environment, seeds=seeds, mode_name=mname, dr_config=drc
+                    model=model, environment=environment, seeds=seeds, mode_name=mname, dr_config=drc, **rec_kwargs
                 )
                 summaries[mname] = sm
                 all_rows.extend(rm)
+            if args.official_seeds:
+                gate_results.append(G.gate5_official(summaries["official_clean"], all_rows))
 
         print(f"Policy: {policy_path}")
         print_summary(summaries)
+        G.print_gate_report(gate_results)
         out_subdir = "evaluation_official" if args.official_seeds else "evaluation_final"
-        write_evaluation(summaries, all_rows, run_directory / out_subdir)
+        write_evaluation(
+            summaries,
+            all_rows,
+            run_directory / out_subdir,
+            gates=[g.to_dict() for g in gate_results] if gate_results else None,
+        )
     finally:
+        if recorder is not None:
+            recorder.close()
         environment.close()
+    return 0 if all(g.passed is True for g in gate_results) else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
