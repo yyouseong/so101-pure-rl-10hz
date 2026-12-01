@@ -259,6 +259,9 @@ class SceneMonitor:
             "robot_floor": False,
             "robot_obstacle": False,
             "monitor_hit": False,
+            # robot <-> obstacle other than floor/monitor (reward-only split; ``robot_obstacle``
+            # keeps covering ALL robot<->obstacle contacts for the strict collision metrics).
+            "other_obstacle": False,
         }
         if n == 0:
             return out
@@ -281,6 +284,9 @@ class SceneMonitor:
             obs = np.concatenate([g1[r0_o1], g0[r1_o0]])
             out["robot_floor"] = bool(np.any(obs == self.floor_gid))
             out["monitor_hit"] = bool(np.any(obs == self.monitor_gid))
+            out["other_obstacle"] = bool(
+                np.any((obs != self.floor_gid) & (obs != self.monitor_gid))
+            )
         return out
 
     def cube_corners(self, data: mujoco.MjData) -> np.ndarray:

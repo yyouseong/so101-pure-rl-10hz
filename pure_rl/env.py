@@ -12,9 +12,9 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional, Union
 
 import gymnasium as gym
 import mujoco
@@ -35,7 +35,13 @@ from .kinematics import (
     yaw_mod_90,
 )
 from .observation import OBSERVATION_SIZE, WS_HI, WS_LO, ObservationBuilder
-from .reward import PotentialInput, RewardStepInput, compute_potential, compute_step_reward
+from .reward import (
+    PotentialInput,
+    RewardStepInput,
+    RewardWeights,
+    compute_potential,
+    compute_step_reward,
+)
 from .shield import (
     ACTION_SCALE,
     DT,
@@ -87,6 +93,27 @@ EMPTY_GRIP_MIN_TCP_DIST_M = 0.025
 RIGID_Q5_STOP_RANGE = (0.05, 0.15)
 
 RESET_STAGES = ("ready", "pre_grasp", "grasped_lifted", "above_target", "soft_drop_release")
+
+# Training-only per-reset-stage horizons (eval_mode ALWAYS uses MAX_STEPS = 300 / 30.0 s).
+# ``t_norm`` in the 66D observation stays normalized by EPISODE_TIME_LIMIT_S = 30.0 s.
+TRAIN_STAGE_MAX_STEPS_DEFAULT: dict[str, int] = {
+    "ready": 150,
+    "pre_grasp": 90,
+    "grasped_lifted": 90,
+    "above_target": 70,
+    "soft_drop_release": 50,
+}
+READY_PHASE_C_MAX_STEPS_DEFAULT = 180  # full budget for empty-grip recovery (Phase C)
+
+# ``above_target`` reverse reset (Phase 2 reliability fix)
+ABOVE_TARGET_H_BOTTOM_RANGE = (0.032, 0.058)
+ABOVE_TARGET_MIN_H_AFTER = 0.015
+ABOVE_TARGET_RESET_ATTEMPTS = 3
+
+# Grasp pocket point (reward-only geometry): p_pocket = tcp + POCKET_C * c_axis + POCKET_A * a_axis
+POCKET_C_OFFSET_M = 0.010
+POCKET_A_OFFSET_M = 0.0055
+
 IMAGE_WIDTH = 640
 IMAGE_HEIGHT = 480
 
@@ -152,6 +179,42 @@ class DRConfig:
             latency_ms_range=(0.0, 80.0 * s),
             vel_scale_range=(1.0 - 0.30 * s, 1.0),
         )
+
+    @staticmethod
+    def phase_b_std() -> "DRConfig":
+        """Full Phase B Train DR (== ``scaled_train(1.0)``)."""
+        return DRConfig.scaled_train(1.0)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Plain-dict form (lists/floats only) for clean ``SubprocVecEnv.env_method`` pickling."""
+        out: dict[str, Any] = {}
+        for k, v in asdict(self).items():
+            out[k] = list(v) if isinstance(v, tuple) else v
+        return out
+
+    @staticmethod
+    def from_any(value: Union["DRConfig", Mapping[str, Any], None]) -> "DRConfig":
+        """Accept a ``DRConfig``, a ``to_dict()`` mapping, or ``None`` (-> clean)."""
+        if value is None:
+            return DRConfig.clean()
+        if isinstance(value, DRConfig):
+            return value
+        known = {f.name for f in fields(DRConfig)}
+        unknown = [k for k in value if k not in known]
+        if unknown:
+            raise KeyError(f"Unknown DRConfig keys: {sorted(unknown)}")
+        kwargs: dict[str, Any] = {}
+        for k, v in value.items():
+            if k.endswith("_range"):
+                lo, hi = v
+                kwargs[k] = (float(lo), float(hi))
+            elif k == "enabled":
+                kwargs[k] = bool(v)
+            elif k == "rigid_q5_fixed_rad":
+                kwargs[k] = None if v is None else float(v)
+            else:
+                kwargs[k] = float(v)
+        return DRConfig(**kwargs)
 
     @staticmethod
     def phase_c_ext(
@@ -271,6 +334,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self.full_config = load_config(config_path)
         self.config = self.full_config["task"]
         self.reward_config = self.full_config["reward"]
+        self.reward_weights = RewardWeights.from_config(self.reward_config)
         self.curriculum_config = self.full_config.get("curriculum", {})
         self.environment_version = str(
             self.full_config.get("environment_version", "pure_rl_6dof_10hz_obs66_v1")
@@ -302,6 +366,16 @@ class PureRLPickPlace10HzEnv(gym.Env):
         ready = self.config["ready_pose"]
 
         self.max_steps = int(ep.get("max_steps", MAX_STEPS))
+        tsm_raw = dict(ep.get("train_stage_max_steps") or {})
+        self.ready_phase_c_max_steps = int(
+            tsm_raw.pop("ready_phase_c", READY_PHASE_C_MAX_STEPS_DEFAULT)
+        )
+        unknown_stages = [k for k in tsm_raw if k not in RESET_STAGES]
+        if unknown_stages:
+            raise KeyError(f"Unknown train_stage_max_steps keys: {unknown_stages}")
+        self.train_stage_max_steps: dict[str, int] = {
+            st: int(tsm_raw.get(st, TRAIN_STAGE_MAX_STEPS_DEFAULT[st])) for st in RESET_STAGES
+        }
         self._frame_skip = int(ctrl.get("frame_skip", FRAME_SKIP))
         self._dt = float(ctrl.get("dt_s", DT))
 
@@ -353,6 +427,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._curriculum_progress = 0.0
         self._curriculum_phase = "Eval" if self.eval_mode else "PhaseA"
         self._curriculum_dr_scale = 0.0
+        self._curriculum_level_id = -1  # gated curriculum (level, sub-step) id; -1 = legacy/none
         self._stage_probs: dict[str, float] = {k: (1.0 if k == "ready" else 0.0) for k in RESET_STAGES}
         if self.curriculum_enabled:
             self.set_curriculum_state(0.0)
@@ -383,6 +458,41 @@ class PureRLPickPlace10HzEnv(gym.Env):
             self.dr_config = dr
         return self.get_curriculum_state()
 
+    def set_curriculum_override(
+        self,
+        phase: str,
+        stage_probs: Mapping[str, float],
+        dr_cfg: Union[DRConfig, Mapping[str, Any], None] = None,
+        dr_scale: float = 0.0,
+        level_id: int = -1,
+    ) -> dict[str, Any]:
+        """Directly set reset-stage probabilities + DR (performance-gated curriculum).
+
+        All arguments are plain picklable values (``dr_cfg`` may be ``DRConfig.to_dict()``) so
+        ``SubprocVecEnv.env_method("set_curriculum_override", ...)`` works without custom classes.
+        Evaluation envs (and curriculum-disabled envs) stay at 100% ``ready`` and ignore it.
+        """
+        if self.eval_mode or not self.curriculum_enabled:
+            self._curriculum_phase = "Eval" if self.eval_mode else "Fixed"
+            self._stage_probs = {k: (1.0 if k == "ready" else 0.0) for k in RESET_STAGES}
+            return self.get_curriculum_state()
+        unknown = [k for k in stage_probs if k not in RESET_STAGES]
+        if unknown:
+            raise ValueError(f"Unknown reset stages in stage_probs: {unknown}")
+        raw = {k: float(stage_probs.get(k, 0.0)) for k in RESET_STAGES}
+        if any((not np.isfinite(v)) or v < 0.0 for v in raw.values()):
+            raise ValueError(f"stage_probs must be finite and >= 0: {raw}")
+        total = float(sum(raw.values()))
+        if total <= 0.0:
+            raise ValueError("stage_probs must have positive total mass")
+        self._stage_probs = {k: v / total for k, v in raw.items()}
+        self._curriculum_phase = str(phase)
+        self._curriculum_dr_scale = float(np.clip(dr_scale, 0.0, 1.0))
+        self._curriculum_level_id = int(level_id)
+        if not self._explicit_dr:
+            self.dr_config = DRConfig.from_any(dr_cfg)
+        return self.get_curriculum_state()
+
     def get_curriculum_state(self) -> dict[str, Any]:
         return {
             "progress": float(self._curriculum_progress),
@@ -390,11 +500,27 @@ class PureRLPickPlace10HzEnv(gym.Env):
             "ready_prob": float(self._stage_probs["ready"]),
             "dr_scale": float(self._curriculum_dr_scale),
             "stage_probs": dict(self._stage_probs),
+            "level_id": int(self._curriculum_level_id),
         }
+
+    def _is_phase_c(self) -> bool:
+        phase = str(self._curriculum_phase).lower().replace("_", "")
+        return phase == "phasec" or float(self.dr_config.empty_grip_prob) > 0.0
+
+    def compute_episode_max_steps(self, reset_stage: str) -> int:
+        """Eval: ALWAYS ``max_steps`` (300 = 30.0 s). Train: per-reset-stage horizon (<= max_steps)."""
+        if self.eval_mode:
+            return int(self.max_steps)
+        steps = int(self.train_stage_max_steps.get(reset_stage, self.max_steps))
+        if reset_stage == "ready" and self._is_phase_c():
+            steps = max(steps, int(self.ready_phase_c_max_steps))
+        return int(max(1, min(steps, self.max_steps)))
 
     # ------------------------------------------------------------------ state init
     def _init_episode_state(self) -> None:
         self._step_count = 0
+        self._episode_max_steps = int(self.max_steps)  # finalized in reset() per reset stage
+        self._episode_level_id = int(self._curriculum_level_id)
         self._spawn = (0.30, 0.0, 0.0)
         self._reset_stage = "ready"
         self._xy_bias = np.zeros(2, dtype=np.float64)
@@ -790,16 +916,27 @@ class PureRLPickPlace10HzEnv(gym.Env):
                 xy, syaw, (0.042, 0.068), (62.0, 75.0), 0.020, "grasped_lifted", 0.025
             )
         elif stage_choice == "above_target":
-            xy = TARGET_XY + self._curr_rng.uniform(-0.008, 0.008, size=2)
-            yaw_t = float(np.radians(self._curr_rng.uniform(-10.0, 10.0)))
-            q_cmd_init = self._try_reset_grasped(
-                xy, yaw_t, (0.026, 0.052), (48.0, 54.0), 0.013, "above_target", 0.020
-            )
+            for _attempt in range(ABOVE_TARGET_RESET_ATTEMPTS):
+                xy = TARGET_XY + self._curr_rng.uniform(-0.008, 0.008, size=2)
+                yaw_t = float(np.radians(self._curr_rng.uniform(-10.0, 10.0)))
+                q_cmd_init = self._try_reset_grasped(
+                    xy,
+                    yaw_t,
+                    ABOVE_TARGET_H_BOTTOM_RANGE,
+                    (48.0, 54.0),
+                    0.013,
+                    "above_target",
+                    ABOVE_TARGET_MIN_H_AFTER,
+                )
+                if q_cmd_init is not None:
+                    break
         elif stage_choice == "soft_drop_release":
             q_cmd_init = self._try_reset_soft_drop_release()
 
         if q_cmd_init is None:
             q_cmd_init = self._reset_ready(sx, sy, syaw)
+        # Horizon of the ACTUAL reset stage (after any fallback to ``ready``).
+        self._episode_max_steps = self.compute_episode_max_steps(self._reset_stage)
 
         self.data.time = 0.0
         self.cmd_state = self.shield.make_command_state(q_cmd_init)
@@ -849,6 +986,8 @@ class PureRLPickPlace10HzEnv(gym.Env):
             "spawn_yaw_rad": syaw,
             "reset_stage": self._reset_stage,
             "curriculum_phase": self._curriculum_phase,
+            "curriculum_level_id": int(self._episode_level_id),
+            "episode_max_steps": int(self._episode_max_steps),
             "phi": float(self._phi_prev),
             "stage_idx": int(self._stage_idx),
             "max_stage_reached": int(self._max_stage_reached),
@@ -889,7 +1028,13 @@ class PureRLPickPlace10HzEnv(gym.Env):
         q = self.data.qpos[self.ik.qadrs]
         pitch = float(q[1] + q[2] + q[3])
         c_axis = self.ik.closing_axis_world(float(q[0]), pitch, float(q[4]))
+        a_axis = self.ik.approach_axis_world(float(q[0]), pitch)
+        c_unit = c_axis / max(float(np.linalg.norm(c_axis)), 1e-9)
+        a_unit = a_axis / max(float(np.linalg.norm(a_axis)), 1e-9)
+        # Reward-only grasp pocket point between the jaws (zero change to the 66D observation).
+        p_pocket = tcp + POCKET_C_OFFSET_M * c_unit + POCKET_A_OFFSET_M * a_unit
         return {
+            "d_pocket": float(np.linalg.norm(p_pocket - cube)),
             "d3_eef_cube": float(np.linalg.norm(tcp - cube)),
             "dxy_eef_cube": float(np.linalg.norm(tcp[:2] - cube[:2])),
             "dxy_cube_tgt": float(np.linalg.norm(cube[:2] - TARGET_XY)),
@@ -918,6 +1063,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
             margin_mm=float(geo["margin_mm"]),
             psi_ee=float(geo["psi_ee"]),
             psi_cube=float(geo["psi_cube"]),
+            d_pocket=(None if geo.get("d_pocket") is None else float(geo["d_pocket"])),
         )
 
     def inject_cube_displacement(self, disp_m: float, rng: Optional[np.random.Generator] = None) -> bool:
@@ -966,6 +1112,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
         any_obstacle = False
         any_floor = False
         any_monitor = False
+        any_other = False  # robot <-> obstacle other than floor/monitor, tracked per substep
         step_min_clr = 999.0
         max_step = self._vel_scale * self.shield.max_vel * self._timestep
 
@@ -990,6 +1137,12 @@ class PureRLPickPlace10HzEnv(gym.Env):
             any_obstacle |= c["robot_obstacle"]
             any_floor |= c["robot_floor"]
             any_monitor |= c["monitor_hit"]
+            any_other |= bool(
+                c.get(
+                    "other_obstacle",
+                    c["robot_obstacle"] and not c["robot_floor"] and not c["monitor_hit"],
+                )
+            )
 
             if self._has_lifted and c["cube_floor"]:
                 if (
@@ -1088,8 +1241,11 @@ class PureRLPickPlace10HzEnv(gym.Env):
                 shield_vel_scale=res.shield_vel_scale,
                 action=a,
                 prev_action=prev_action,
+                any_robot_floor_in_step=bool(any_floor),
+                any_monitor_hit_in_step=bool(any_monitor),
+                any_other_obstacle_in_step=bool(any_other),
             ),
-            config=self.reward_config,
+            config=self.reward_weights,
         )
         phi_prev_val = float(self._phi_prev)
         self._lift_milestone_paid = paid
@@ -1102,7 +1258,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._reached_release |= bool(stage_idx >= 5)
 
         terminated = bool(is_success or out_of_ws)
-        truncated = bool((not terminated) and self._step_count >= self.max_steps)
+        truncated = bool((not terminated) and self._step_count >= self._episode_max_steps)
         failure_reason = "out_of_workspace" if (out_of_ws and not is_success) else ""
 
         info: dict[str, Any] = {
@@ -1111,6 +1267,8 @@ class PureRLPickPlace10HzEnv(gym.Env):
             "failure_reason": failure_reason,
             "reset_stage": self._reset_stage,
             "curriculum_phase": self._curriculum_phase,
+            "curriculum_level_id": int(self._episode_level_id),
+            "episode_max_steps": int(self._episode_max_steps),
             "has_lifted": bool(self._has_lifted),
             "lift_reset_count": int(self._lift_reset_count),
             "hold_steps": int(self._hold_steps),
@@ -1126,6 +1284,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
             "any_robot_obstacle": bool(any_obstacle),
             "any_robot_floor": bool(any_floor),
             "any_monitor_hit": bool(any_monitor),
+            "any_other_obstacle": bool(any_other),
             "episode_collision": bool(self._episode_collision),
             "episode_robot_floor": bool(self._episode_robot_floor),
             "episode_monitor_hit": bool(self._episode_monitor_hit),

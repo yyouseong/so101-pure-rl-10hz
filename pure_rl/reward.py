@@ -2,40 +2,85 @@
 
 Follows Week 11's ``(reward, terms)`` breakdown contract:
     ``abs(sum(terms.values()) - reward) < 1e-12``
-All weights are read from ``config.yaml``'s ``reward`` section (with defaults matching v1.0).
+All weights are read from ``config.yaml``'s ``reward`` section (with defaults matching
+``RewardWeights``, the Phase 2 reward version).
+
+Phase 2 changes (v2.0):
+- ``prog_gamma = 1.0``: the progress term ``prog_scale * (prog_gamma * Phi' - Phi)`` telescopes
+  exactly, so holding a state no longer "bleeds" ``(1 - gamma) * Phi`` per step (which made idling
+  in high-potential states net-negative and long carries costly). SAC's own Bellman discount stays
+  in ``training.gamma`` (0.99).
+- Collision penalties are separated: robot<->floor (light, -0.20), robot<->monitor (-1.5) and
+  robot<->other obstacle (-1.5). Legacy callers that only set ``any_robot_obstacle_in_step`` get
+  ``obstacle_collision_penalty``.
+- Stage 0 potential is pocket-centered and C^0-continuous, bounded in ``[0, 0.95] < 1.0``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from dataclasses import asdict, dataclass, fields
+from typing import Any, Mapping, Optional, Union
 
 import numpy as np
 
-REWARD_VERSION = "v1.0"
-GAMMA = 0.99
+REWARD_VERSION = "v2.0"
+GAMMA = 0.99  # SAC Bellman discount (training.gamma); NOT used by the progress term anymore.
 
-DEFAULT_REWARD_CONFIG: dict[str, float] = {
-    "gamma": 0.99,
-    "prog_scale": 4.0,
-    "lift_milestone": 2.0,
-    "lift_reset_penalty": -3.0,
-    "quality_margin_coef": 0.20,
-    "quality_margin_cap_mm": 12.5,
-    "quality_yaw_coef": 0.80,
-    "collision_penalty": -1.5,
-    "monitor_soft_mm": 25.0,
-    "monitor_soft_coef": 0.5,
-    "push_coef": 0.03,
-    "push_deadzone_mm": 0.5,
-    "shield_hard_penalty": 0.05,
-    "shield_vel_coef": 0.03,
-    "time_penalty": -0.015,
-    "smooth_diff_coef": 0.06,
-    "smooth_mag_coef": 0.01,
-    "success_bonus": 15.0,
-    "out_of_ws_penalty": -2.0,
-}
+# Keys that may still appear in older ``reward:`` config sections; accepted and mapped/ignored.
+_LEGACY_REWARD_KEYS = ("gamma", "collision_penalty")
+
+
+@dataclass(frozen=True)
+class RewardWeights:
+    """All reward weights (Phase 2 defaults; mirrored in ``config.yaml``'s ``reward`` section)."""
+
+    prog_gamma: float = 1.0
+    prog_scale: float = 3.0
+    lift_milestone: float = 3.0
+    lift_reset_penalty: float = -1.5
+    quality_margin_coef: float = 0.20
+    quality_margin_cap_mm: float = 12.5
+    quality_yaw_coef: float = 0.80
+    floor_collision_penalty: float = -0.20
+    monitor_collision_penalty: float = -1.5
+    obstacle_collision_penalty: float = -1.5
+    monitor_soft_mm: float = 25.0
+    monitor_soft_coef: float = 0.5
+    push_coef: float = 0.02
+    push_deadzone_mm: float = 2.0
+    shield_hard_penalty: float = 0.05
+    shield_vel_coef: float = 0.03
+    time_penalty: float = -0.02
+    smooth_diff_coef: float = 0.02
+    smooth_mag_coef: float = 0.003
+    success_bonus: float = 20.0
+    out_of_ws_penalty: float = -3.0
+
+    @classmethod
+    def from_config(
+        cls, config: Optional[Union["RewardWeights", Mapping[str, Any]]] = None
+    ) -> "RewardWeights":
+        """Build from a ``reward:`` mapping (missing keys -> defaults; unknown keys -> error)."""
+        if config is None:
+            return cls()
+        if isinstance(config, RewardWeights):
+            return config
+        known = {f.name for f in fields(cls)}
+        unknown = [k for k in config if k not in known and k not in _LEGACY_REWARD_KEYS]
+        if unknown:
+            raise KeyError(f"Unknown reward config keys: {sorted(unknown)}")
+        values = {k: float(v) for k, v in config.items() if k in known}
+        # Legacy single ``collision_penalty`` -> obstacle penalty (only if not given explicitly).
+        if "collision_penalty" in config and "obstacle_collision_penalty" not in config:
+            values["obstacle_collision_penalty"] = float(config["collision_penalty"])
+        return cls(**values)
+
+    def as_dict(self) -> dict[str, float]:
+        return {k: float(v) for k, v in asdict(self).items()}
+
+
+DEFAULT_REWARD_WEIGHTS = RewardWeights()
+DEFAULT_REWARD_CONFIG: dict[str, float] = DEFAULT_REWARD_WEIGHTS.as_dict()
 
 
 @dataclass
@@ -56,6 +101,9 @@ class PotentialInput:
     margin_mm: float
     psi_ee: float
     psi_cube: float
+    # Distance from the in-jaw grasp pocket point to the cube center (reward-only geometry).
+    # ``None`` -> falls back to ``d3_eef_cube`` for legacy callers.
+    d_pocket: Optional[float] = None
 
 
 @dataclass
@@ -77,6 +125,10 @@ class RewardStepInput:
     shield_vel_scale: float
     action: np.ndarray
     prev_action: np.ndarray
+    # Phase 2: separated contact categories (any substep of this 10 Hz step).
+    any_robot_floor_in_step: bool = False
+    any_monitor_hit_in_step: bool = False
+    any_other_obstacle_in_step: bool = False
 
 
 def _clip01(x: float) -> float:
@@ -84,7 +136,10 @@ def _clip01(x: float) -> float:
 
 
 def compute_potential(inp: PotentialInput) -> tuple[float, int]:
-    """Monotone stage potential Phi(s) in [0, 6]; strict Stage 5 -> 0 ``if/elif`` order."""
+    """Monotone stage potential Phi(s) in [0, 6]; strict Stage 5 -> 0 ``if/elif`` order.
+
+    Stage 0 is bounded in ``[0, 0.95]`` (strictly below Stage 1's floor of 1.0).
+    """
     if inp.has_lifted and inp.resting_inside and inp.fully_released:
         phi = (
             5.0
@@ -115,71 +170,86 @@ def compute_potential(inp: PotentialInput) -> tuple[float, int]:
     elif inp.both_jaws:
         return float(1.0 + 0.90 * _clip01(inp.h_bottom / 0.030)), 1
     else:
-        near_or_open = (inp.q_grip > 0.35) or (inp.d3_eef_cube < 0.030)
+        # Pocket-centered, C^0-continuous approach potential in [0, 0.95].
+        d_pocket = float(inp.d3_eef_cube if inp.d_pocket is None else inp.d_pocket)
+        open_frac = _clip01((inp.q_grip - 0.15) / 0.30)
+        close_frac = _clip01((0.45 - inp.q_grip) / 0.40)
+        in_pocket = _clip01((0.028 - d_pocket) / 0.020)  # 0 at >=28 mm, 1 at <=8 mm
+        grip_term = 0.10 * (1.0 - in_pocket) * open_frac + 0.25 * in_pocket * close_frac
         phi = (
-            0.55 * float(np.exp(-8.0 * inp.d3_eef_cube))
-            + 0.25 * 0.5 * (1.0 + float(np.cos(4.0 * (inp.psi_ee - inp.psi_cube))))
-            + 0.15 * float(near_or_open)
+            0.50 * float(np.exp(-10.0 * d_pocket))
+            + 0.20 * 0.5 * (1.0 + float(np.cos(4.0 * (inp.psi_ee - inp.psi_cube))))
+            + grip_term
         )
         return float(phi), 0
 
 
 def compute_step_reward(
     inp: RewardStepInput,
-    config: Optional[Mapping[str, Any]] = None,
+    config: Optional[Union[RewardWeights, Mapping[str, Any]]] = None,
 ) -> tuple[float, dict[str, float], bool]:
     """Compute step reward, additive ``terms`` dict (``sum(terms) == reward``), and paid flag."""
-    cfg = DEFAULT_REWARD_CONFIG if config is None else {**DEFAULT_REWARD_CONFIG, **config}
-    gamma = float(cfg["gamma"])
+    w = RewardWeights.from_config(config)
 
     phi_next_eff = 0.0 if inp.out_of_workspace else float(inp.phi_next)
-    r_prog = float(cfg["prog_scale"]) * (gamma * phi_next_eff - float(inp.phi_prev))
+    r_prog = float(w.prog_scale) * (float(w.prog_gamma) * phi_next_eff - float(inp.phi_prev))
 
     # Edge-triggered milestones (anti-farming)
     r_milestone = 0.0
     paid = bool(inp.lift_milestone_paid)
     if inp.has_lifted and not paid:
-        r_milestone += float(cfg["lift_milestone"])
+        r_milestone += float(w.lift_milestone)
         paid = True
     if inp.prev_has_lifted and not inp.has_lifted:
-        r_milestone += float(cfg["lift_reset_penalty"])
+        r_milestone += float(w.lift_reset_penalty)
 
     # Placement quality (success step only)
     r_quality = 0.0
     if inp.is_success:
-        r_quality = float(cfg["quality_margin_coef"]) * float(
-            np.clip(inp.margin_mm, 0.0, float(cfg["quality_margin_cap_mm"]))
-        ) + float(cfg["quality_yaw_coef"]) * float(np.cos(4.0 * inp.final_yaw))
+        r_quality = float(w.quality_margin_coef) * float(
+            np.clip(inp.margin_mm, 0.0, float(w.quality_margin_cap_mm))
+        ) + float(w.quality_yaw_coef) * float(np.cos(4.0 * inp.final_yaw))
 
-    # Safety / physics
-    r_collision = float(cfg["collision_penalty"]) if inp.any_robot_obstacle_in_step else 0.0
+    # Safety / physics: separated contact categories (legacy single flag as fallback)
+    any_floor = bool(inp.any_robot_floor_in_step)
+    any_monitor = bool(inp.any_monitor_hit_in_step)
+    any_other = bool(inp.any_other_obstacle_in_step)
+    if any_floor or any_monitor or any_other:
+        r_collision = (
+            float(w.floor_collision_penalty) * float(any_floor)
+            + float(w.monitor_collision_penalty) * float(any_monitor)
+            + float(w.obstacle_collision_penalty) * float(any_other)
+        )
+    elif inp.any_robot_obstacle_in_step:
+        r_collision = float(w.obstacle_collision_penalty)
+    else:
+        r_collision = 0.0
+
     clr = float(inp.step_min_mon_clr_mm)
-    soft_mm = float(cfg["monitor_soft_mm"])
-    r_monitor = (
-        -float(cfg["monitor_soft_coef"]) * (soft_mm - clr) / soft_mm if clr < soft_mm else 0.0
-    )
+    soft_mm = float(w.monitor_soft_mm)
+    r_monitor = -float(w.monitor_soft_coef) * (soft_mm - clr) / soft_mm if clr < soft_mm else 0.0
     r_push = 0.0
     if (not inp.has_lifted) and (not inp.both_jaws):
-        r_push = -float(cfg["push_coef"]) * max(
-            0.0, float(inp.cube_xy_disp_mm) - float(cfg["push_deadzone_mm"])
+        r_push = -float(w.push_coef) * max(
+            0.0, float(inp.cube_xy_disp_mm) - float(w.push_deadzone_mm)
         )
-    r_shield = -float(cfg["shield_hard_penalty"]) * float(bool(inp.shield_hard)) - float(
-        cfg["shield_vel_coef"]
+    r_shield = -float(w.shield_hard_penalty) * float(bool(inp.shield_hard)) - float(
+        w.shield_vel_coef
     ) * (1.0 - float(inp.shield_vel_scale))
-    r_time = float(cfg["time_penalty"])
+    r_time = float(w.time_penalty)
 
     # CAPS temporal smoothing + magnitude regularisation
     a = np.asarray(inp.action, dtype=np.float64).reshape(-1)
     a_prev = np.asarray(inp.prev_action, dtype=np.float64).reshape(-1)
-    r_smooth_diff = -float(cfg["smooth_diff_coef"]) * float(np.sum((a - a_prev) ** 2))
-    r_smooth_mag = -float(cfg["smooth_mag_coef"]) * float(np.sum(a**2))
+    r_smooth_diff = -float(w.smooth_diff_coef) * float(np.sum((a - a_prev) ** 2))
+    r_smooth_mag = -float(w.smooth_mag_coef) * float(np.sum(a**2))
 
     # Terminal
     r_term = 0.0
     if inp.is_success:
-        r_term += float(cfg["success_bonus"])
+        r_term += float(w.success_bonus)
     if inp.out_of_workspace:
-        r_term += float(cfg["out_of_ws_penalty"])
+        r_term += float(w.out_of_ws_penalty)
 
     terms: dict[str, float] = {
         "prog": float(r_prog),

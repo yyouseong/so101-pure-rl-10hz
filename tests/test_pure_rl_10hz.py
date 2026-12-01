@@ -2,22 +2,49 @@
 
 from __future__ import annotations
 
+import pickle
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
+import torch
 from gymnasium.utils.env_checker import check_env
 from stable_baselines3 import SAC
 
+from pure_rl.curriculum import GatedCurriculum, entropy_floor
 from pure_rl.env import (
     DRConfig,
     PureRLPickPlace10HzEnv,
     RESET_STAGES,
     compute_curriculum_schedule,
+    load_config,
 )
 from pure_rl.evaluate import load_policy_cpu
 from pure_rl.observation import OBSERVATION_SIZE
-from pure_rl.reward import PotentialInput, RewardStepInput, compute_potential, compute_step_reward
+from pure_rl.reward import (
+    PotentialInput,
+    RewardStepInput,
+    RewardWeights,
+    compute_potential,
+    compute_step_reward,
+)
+from pure_rl.train import resolve_gradient_steps
+
+ENV_VERSION = "pure_rl_6dof_10hz_obs66_v1"
+TERM_KEYS = [
+    "prog",
+    "milestone",
+    "quality",
+    "collision",
+    "monitor",
+    "push",
+    "shield",
+    "time",
+    "smooth_diff",
+    "smooth_mag",
+    "terminal",
+]
 
 
 def test_check_env_and_1d_obs_space() -> None:
@@ -174,13 +201,22 @@ def test_curriculum_schedule_progression() -> None:
 def test_standard_sb3_sac_save_and_cpu_load(tmp_path: Path) -> None:
     env = PureRLPickPlace10HzEnv(eval_mode=True)
     try:
+        assert env.environment_version == ENV_VERSION
+        training = load_config()["training"]
+        assert training["network_architecture"] == [256, 256] and int(training["n_critics"]) == 3
+        assert training["ent_coef"] == "auto_0.2" and float(training["target_entropy"]) == -3.0
+        assert int(training["n_envs"]) == 32 and int(training["gradient_steps"]) == 32  # UTD 1.0
+        assert float(training["gamma"]) == 0.99
+
         model = SAC(
             "MlpPolicy",
             env,
             learning_starts=10,
             batch_size=16,
             buffer_size=200,
-            policy_kwargs={"net_arch": [64, 64]},
+            policy_kwargs={"net_arch": [256, 256], "n_critics": 3},
+            ent_coef="auto_0.2",
+            target_entropy=-3.0,
             device="cpu",
             seed=42,
             verbose=0,
@@ -188,10 +224,451 @@ def test_standard_sb3_sac_save_and_cpu_load(tmp_path: Path) -> None:
         model.environment_version = env.environment_version
         save_path = tmp_path / "policy_test"
         model.save(str(save_path))
-        loaded = load_policy_cpu(tmp_path / "policy_test.zip", env)
+        zip_path = tmp_path / "policy_test.zip"
+        assert zip_path.is_file()
+
+        # Plain standard load: no custom_objects, CPU device.
+        loaded = SAC.load(str(zip_path), env=env, device="cpu", custom_objects=None)
+        assert type(loaded) is SAC
+        assert loaded.environment_version == ENV_VERSION
+        assert loaded.observation_space.shape == (OBSERVATION_SIZE,)
+        assert loaded.action_space.shape == (6,)
+        assert loaded.policy.critic.n_critics == 3
+        assert float(loaded.target_entropy) == -3.0
+        assert abs(float(torch.exp(loaded.log_ent_coef.detach()).item()) - 0.2) < 1e-6
+        loaded_v = load_policy_cpu(zip_path, env)  # version-checked deploy loader
+
         obs, _ = env.reset(seed=110)
-        a1, _ = model.predict(obs, deterministic=True)
-        a2, _ = loaded.predict(obs, deterministic=True)
-        assert a1.shape == (6,) and np.allclose(a1, a2, atol=1e-6)
+        for _ in range(5):
+            assert obs.shape == (66,) and obs.dtype == np.float32
+            a1, _ = model.predict(obs, deterministic=True)
+            a2, _ = loaded.predict(obs, deterministic=True)
+            a3, _ = loaded_v.predict(obs, deterministic=True)
+            assert a1.shape == (6,) and np.allclose(a1, a2, atol=1e-6) and np.allclose(a1, a3, atol=1e-6)
+            obs, _, term, trunc, _ = env.step(a1)
+            if term or trunc:
+                break
     finally:
         env.close()
+
+
+# =============================================================================
+# Phase 2: reward ordering / anti-farming / Stage 0 continuity / collision split
+# =============================================================================
+_W = RewardWeights()
+
+
+def _phi(**overrides: Any) -> float:
+    return _pot(**overrides)[0]
+
+
+def _pot(**overrides: Any) -> tuple[float, int]:
+    base: dict[str, Any] = dict(
+        has_lifted=False,
+        resting_inside=False,
+        fully_released=False,
+        bottom_xy_inside=False,
+        both_jaws=False,
+        hold_steps=0,
+        q_grip=0.50,
+        d3_eef_cube=0.15,
+        dxy_eef_cube=0.15,
+        dxy_cube_tgt=0.09,
+        h_bottom=0.0,
+        margin_mm=-20.0,
+        psi_ee=0.3,
+        psi_cube=0.0,
+    )
+    base.update(overrides)
+    return compute_potential(PotentialInput(**base))
+
+
+def _rsi(
+    phi_prev: float,
+    phi_next: float,
+    *,
+    prev_lifted: bool = False,
+    lifted: bool = False,
+    paid: bool = False,
+    jaws: bool = False,
+    success: bool = False,
+    oow: bool = False,
+    margin: float = 0.0,
+    legacy_obstacle: bool = False,
+    floor: bool = False,
+    monitor: bool = False,
+    other: bool = False,
+) -> RewardStepInput:
+    return RewardStepInput(
+        phi_prev=phi_prev,
+        phi_next=phi_next,
+        is_success=success,
+        out_of_workspace=oow,
+        prev_has_lifted=prev_lifted,
+        has_lifted=lifted,
+        lift_milestone_paid=paid,
+        both_jaws=jaws,
+        margin_mm=margin,
+        final_yaw=0.0,
+        any_robot_obstacle_in_step=legacy_obstacle,
+        step_min_mon_clr_mm=999.0,
+        cube_xy_disp_mm=0.0,
+        shield_hard=False,
+        shield_vel_scale=1.0,
+        action=np.zeros(6),
+        prev_action=np.zeros(6),
+        any_robot_floor_in_step=floor,
+        any_monitor_hit_in_step=monitor,
+        any_other_obstacle_in_step=other,
+    )
+
+
+def _episode_return(states: list[dict[str, Any]], phi0: float, horizon: int, gamma: float = 1.0) -> float:
+    """Roll per-step judge states through the reward (the last state is held until ``horizon``)."""
+    total, phi_prev, prev_lifted, paid = 0.0, phi0, False, False
+    for t in range(horizon):
+        s = states[min(t, len(states) - 1)]
+        rew, terms, paid = compute_step_reward(
+            _rsi(
+                phi_prev,
+                s["phi"],
+                prev_lifted=prev_lifted,
+                lifted=bool(s.get("lifted", False)),
+                paid=paid,
+                jaws=bool(s.get("jaws", False)),
+                success=bool(s.get("success", False)),
+                oow=bool(s.get("oow", False)),
+                margin=float(s.get("margin", 0.0)),
+            ),
+            _W,
+        )
+        assert list(terms) == TERM_KEYS and abs(sum(terms.values()) - rew) < 1e-12
+        total += gamma**t * rew
+        if s.get("success") or s.get("oow"):
+            break
+        phi_prev, prev_lifted = s["phi"], bool(s.get("lifted", False))
+    return total
+
+
+def test_reward_return_ordering_invariant() -> None:
+    # Config <-> dataclass defaults stay in sync; SAC's Bellman gamma is separate from prog_gamma.
+    cfg = load_config()
+    assert RewardWeights.from_config(cfg["reward"]) == _W
+    assert _W.prog_gamma == 1.0 and float(cfg["training"]["gamma"]) == 0.99
+    assert RewardWeights.from_config({"gamma": 0.99, "collision_penalty": -2.0}).obstacle_collision_penalty == -2.0
+    with pytest.raises(KeyError):
+        RewardWeights.from_config({"not_a_weight": 1.0})
+
+    phi_ready = _phi()
+    phi_approach = _phi(d3_eef_cube=0.03, psi_ee=0.0)
+    phi_grasp = _phi(both_jaws=True, h_bottom=0.005, d3_eef_cube=0.015, q_grip=0.10, psi_ee=0.0)
+    phi_lift = _phi(has_lifted=True, both_jaws=True, h_bottom=0.04, psi_ee=0.0, psi_cube=0.1)
+    phi_place = _phi(has_lifted=True, bottom_xy_inside=True, h_bottom=0.005, margin_mm=8.0, dxy_cube_tgt=0.0)
+    phi_rest = _phi(
+        has_lifted=True, resting_inside=True, bottom_xy_inside=True, q_grip=0.30, d3_eef_cube=0.04, margin_mm=8.0
+    )
+
+    def phi_hold(k: int) -> float:
+        return _phi(
+            has_lifted=True,
+            resting_inside=True,
+            fully_released=True,
+            bottom_xy_inside=True,
+            q_grip=0.40,
+            dxy_eef_cube=0.09,
+            hold_steps=k,
+            margin_mm=8.0,
+        )
+
+    assert phi_ready < phi_approach < 1.0 <= phi_grasp < 2.0 <= phi_lift < 3.0 <= phi_place < 4.0 <= phi_rest < 5.0
+    A = {"phi": phi_approach}
+    G = {"phi": phi_grasp, "jaws": True}
+    L = {"phi": phi_lift, "lifted": True, "jaws": True}
+    P = {"phi": phi_place, "lifted": True, "jaws": True}
+    R = {"phi": phi_rest, "lifted": True}
+    H = [{"phi": phi_hold(k), "lifted": True, "success": k == 21, "margin": 8.0} for k in range(1, 22)]
+    episodes = {
+        "success": [A] * 10 + [G] * 5 + [L] * 15 + [P] * 10 + [R] * 5 + H,
+        "lifted_fail": [A] * 10 + [G] * 5 + [L],  # carries the cube until the horizon
+        "grasp_no_lift": [A] * 10 + [G],
+        "approach": [A],
+        "idle": [{"phi": phi_ready}],
+        "out_of_ws": [A] * 10 + [{"phi": phi_ready, "oow": True}],
+    }
+    # Undiscounted over the training ``ready`` horizon (150) and gamma=0.99 over the eval horizon (300).
+    for horizon, gamma in ((150, 1.0), (300, 0.99)):
+        r = {k: _episode_return(v, phi_ready, horizon, gamma) for k, v in episodes.items()}
+        assert r["success"] > 2.0 * r["lifted_fail"] and r["success"] - r["lifted_fail"] > 10.0, r
+        assert r["lifted_fail"] > r["grasp_no_lift"] > r["approach"] > r["idle"] > r["out_of_ws"], r
+
+    # Anti-lift-farming: drop -> re-grasp -> re-lift is net negative (milestone pays only once).
+    phi_drop = _phi(d3_eef_cube=0.02, d_pocket=0.012, q_grip=0.10, psi_ee=0.0)
+    cycle = [
+        (phi_lift, phi_drop, True, False, False),
+        (phi_drop, phi_grasp, False, False, True),
+        (phi_grasp, phi_lift, False, True, True),
+    ]
+    cycle_sum, milestone_sum, paid = 0.0, 0.0, True
+    for p_prev, p_next, prev_l, l, jaws in cycle:
+        rew, terms, paid = compute_step_reward(
+            _rsi(p_prev, p_next, prev_lifted=prev_l, lifted=l, paid=paid, jaws=jaws), _W
+        )
+        cycle_sum += rew
+        milestone_sum += terms["milestone"]
+    assert milestone_sum == pytest.approx(_W.lift_reset_penalty)
+    hold_sum = 3 * compute_step_reward(_rsi(phi_lift, phi_lift, prev_lifted=True, lifted=True, paid=True, jaws=True), _W)[0]
+    assert cycle_sum < 0.0 and cycle_sum < hold_sum
+
+    # Stage 0: C^0-continuous in d_pocket and q_grip, bounded in [0, 0.95] < 1.0 <= Stage 1.
+    ds = np.linspace(0.0, 0.20, 401)
+    qs = np.linspace(0.0, 0.65, 131)
+    grid = np.array(
+        [[_phi(d_pocket=float(d), d3_eef_cube=0.05, q_grip=float(q), psi_ee=0.0) for q in qs] for d in ds]
+    )
+    assert grid.min() >= 0.0 and grid.max() <= 0.95 + 1e-12 and grid.max() < 1.0
+    assert float(np.max(np.abs(np.diff(grid, axis=0)))) < 0.015  # Lipschitz in d_pocket (<= 22.5 / m)
+    assert float(np.max(np.abs(np.diff(grid, axis=1)))) < 0.006  # Lipschitz in q_grip (<= 0.96 / rad)
+    eps = 1e-9
+    for d0 in (0.008, 0.028):
+        for q in (0.05, 0.30, 0.50):
+            assert abs(_phi(d_pocket=d0 - eps, q_grip=q) - _phi(d_pocket=d0 + eps, q_grip=q)) < 1e-6
+    for q0 in (0.05, 0.15, 0.45):
+        for d in (0.005, 0.018, 0.05):
+            assert abs(_phi(d_pocket=d, q_grip=q0 - eps) - _phi(d_pocket=d, q_grip=q0 + eps)) < 1e-6
+    stage1_min, s1 = _pot(both_jaws=True, h_bottom=0.0, d3_eef_cube=0.0, q_grip=0.0)
+    assert s1 == 1 and grid.max() < stage1_min == 1.0
+    assert _phi(d3_eef_cube=0.02) == _phi(d3_eef_cube=0.02, d_pocket=0.02)  # legacy fallback
+
+    # Collision split: floor (-0.20) vs monitor (-1.5) vs other obstacle (-1.5) + legacy fallback.
+    assert (_W.floor_collision_penalty, _W.monitor_collision_penalty, _W.obstacle_collision_penalty) == (
+        -0.20,
+        -1.5,
+        -1.5,
+    )
+    cases = [
+        ({}, 0.0),
+        ({"floor": True}, -0.20),
+        ({"monitor": True}, -1.5),
+        ({"other": True}, -1.5),
+        ({"floor": True, "legacy_obstacle": True}, -0.20),
+        ({"monitor": True, "legacy_obstacle": True}, -1.5),
+        ({"floor": True, "other": True, "legacy_obstacle": True}, -1.70),
+        ({"floor": True, "monitor": True, "other": True}, -3.20),
+        ({"legacy_obstacle": True}, -1.5),  # legacy callers: obstacle_collision_penalty
+    ]
+    for flags, expected in cases:
+        for cfg_arg in (None, _W, cfg["reward"]):
+            rew, terms, _ = compute_step_reward(_rsi(0.5, 0.5, **flags), cfg_arg)
+            assert list(terms) == TERM_KEYS
+            assert terms["collision"] == pytest.approx(expected, abs=1e-12), flags
+            assert abs(sum(terms.values()) - rew) < 1e-12
+
+
+# =============================================================================
+# Phase 2: training-only per-stage horizons (eval always 300 steps / 30.0 s)
+# =============================================================================
+def test_stage_dependent_train_vs_eval_horizons() -> None:
+    expected = {"ready": 150, "pre_grasp": 90, "grasped_lifted": 90, "above_target": 70, "soft_drop_release": 50}
+    train = PureRLPickPlace10HzEnv(
+        eval_mode=False, curriculum_enabled=True, seed_offset=26000, dr_config=DRConfig.clean()
+    )
+    ev = PureRLPickPlace10HzEnv(eval_mode=True)
+    try:
+        assert train.max_steps == ev.max_steps == 300
+        for st in RESET_STAGES:
+            assert train.compute_episode_max_steps(st) == expected[st]
+            assert ev.compute_episode_max_steps(st) == 300
+
+        # Train vs eval: identical 66D observations (t_norm / 30.0 s) and truncation at the stage horizon.
+        obs_t, info_t = train.reset(seed=101, options={"reset_stage": "ready"})
+        obs_e, info_e = ev.reset(seed=101, options={"reset_stage": "ready"})
+        assert info_t["reset_stage"] == info_e["reset_stage"] == "ready"
+        assert train._episode_max_steps == info_t["episode_max_steps"] == 150
+        assert ev._episode_max_steps == info_e["episode_max_steps"] == 300
+        np.testing.assert_allclose(obs_t, obs_e, rtol=0.0, atol=1e-6)
+        zero = np.zeros(6, dtype=np.float32)
+        for t in range(1, 151):
+            obs_t, rew_t, term_t, trunc_t, step_info = train.step(zero)
+            obs_e, _, term_e, trunc_e, _ = ev.step(zero)
+            np.testing.assert_allclose(obs_t, obs_e, rtol=0.0, atol=1e-6)
+            assert abs(float(obs_t[39]) - (2.0 * (0.1 * t / 30.0) - 1.0)) < 1e-5  # t_norm by 30.0 s
+            assert list(step_info["reward_terms"]) == TERM_KEYS
+            assert abs(sum(step_info["reward_terms"].values()) - rew_t) < 1e-12
+            assert "any_other_obstacle" in step_info
+            assert not term_t and not term_e and not trunc_e
+            assert trunc_t is (t == 150)
+        assert abs(float(obs_t[39])) < 1e-5  # 15.0 s of 30.0 s -> t_norm == 0
+
+        # Every reset stage: train horizon follows the ACTUAL stage (after any fallback); eval is 300.
+        for k, st in enumerate(RESET_STAGES):
+            _, info = train.reset(seed=210 + k, options={"reset_stage": st})
+            assert train._episode_max_steps == expected[info["reset_stage"]]
+            _, info = ev.reset(seed=210 + k, options={"reset_stage": st})
+            assert ev._episode_max_steps == info["episode_max_steps"] == 300
+
+        # Phase C (by phase name) -> ready expands to 180 (other stages unchanged).
+        train.set_curriculum_override("phase_c", {"ready": 1.0}, None, 1.0)
+        assert train.compute_episode_max_steps("ready") == 180
+        assert train.compute_episode_max_steps("pre_grasp") == 90
+        _, info = train.reset(seed=230, options={"reset_stage": "ready"})
+        assert train._episode_max_steps == info["episode_max_steps"] == 180
+        # Back to phase_a: 150; empty_grip_prob > 0 alone also expands ready to 180.
+        train.set_curriculum_override("phase_a", {"ready": 1.0}, None, 0.0)
+        assert train.compute_episode_max_steps("ready") == 150
+        train.set_dr_config(DRConfig.phase_c_ext())
+        assert train.compute_episode_max_steps("ready") == 180
+        _, info = train.reset(seed=231, options={"reset_stage": "ready"})
+        assert train._episode_max_steps == 180
+        # Eval with Phase C DR: still the full 300-step / 30.0 s horizon.
+        ev.set_dr_config(DRConfig.phase_c_ext())
+        _, info = ev.reset(seed=232)
+        assert ev._episode_max_steps == info["episode_max_steps"] == 300
+    finally:
+        train.close()
+        ev.close()
+
+
+# =============================================================================
+# Phase 2: performance-gated 6-level reverse curriculum + env override
+# =============================================================================
+def _feed(cur: GatedCurriculum, stage: str, n_succ: int, n_fail: int, lift_succ: bool = True, lift_fail: bool = False) -> None:
+    for _ in range(n_succ):
+        assert cur.record_episode(stage, True, lift_succ, level_id=cur.level_id)
+    for _ in range(n_fail):
+        assert cur.record_episode(stage, False, lift_fail, level_id=cur.level_id)
+
+
+def test_gated_curriculum_progression_and_override() -> None:
+    cfg = load_config()["curriculum"]
+    assert cfg["mode"] == "gated"
+
+    # ---- env override API (picklable plain values; legacy set_curriculum_state intact)
+    env = PureRLPickPlace10HzEnv(eval_mode=False, curriculum_enabled=True, seed_offset=27000)
+    ev = PureRLPickPlace10HzEnv(eval_mode=True)
+    try:
+        dr_half = DRConfig.scaled_train(0.5)
+        state = env.set_curriculum_override("phase_b", {"pre_grasp": 2.0, "ready": 2.0}, dr_half.to_dict(), 0.5, level_id=41)
+        assert state["stage_probs"]["pre_grasp"] == pytest.approx(0.5) and state["ready_prob"] == pytest.approx(0.5)
+        assert sum(state["stage_probs"].values()) == pytest.approx(1.0)
+        assert env.dr_config == dr_half and env._curriculum_phase == "phase_b" and state["level_id"] == 41
+        assert state["dr_scale"] == pytest.approx(0.5)
+        env.set_curriculum_override("phase_a", {"soft_drop_release": 1.0}, None, 0.0, level_id=0)
+        assert not env.dr_config.enabled
+        assert all(env._choose_reset_stage(None) == "soft_drop_release" for _ in range(5))
+        obs, info = env.reset(seed=300)
+        assert obs.shape == (66,) and info["reset_stage"] in ("soft_drop_release", "ready")
+        assert info["curriculum_level_id"] == 0
+        with pytest.raises(ValueError):
+            env.set_curriculum_override("phase_a", {"bogus": 1.0})
+        with pytest.raises(ValueError):
+            env.set_curriculum_override("phase_a", {"ready": 0.0})
+        assert env.set_curriculum_state(0.80)["phase"] == "PhaseC"  # legacy API still works
+        # Eval envs ignore overrides: 100% ready.
+        st_ev = ev.set_curriculum_override("phase_a", {"soft_drop_release": 1.0}, None, 0.0)
+        assert st_ev["ready_prob"] == 1.0 and ev._choose_reset_stage(None) == "ready"
+    finally:
+        env.close()
+        ev.close()
+
+    with pytest.raises(ValueError):
+        GatedCurriculum(cfg, start_level=6)
+    assert entropy_floor(100, None, 800_000, 0.02, 0.005) == pytest.approx(0.02)
+    assert entropy_floor(400_000, 400_000, 800_000, 0.02, 0.005) == pytest.approx(0.02)
+    assert entropy_floor(600_000, 400_000, 800_000, 0.02, 0.005) == pytest.approx(0.0125)
+    assert entropy_floor(900_000, 400_000, 800_000, 0.02, 0.005) == pytest.approx(0.005)
+
+    cur = GatedCurriculum(cfg, start_level=0)
+    cur.start(0)
+    ov = pickle.loads(pickle.dumps(cur.override()))  # SubprocVecEnv.env_method payload
+    assert ov == cur.override()
+    assert cur.level == 0 and ov["phase"] == "phase_a" and ov["dr_scale"] == 0.0 and not cur.dr_config().enabled
+    assert ov["stage_probs"]["soft_drop_release"] == pytest.approx(0.35)
+
+    # L0 ReleaseDrop: soft_drop_release >= .85 AND above_target >= .65 (>= 20 eps, >= 10k steps)
+    _feed(cur, "soft_drop_release", 19, 0)
+    _feed(cur, "above_target", 20, 0)
+    assert not cur.maybe_advance(50_000)  # only 19 soft_drop_release episodes
+    _feed(cur, "soft_drop_release", 1, 0)
+    _feed(cur, "above_target", 0, 12)  # 20/32 = 0.625 < 0.65
+    assert not cur.maybe_advance(50_000)
+    _feed(cur, "above_target", 2, 0)  # 22/34 = 0.647 < 0.65
+    assert not cur.maybe_advance(50_000)
+    _feed(cur, "above_target", 1, 0)  # 23/35 = 0.657 >= 0.65
+    assert not cur.maybe_advance(9_999)  # min_steps_per_level
+    assert cur.maybe_advance(10_000) and cur.level == 1 and cur.level_start_step == 10_000
+    assert all(s["n"] == 0.0 for s in cur.stage_stats().values())  # windows cleared
+    assert not cur.record_episode("above_target", True, True, level_id=0)  # stale level ignored
+
+    # L1 CarryPlace: above_target >= .75 AND grasped_lifted >= .65
+    _feed(cur, "above_target", 16, 4)
+    _feed(cur, "grasped_lifted", 12, 8)  # 0.60
+    assert not cur.maybe_advance(30_000)
+    _feed(cur, "grasped_lifted", 2, 0)  # 14/22 = 0.636
+    assert not cur.maybe_advance(30_000)
+    _feed(cur, "grasped_lifted", 1, 0)  # 15/23 = 0.652
+    assert not cur.maybe_advance(19_999)
+    assert cur.maybe_advance(20_000) and cur.level == 2
+
+    # L2 PreGraspLift: pre_grasp >= .65 OR (lift >= .75 AND pre_grasp >= .55)
+    neg = GatedCurriculum(cfg, start_level=2)
+    neg.start(0)
+    _feed(neg, "pre_grasp", 12, 8, lift_fail=False)  # succ .60, lift .60
+    assert not neg.maybe_advance(1_000_000)
+    only_succ = GatedCurriculum(cfg, start_level=2)
+    only_succ.start(0)
+    _feed(only_succ, "pre_grasp", 13, 7, lift_succ=False)  # succ .65 (clause 1)
+    assert only_succ.maybe_advance(10_000) and only_succ.level == 3
+    _feed(cur, "pre_grasp", 12, 4, lift_fail=True)
+    _feed(cur, "pre_grasp", 0, 4, lift_fail=False)  # succ .60, lift .80 (clause 2)
+    assert cur.maybe_advance(30_000) and cur.level == 3
+
+    # L3 ReadyClean: ready >= .75
+    _feed(cur, "ready", 14, 6)  # 0.70
+    assert not cur.maybe_advance(1_000_000)
+    _feed(cur, "ready", 4, 0)  # 18/24 = 0.75
+    assert cur.maybe_advance(40_000) and cur.level == 4 and cur.substep == 0
+
+    # L4 PhaseB_DR sub-steps: (>= 25k steps AND ready >= .70) OR >= 60k steps
+    ov = cur.override()
+    assert ov["phase"] == "phase_b" and ov["dr_scale"] == pytest.approx(0.25) and ov["level_id"] == 40
+    assert ov["stage_probs"]["ready"] == pytest.approx(0.75)
+    assert ov["stage_probs"]["pre_grasp"] == pytest.approx(0.25 * 0.15 / 0.30)
+    assert sum(ov["stage_probs"].values()) == pytest.approx(1.0)
+    assert cur.dr_config() == DRConfig.scaled_train(0.25)
+    _feed(cur, "ready", 14, 6)  # 0.70
+    assert not cur.maybe_advance(40_000 + 24_999)
+    assert cur.maybe_advance(65_000) and (cur.level, cur.substep) == (4, 1)
+    assert cur.dr_scale() == pytest.approx(0.50) and cur.stage_probs()["ready"] == pytest.approx(0.85)
+    assert cur.level_start_step == 40_000  # level anchor unchanged by sub-steps
+    assert not cur.maybe_advance(65_000 + 59_999)  # no episodes, below the time-out
+    assert cur.maybe_advance(125_000) and (cur.level, cur.substep) == (4, 2)  # time-out advance
+    assert cur.dr_scale() == pytest.approx(0.75) and cur.stage_probs()["ready"] == pytest.approx(0.92)
+    _feed(cur, "ready", 20, 0)
+    assert cur.maybe_advance(150_000) and (cur.level, cur.substep) == (4, 3)
+    assert cur.stage_probs()["ready"] == pytest.approx(1.0) and cur.dr_config() == DRConfig.phase_b_std()
+    _feed(cur, "ready", 20, 0)
+    assert cur.maybe_advance(175_000) and cur.level == 5
+
+    # L5 PhaseC_ExtDR: ready 1.0 + extended DR, never advances
+    ov = cur.override()
+    assert ov["phase"] == "phase_c" and ov["stage_probs"]["ready"] == 1.0 and ov["dr_scale"] == 1.0
+    assert cur.dr_config().empty_grip_prob > 0.0 and cur.phase_c_start_step == 175_000
+    _feed(cur, "ready", 40, 0)
+    assert not cur.maybe_advance(10_000_000)
+    assert [h[1:] for h in cur.history] == [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (4, 1), (4, 2), (4, 3), (5, 0)]
+
+    # --start-level 5 anchors the Phase C entropy-floor annealing at the start step.
+    c5 = GatedCurriculum(cfg, start_level=5)
+    c5.start(0)
+    assert c5.phase_c_start_step == 0 and c5.phase == "phase_c"
+
+
+def test_train_gradient_steps_and_delta_interval_triggers() -> None:
+    assert resolve_gradient_steps(None, None, 32, 32) == 32  # config (UTD 1.0)
+    assert resolve_gradient_steps(None, 4, 4, 32) == 4  # --n-envs 4 -> UTD 1.0
+    assert resolve_gradient_steps(None, 1, 1, 32) == 1  # --n-envs 1 (CPU)
+    assert resolve_gradient_steps(8, 4, 4, 32) == 8  # explicit --gradient-steps wins
+    # num_timesteps advances by n_envs per callback call: periodic triggers must be delta-based.
+    src = (Path(__file__).resolve().parents[1] / "pure_rl" / "train.py").read_text(encoding="utf-8")
+    assert "num_timesteps %" not in src and "n_calls %" not in src
+    assert "CheckpointCallback(" not in src.replace("PeriodicCheckpointCallback(", "")
