@@ -63,6 +63,7 @@ TERM_KEYS = [
     "smooth_diff",
     "smooth_mag",
     "terminal",
+    "release_touch",
 ]
 
 
@@ -130,7 +131,6 @@ def test_reward_potential_monotonicity_and_sum_invariant() -> None:
         has_lifted=False,
         resting_inside=False,
         fully_released=False,
-        bottom_xy_inside=False,
         both_jaws=False,
         hold_steps=0,
         q_grip=0.50,
@@ -138,18 +138,17 @@ def test_reward_potential_monotonicity_and_sum_invariant() -> None:
         dxy_eef_cube=0.02,
         dxy_cube_tgt=0.05,
         h_bottom=0.0,
-        margin_mm=5.0,
         psi_ee=0.0,
         psi_cube=0.0,
     )
     p0, s0 = compute_potential(PotentialInput(**base))
     p1, s1 = compute_potential(PotentialInput(**{**base, "both_jaws": True, "h_bottom": 0.01}))
     p2, s2 = compute_potential(PotentialInput(**{**base, "has_lifted": True, "h_bottom": 0.04}))
-    p3, s3 = compute_potential(PotentialInput(**{**base, "has_lifted": True, "bottom_xy_inside": True, "h_bottom": 0.02}))
+    p3, s3 = compute_potential(PotentialInput(**{**base, "has_lifted": True, "dxy_cube_tgt": 0.0, "h_bottom": 0.02}))
     p4, s4 = compute_potential(PotentialInput(**{**base, "has_lifted": True, "resting_inside": True, "q_grip": 0.15}))
     p5, s5 = compute_potential(PotentialInput(**{**base, "has_lifted": True, "resting_inside": True, "fully_released": True, "dxy_eef_cube": 0.09, "hold_steps": 21}))
     assert [s0, s1, s2, s3, s4, s5] == [0, 1, 2, 3, 4, 5]
-    assert p0 < p1 < p2 < p3 < p4 < p5 <= 6.0 + 1e-9
+    assert p0 < p1 < p2 < p3 < p4 < p5 <= 7.0 + 1e-9
 
     rew, terms, paid = compute_step_reward(
         RewardStepInput(
@@ -290,7 +289,6 @@ def _pot(**overrides: Any) -> tuple[float, int]:
         has_lifted=False,
         resting_inside=False,
         fully_released=False,
-        bottom_xy_inside=False,
         both_jaws=False,
         hold_steps=0,
         q_grip=0.50,
@@ -298,7 +296,6 @@ def _pot(**overrides: Any) -> tuple[float, int]:
         dxy_eef_cube=0.15,
         dxy_cube_tgt=0.09,
         h_bottom=0.0,
-        margin_mm=-20.0,
         psi_ee=0.3,
         psi_cube=0.0,
     )
@@ -404,9 +401,9 @@ def test_reward_return_ordering_invariant() -> None:
     phi_approach = _phi(d3_eef_cube=0.03, psi_ee=0.0)
     phi_grasp = _phi(both_jaws=True, h_bottom=0.005, d3_eef_cube=0.015, q_grip=0.10, psi_ee=0.0)
     phi_lift = _phi(has_lifted=True, both_jaws=True, h_bottom=0.04, psi_ee=0.0, psi_cube=0.1)
-    phi_place = _phi(has_lifted=True, bottom_xy_inside=True, h_bottom=0.005, margin_mm=8.0, dxy_cube_tgt=0.0)
+    phi_place = _phi(has_lifted=True, h_bottom=0.005, dxy_cube_tgt=0.0)
     phi_rest = _phi(
-        has_lifted=True, resting_inside=True, bottom_xy_inside=True, q_grip=0.30, d3_eef_cube=0.04, margin_mm=8.0
+        has_lifted=True, resting_inside=True, q_grip=0.30, d3_eef_cube=0.04
     )
 
     def phi_hold(k: int) -> float:
@@ -414,14 +411,12 @@ def test_reward_return_ordering_invariant() -> None:
             has_lifted=True,
             resting_inside=True,
             fully_released=True,
-            bottom_xy_inside=True,
             q_grip=0.40,
             dxy_eef_cube=0.09,
             hold_steps=k,
-            margin_mm=8.0,
         )
 
-    assert phi_ready < phi_approach < 1.0 <= phi_grasp < 2.0 <= phi_lift < 3.0 <= phi_place < 4.0 <= phi_rest < 5.0
+    assert phi_ready < phi_approach < 1.0 <= phi_grasp < 2.0 <= phi_lift < 3.0 < 4.0 <= phi_place < 5.0 <= phi_rest < 6.0
     A = {"phi": phi_approach}
     G = {"phi": phi_grasp, "jaws": True}
     L = {"phi": phi_lift, "lifted": True, "jaws": True}
@@ -460,15 +455,15 @@ def test_reward_return_ordering_invariant() -> None:
     hold_sum = 3 * compute_step_reward(_rsi(phi_lift, phi_lift, prev_lifted=True, lifted=True, paid=True, jaws=True), _W)[0]
     assert cycle_sum < 0.0 and cycle_sum < hold_sum
 
-    # Stage 0: C^0-continuous in d_pocket and q_grip, bounded in [0, 0.95] < 1.0 <= Stage 1.
+    # Stage 0: C^0-continuous in d_pocket and q_grip, bounded in [0, 0.90] < 1.0 <= Stage 1.
     # Grid spans the far linear-ramp cut-off at d_pocket = 0.22 m (step 0.5 mm).
     ds = np.linspace(0.0, 0.30, 601)
     qs = np.linspace(0.0, 0.65, 131)
     grid = np.array(
         [[_phi(d_pocket=float(d), d3_eef_cube=0.05, q_grip=float(q), psi_ee=0.0) for q in qs] for d in ds]
     )
-    assert grid.min() >= 0.0 and grid.max() <= 0.95 + 1e-12 and grid.max() < 1.0
-    assert grid.max() == pytest.approx(0.95)  # attained at d = 0 with closed jaws (upper bound is tight)
+    assert grid.min() >= 0.0 and grid.max() <= 0.90 + 1e-12 and grid.max() < 1.0
+    assert grid.max() == pytest.approx(0.90)  # attained at d = 0 with closed jaws (upper bound is tight)
     assert float(np.max(np.abs(np.diff(grid, axis=0)))) < 0.015  # Lipschitz in d_pocket (<= 30 / m)
     assert float(np.max(np.abs(np.diff(grid, axis=1)))) < 0.006  # Lipschitz in q_grip (<= 0.96 / rad)
 
@@ -477,16 +472,16 @@ def test_reward_return_ordering_invariant() -> None:
         return 0.25 * (1.0 - min(1.0, max(0.0, d / 0.22))) + 0.25 * float(np.exp(-12.0 * d))
 
     assert dist_term(0.0) == pytest.approx(0.50) and 0.0 < dist_term(1.0) < 1e-5
-    far_ds = np.linspace(0.028, 0.30, 545)  # in_pocket == 0: grip term == 0.10 at q_grip = 0.50
+    far_ds = np.linspace(0.040, 0.30, 521)  # in_pocket == 0: grip term == 0.05 at q_grip = 0.50
     far = np.array([_phi(d_pocket=float(d), q_grip=0.50, psi_ee=0.0) for d in far_ds])
-    np.testing.assert_allclose(far, [dist_term(float(d)) + 0.20 + 0.10 for d in far_ds], rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(far, [dist_term(float(d)) + 0.20 + 0.05 for d in far_ds], rtol=0.0, atol=1e-12)
     assert np.all(np.diff(far) < 0.0)  # strictly decreasing in d_pocket over the whole far range
     # Stronger far gradient than the former 0.50 * exp(-10 d) between 100 mm and 200 mm.
     old_drop = 0.50 * (np.exp(-1.0) - np.exp(-2.0))
     new_drop = _phi(d_pocket=0.10, psi_ee=0.0) - _phi(d_pocket=0.20, psi_ee=0.0)
     assert new_drop == pytest.approx(dist_term(0.10) - dist_term(0.20)) and new_drop > 1.25 * old_drop
     eps = 1e-9
-    for d0 in (0.008, 0.028, 0.22):
+    for d0 in (0.008, 0.040, 0.22):
         for q in (0.05, 0.30, 0.50):
             assert abs(_phi(d_pocket=d0 - eps, q_grip=q) - _phi(d_pocket=d0 + eps, q_grip=q)) < 1e-6
     for q0 in (0.05, 0.15, 0.45):
@@ -1369,20 +1364,18 @@ def test_config_polish_dr_and_resume_overrides(tmp_path: Path) -> None:
     phi_approach = _phi(d3_eef_cube=0.03, psi_ee=0.0)
     phi_grasp = _phi(both_jaws=True, h_bottom=0.005, d3_eef_cube=0.015, q_grip=0.10, psi_ee=0.0)
     phi_lift = _phi(has_lifted=True, both_jaws=True, h_bottom=0.04, psi_ee=0.0, psi_cube=0.1)
-    phi_place = _phi(has_lifted=True, bottom_xy_inside=True, h_bottom=0.005, margin_mm=8.0, dxy_cube_tgt=0.0)
+    phi_place = _phi(has_lifted=True, h_bottom=0.005, dxy_cube_tgt=0.0)
     phi_rest = _phi(
-        has_lifted=True, resting_inside=True, bottom_xy_inside=True, q_grip=0.30, d3_eef_cube=0.04, margin_mm=8.0
+        has_lifted=True, resting_inside=True, q_grip=0.30, d3_eef_cube=0.04
     )
     holds = [
         _phi(
             has_lifted=True,
             resting_inside=True,
             fully_released=True,
-            bottom_xy_inside=True,
             q_grip=0.40,
             dxy_eef_cube=0.09,
             hold_steps=k,
-            margin_mm=8.0,
         )
         for k in range(1, 22)
     ]

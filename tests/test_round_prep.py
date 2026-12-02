@@ -237,80 +237,61 @@ def test_qbc_actor_callback_moves_only_actor_after_start(tmp_path: Path) -> None
         env.close()
 
 
-def test_stage0_monotone_shaping_v21():
-    from pure_rl.reward import PotentialInput, RewardWeights, compute_potential
-
-    def phi(d, g, w):
-        inp = PotentialInput(False, False, False, False, False, 0, g, d, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0, d_pocket=d)
-        return compute_potential(inp, w)
-
-    legacy, v21 = RewardWeights(), RewardWeights(s0_monotone=1.0)
-    ds = [0.08, 0.05, 0.04, 0.03, 0.028, 0.02, 0.015, 0.01, 0.008, 0.004, 0.0]
-    # Legacy: open-gripper potential dips inside 28 mm (the hover trap); default stays legacy.
-    assert phi(0.008, 0.5, legacy)[0] < phi(0.028, 0.5, legacy)[0]
-    assert phi(0.02, 0.3, None) == phi(0.02, 0.3, legacy)
-    for g in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.65):
-        vals = [phi(d, g, v21) for d in ds]
-        assert all(s == 0 for _, s in vals)
-        assert all(b[0] > a[0] for a, b in zip(vals, vals[1:])), g  # strictly increasing as d -> 0
-        assert max(v for v, _ in vals) < 1.0
-    # Closing inside the pocket beats staying open there; closing far away does not.
-    assert phi(0.005, 0.05, v21)[0] > phi(0.005, 0.5, v21)[0]
-    assert phi(0.06, 0.05, v21)[0] < phi(0.06, 0.5, v21)[0]
-
-
-def test_split_post_lift_stages_v22():
+def test_reward_v22_stage_shape():
+    """Stage 0 is monotone in d_pocket; post-lift stages are ordered; release-touch penalty."""
     import itertools
 
     from pure_rl.reward import PotentialInput, RewardStepInput, RewardWeights, compute_potential, compute_step_reward
 
-    w = RewardWeights(s0_monotone=1.0, s_split=1.0)
-
-    def phi(**kw):
-        base = dict(has_lifted=True, resting_inside=False, fully_released=False, bottom_xy_inside=False,
-                    both_jaws=True, hold_steps=0, q_grip=0.0, d3_eef_cube=0.0, dxy_eef_cube=0.0,
-                    dxy_cube_tgt=0.10, h_bottom=0.03, margin_mm=-50.0, psi_ee=0.0, psi_cube=0.0)
+    def pot(**kw):
+        base = dict(has_lifted=False, resting_inside=False, fully_released=False, both_jaws=False, hold_steps=0,
+                    q_grip=0.5, d3_eef_cube=0.1, dxy_eef_cube=0.0, dxy_cube_tgt=0.10, h_bottom=0.0,
+                    psi_ee=0.0, psi_cube=0.0)
         base.update(kw)
-        return compute_potential(PotentialInput(**base), w)
+        return compute_potential(PotentialInput(**base))
 
+    # Stage 0: for every fixed grip the potential strictly increases as the pocket closes in (no hover
+    # trap), stays below 1.0, and closing pays only near the cube.
+    ds = [0.08, 0.05, 0.04, 0.03, 0.028, 0.02, 0.015, 0.01, 0.008, 0.004, 0.0]
+    for g in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.65):
+        vals = [pot(d_pocket=d, q_grip=g) for d in ds]
+        assert all(s == 0 for _, s in vals)
+        assert all(b[0] > a[0] for a, b in zip(vals, vals[1:])), g
+        assert max(v for v, _ in vals) < 1.0
+    assert pot(d_pocket=0.005, q_grip=0.05)[0] > pot(d_pocket=0.005, q_grip=0.5)[0]
+    assert pot(d_pocket=0.06, q_grip=0.05)[0] < pot(d_pocket=0.06, q_grip=0.5)[0]
+
+    # Post-lift: lift < carry < descend < release < retreat (each max below the next min).
     hs = [0.0, 0.02, 0.049, 0.05, 0.07, 0.09, 0.13, 0.19]
-    ds = [0.0, 0.005, 0.015, 0.016, 0.05, 0.10, 0.20, 0.30]
-    lift = [phi(h_bottom=h, dxy_cube_tgt=d)[0] for h, d in itertools.product(hs, ds) if h < 0.05 and d > 0.015]
-    carry = [phi(h_bottom=h, dxy_cube_tgt=d)[0] for h, d in itertools.product(hs, ds) if h >= 0.05 and d > 0.015]
-    descend = [phi(h_bottom=h, dxy_cube_tgt=d)[0] for h, d in itertools.product(hs, ds) if d <= 0.015]
-    release = [phi(resting_inside=True, q_grip=g, h_bottom=0.0, dxy_cube_tgt=0.0) for g in (0.0, 0.1, 0.3, 0.6)]
-    retreat = [phi(resting_inside=True, fully_released=True, dxy_eef_cube=x, hold_steps=k)[0]
+    dxys = [0.0, 0.005, 0.015, 0.016, 0.05, 0.10, 0.20, 0.30]
+    grid = {(h, d): pot(has_lifted=True, both_jaws=True, h_bottom=h, dxy_cube_tgt=d) for h, d in itertools.product(hs, dxys)}
+    lift = [p for (h, d), (p, _) in grid.items() if h < 0.05 and d > 0.015]
+    carry = [p for (h, d), (p, _) in grid.items() if h >= 0.05 and d > 0.015]
+    descend = [p for (h, d), (p, s) in grid.items() if d <= 0.015 and s == 3]
+    release = [pot(has_lifted=True, resting_inside=True, q_grip=g, dxy_cube_tgt=0.0) for g in (0.0, 0.1, 0.3, 0.6)]
+    retreat = [pot(has_lifted=True, resting_inside=True, fully_released=True, dxy_eef_cube=x, hold_steps=k)[0]
                for x in (0.0, 0.05, 0.1) for k in (0, 10, 21)]
-    # Every stage's maximum is below the next stage's minimum.
+    assert len(descend) == 3 * len(hs)
     assert max(lift) < min(carry) and max(carry) < min(descend)
-    assert max(descend) < min(p for p, _ in release) and max(p for p, _ in release) < min(retreat)
+    assert max(descend) < min(p for p, _ in release) and max(p for p, _ in release) < min(retreat) <= max(retreat) <= 7.0
     assert [s for _, s in release] == [4] * 4
-    # Carry is higher closer to the target; above the soft band it is lower.
-    assert phi(h_bottom=0.06, dxy_cube_tgt=0.05)[0] > phi(h_bottom=0.06, dxy_cube_tgt=0.15)[0]
-    assert phi(h_bottom=0.06, dxy_cube_tgt=0.10)[0] > phi(h_bottom=0.19, dxy_cube_tgt=0.10)[0]
+    # Carry: closer to the target is higher; above the soft band is lower.
+    assert pot(has_lifted=True, h_bottom=0.06, dxy_cube_tgt=0.05)[0] > pot(has_lifted=True, h_bottom=0.06, dxy_cube_tgt=0.15)[0]
+    assert pot(has_lifted=True, h_bottom=0.06, dxy_cube_tgt=0.10)[0] > pot(has_lifted=True, h_bottom=0.19, dxy_cube_tgt=0.10)[0]
     # Descend saturates at the release height (no pull toward opening at the floor).
-    assert phi(h_bottom=0.008, dxy_cube_tgt=0.0)[0] == phi(h_bottom=0.002, dxy_cube_tgt=0.0)[0]
-    assert phi(h_bottom=0.008, dxy_cube_tgt=0.0)[0] > phi(h_bottom=0.05, dxy_cube_tgt=0.0)[0]
-    # Legacy weights keep the v2.0 potential.
-    legacy = compute_potential(PotentialInput(True, False, False, False, True, 0, 0.0, 0.0, 0.0, 0.1, 0.03, -50.0, 0.0, 0.0),
-                               RewardWeights())
-    assert legacy[1] == 2 and legacy[0] < 3.0
+    assert pot(has_lifted=True, h_bottom=0.008, dxy_cube_tgt=0.0)[0] == pot(has_lifted=True, h_bottom=0.002, dxy_cube_tgt=0.0)[0]
+    assert pot(has_lifted=True, h_bottom=0.008, dxy_cube_tgt=0.0)[0] > pot(has_lifted=True, h_bottom=0.05, dxy_cube_tgt=0.0)[0]
+    # Old configs carrying the removed flags still load.
+    assert RewardWeights.from_config({"s0_monotone": 1.0, "s_split": 1.0}) == RewardWeights()
 
-    def step(**kw):
+    def terms(**kw):
         base = dict(phi_prev=6.0, phi_next=6.0, is_success=False, out_of_workspace=False, prev_has_lifted=True,
                     has_lifted=True, lift_milestone_paid=True, both_jaws=False, margin_mm=5.0, final_yaw=0.0,
                     any_robot_obstacle_in_step=False, step_min_mon_clr_mm=100.0, cube_xy_disp_mm=0.0,
                     shield_hard=False, shield_vel_scale=1.0, action=np.zeros(6), prev_action=np.zeros(6))
         base.update(kw)
-        return compute_step_reward(RewardStepInput(**base), w)[1]
+        return compute_step_reward(RewardStepInput(**base))[1]
 
-    assert step(released_once=True, robot_cube_contact_in_step=True)["release_touch"] == pytest.approx(-0.5)
-    assert step(released_once=True, cube_xy_disp_mm=4.0)["release_touch"] == pytest.approx(-0.1)
-    assert step(released_once=False, robot_cube_contact_in_step=True)["release_touch"] == 0.0
-    assert "release_touch" not in compute_step_reward(
-        RewardStepInput(**{**dict(phi_prev=0.0, phi_next=0.0, is_success=False, out_of_workspace=False,
-                                  prev_has_lifted=False, has_lifted=False, lift_milestone_paid=False, both_jaws=False,
-                                  margin_mm=0.0, final_yaw=0.0, any_robot_obstacle_in_step=False,
-                                  step_min_mon_clr_mm=100.0, cube_xy_disp_mm=0.0, shield_hard=False,
-                                  shield_vel_scale=1.0, action=np.zeros(6), prev_action=np.zeros(6))}),
-        RewardWeights())[1]
+    assert terms(released_once=True, robot_cube_contact_in_step=True)["release_touch"] == pytest.approx(-0.5)
+    assert terms(released_once=True, cube_xy_disp_mm=4.0)["release_touch"] == pytest.approx(-0.1)
+    assert terms(released_once=False, robot_cube_contact_in_step=True)["release_touch"] == 0.0

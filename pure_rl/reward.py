@@ -1,24 +1,28 @@
-"""Potential-based shaped reward for the 10 Hz pure-RL Pick-and-Place MDP (design doc §3.4).
+"""Potential-based shaped reward for the 10 Hz pure-RL Pick-and-Place MDP (reward v2.2).
 
 Follows Week 11's ``(reward, terms)`` breakdown contract:
     ``abs(sum(terms.values()) - reward) < 1e-12``
-All weights are read from ``config.yaml``'s ``reward`` section (with defaults matching
-``RewardWeights``, the Phase 2 reward version).
+All weights come from ``config.yaml``'s ``reward`` section (defaults = ``RewardWeights``).
 
-Phase 2 changes (v2.0):
-- ``prog_gamma = 1.0``: the progress term ``prog_scale * (prog_gamma * Phi' - Phi)`` telescopes
-  exactly, so holding a state no longer "bleeds" ``(1 - gamma) * Phi`` per step (which made idling
-  in high-potential states net-negative and long carries costly). SAC's own Bellman discount stays
-  in ``training.gamma`` (0.99).
-- Collision penalties are separated: robot<->floor (light, -0.20), robot<->monitor (-1.5) and
-  robot<->other obstacle (-1.5). Legacy callers that only set ``any_robot_obstacle_in_step`` get
-  ``obstacle_collision_penalty``.
-- Stage 0 potential is pocket-centered and C^0-continuous, bounded in ``[0, 0.95] < 1.0``.
-  Its distance term is multi-scale: ``0.25 * (1 - clip(d / 0.22)) + 0.25 * exp(-12 d)`` (in
-  ``[0, 0.50]``), giving a stronger far-approach gradient than the former ``0.50 * exp(-10 d)``.
+Progress term: ``prog_scale * (Phi' - Phi)`` (``prog_gamma = 1``) telescopes exactly, so the
+episode's progress reward depends only on the first and last potential (no farming by moving
+back and forth between stages). SAC's own Bellman discount is ``training.gamma``.
 
-Phase 2C exploration balance (weights only; potential, terms and collision penalties unchanged):
-``prog_scale 3.0 -> 4.0``, ``smooth_diff_coef 0.02 -> 0.005``, ``smooth_mag_coef 0.003 -> 0.001``.
+Stage potential Phi(s) in [0, 7]; every stage's maximum stays below the next stage's minimum:
+
+    0 approach  [0, 0.90]   not grasped: pocket distance, yaw alignment, open far / close near
+    1 grasp     [1, 1.90]   both jaws on the cube: cube bottom height (to 30 mm)
+    2 lift      [2, 2.80]   lifted, bottom < carry_h: height (to carry_h = 50 mm)
+    3 carry     [2.85, 3.8] bottom >= carry_h: horizontal distance to the target only
+                            (soft penalty above carry_h_hi = 90 mm)
+    4 descend   [4, 4.85]   within place_r = 15 mm of the target: horizontal + height
+                            (saturates at release_h = 8 mm: opening at <= 3 mm shoves the cube)
+    5 release   [5, 5.80]   cube resting inside the target: opening the gripper only
+    6 retreat   [6, 7.00]   fully released: moving away + hold steps (21)
+
+After the first full release, touching or shoving the cube is penalised (``release_touch``).
+The returned stage index keeps the judge/logging meaning used by env and evaluation:
+lift/carry -> 2, descend -> 3, release -> 4, retreat -> 5.
 """
 
 from __future__ import annotations
@@ -28,19 +32,18 @@ from typing import Any, Mapping, Optional, Union
 
 import numpy as np
 
-REWARD_VERSION = "v2.0"
-GAMMA = 0.99  # SAC Bellman discount (training.gamma); NOT used by the progress term anymore.
+REWARD_VERSION = "v2.2"
 
 # Keys that may still appear in older ``reward:`` config sections; accepted and mapped/ignored.
-_LEGACY_REWARD_KEYS = ("gamma", "collision_penalty")
+_LEGACY_REWARD_KEYS = ("gamma", "collision_penalty", "s0_monotone", "s_split")
 
 
 @dataclass(frozen=True)
 class RewardWeights:
-    """All reward weights (Phase 2 defaults; mirrored in ``config.yaml``'s ``reward`` section)."""
+    """All reward weights (mirrored in ``config.yaml``'s ``reward`` section)."""
 
     prog_gamma: float = 1.0
-    prog_scale: float = 4.0  # Phase 2C (was 3.0)
+    prog_scale: float = 4.0
     lift_milestone: float = 3.0
     lift_reset_penalty: float = -1.5
     quality_margin_coef: float = 0.20
@@ -56,29 +59,21 @@ class RewardWeights:
     shield_hard_penalty: float = 0.05
     shield_vel_coef: float = 0.03
     time_penalty: float = -0.02
-    smooth_diff_coef: float = 0.005  # Phase 2C (was 0.02)
-    smooth_mag_coef: float = 0.001  # Phase 2C (was 0.003)
+    smooth_diff_coef: float = 0.005
+    smooth_mag_coef: float = 0.001
     success_bonus: float = 20.0
     out_of_ws_penalty: float = -3.0
-    # v2.1 monotone Stage-0 grip shaping (0 = legacy v2.0 potential, 1 = enabled). With the legacy
-    # grip term an open gripper peaks at 28 mm and loses potential closer in (hover local optimum).
-    # v2.1: constant open bonus + close bonus that grows inside the pocket -> Phi strictly
-    # decreasing in d_pocket for every fixed grip, still bounded by 0.5 + 0.2 + 0.20 + 0.05 < 1.0.
-    s0_monotone: float = 0.0
+    # Stage 0 grip term: constant open bonus + close bonus ramping in from pocket_outer to
+    # pocket_inner, so Phi strictly decreases with d_pocket for every fixed grip.
     s0_open_bonus: float = 0.05
     s0_close_bonus: float = 0.20
     s0_pocket_outer_m: float = 0.040
     s0_pocket_inner_m: float = 0.008
-    # v2.2 split post-lift stages (0 = legacy Stage 2-5 potential, 1 = enabled):
-    #   lift (h_bottom < carry_h) -> carry (horizontal only, soft band above carry_h_hi)
-    #   -> descend (dxy_cube_tgt <= place_r: horizontal + vertical) -> release (open the gripper only)
-    #   -> retreat (move away; touching the cube after the first release is penalised).
-    # Every stage's maximum stays below the next stage's minimum (2.8 < 2.85, 3.8 < 4.0, ...).
-    s_split: float = 0.0
+    # Post-lift stages.
     carry_h_m: float = 0.050
     carry_h_hi_m: float = 0.090
     place_r_m: float = 0.015
-    release_h_m: float = 0.008  # descend potential saturates here: opening at <= 3 mm shoves the cube
+    release_h_m: float = 0.008
     release_touch_penalty: float = -0.5
     release_disp_coef: float = 0.05
 
@@ -105,10 +100,6 @@ class RewardWeights:
         return {k: float(v) for k, v in asdict(self).items()}
 
 
-DEFAULT_REWARD_WEIGHTS = RewardWeights()
-DEFAULT_REWARD_CONFIG: dict[str, float] = DEFAULT_REWARD_WEIGHTS.as_dict()
-
-
 @dataclass
 class PotentialInput:
     """Ground-truth judge/geometry state at one 10 Hz step boundary (reward-only)."""
@@ -116,7 +107,6 @@ class PotentialInput:
     has_lifted: bool
     resting_inside: bool
     fully_released: bool
-    bottom_xy_inside: bool
     both_jaws: bool
     hold_steps: int
     q_grip: float
@@ -124,37 +114,10 @@ class PotentialInput:
     dxy_eef_cube: float
     dxy_cube_tgt: float
     h_bottom: float
-    margin_mm: float
     psi_ee: float
     psi_cube: float
-    # Distance from the in-jaw grasp pocket point to the cube center (reward-only geometry).
-    # ``None`` -> falls back to ``d3_eef_cube`` for legacy callers.
+    # Distance from the in-jaw grasp pocket point to the cube center; ``None`` -> ``d3_eef_cube``.
     d_pocket: Optional[float] = None
-
-
-def _split_post_lift_potential(inp: PotentialInput, w: RewardWeights) -> tuple[float, int]:
-    """v2.2 post-lift potential (``has_lifted`` is True). Legacy stage indices are kept:
-    lift/carry -> 2, descend -> 3, release -> 4, retreat -> 5."""
-    h, dxy = float(inp.h_bottom), float(inp.dxy_cube_tgt)
-    H, H_hi, R = float(w.carry_h_m), float(w.carry_h_hi_m), float(w.place_r_m)
-    h_rel = float(w.release_h_m)
-    if inp.resting_inside and inp.fully_released:  # retreat: [6.0, 7.0]
-        phi = 6.0 + 0.40 * _clip01(inp.dxy_eef_cube / 0.090) + 0.60 * _clip01(inp.hold_steps / 21.0)
-        return float(phi), 5
-    if inp.resting_inside:  # release: open the gripper only, [5.0, 5.8]
-        return float(5.0 + 0.80 * _clip01((inp.q_grip - 0.05) / 0.20)), 4
-    if dxy <= R:  # descend: horizontal + vertical, [4.0, 4.85]
-        phi = 4.0 + 0.30 * (1.0 - _clip01(dxy / R)) + 0.55 * (1.0 - _clip01((h - h_rel) / H_hi))
-        return float(phi), 3
-    if h >= H:  # carry: horizontal distance only, soft band above H_hi, [2.85, 3.8]
-        phi = (
-            3.0
-            + 0.55 * (1.0 - _clip01(dxy / 0.20))
-            + 0.25 * float(np.exp(-10.0 * dxy))
-            - 0.15 * _clip01((h - H_hi) / 0.080)
-        )
-        return float(phi), 2
-    return float(2.0 + 0.80 * _clip01(h / H)), 2  # lift: [2.0, 2.8]
 
 
 @dataclass
@@ -176,11 +139,11 @@ class RewardStepInput:
     shield_vel_scale: float
     action: np.ndarray
     prev_action: np.ndarray
-    # Phase 2: separated contact categories (any substep of this 10 Hz step).
+    # Separated contact categories (any substep of this 10 Hz step).
     any_robot_floor_in_step: bool = False
     any_monitor_hit_in_step: bool = False
     any_other_obstacle_in_step: bool = False
-    # v2.2: the cube was fully released at least once this episode / robot-cube contact this step.
+    # The cube was fully released at least once before this step / robot-cube contact this step.
     released_once: bool = False
     robot_cube_contact_in_step: bool = False
 
@@ -192,66 +155,43 @@ def _clip01(x: float) -> float:
 def compute_potential(
     inp: PotentialInput, weights: Optional[RewardWeights] = None
 ) -> tuple[float, int]:
-    """Monotone stage potential Phi(s) in [0, 6]; strict Stage 5 -> 0 ``if/elif`` order.
-
-    Stage 0 is bounded in ``[0, 0.95]`` (strictly below Stage 1's floor of 1.0).
-    """
-    if inp.has_lifted and weights is not None and weights.s_split > 0.5:
-        return _split_post_lift_potential(inp, weights)
-    if inp.has_lifted and inp.resting_inside and inp.fully_released:
-        phi = (
-            5.0
-            + 0.40 * _clip01(inp.dxy_eef_cube / 0.090)
-            + 0.60 * _clip01(inp.hold_steps / 21.0)
-        )
-        return float(phi), 5
-    elif inp.has_lifted and inp.resting_inside:
-        open_term = 0.55 * _clip01((inp.q_grip - 0.05) / 0.20)
-        sep_term = (
-            0.35 * _clip01((inp.d3_eef_cube - 0.015) / 0.020) if inp.q_grip >= 0.20 else 0.0
-        )
-        return float(4.0 + open_term + sep_term), 4
-    elif inp.has_lifted and inp.bottom_xy_inside:
-        phi = (
-            3.0
-            + 0.70 * float(np.exp(-30.0 * max(0.0, inp.h_bottom - 0.010)))
-            + 0.20 * _clip01(inp.margin_mm / 12.5)
-        )
-        return float(phi), 3
-    elif inp.has_lifted:
-        phi = (
-            2.0
-            + 0.65 * float(np.exp(-10.0 * inp.dxy_cube_tgt))
-            + 0.25 * 0.5 * (1.0 + float(np.cos(4.0 * inp.psi_cube)))
-        )
-        return float(phi), 2
-    elif inp.both_jaws:
-        return float(1.0 + 0.90 * _clip01(inp.h_bottom / 0.030)), 1
-    else:
-        # Pocket-centered, C^0-continuous approach potential in [0, 0.95].
-        # Multi-scale distance term in [0, 0.50]: a linear ramp (zero beyond 220 mm) keeps a constant
-        # far-approach gradient (1.14 / m) where the exponential has flattened, plus a sharper
-        # exp(-12 d) near the cube. dist (0.50) + yaw (0.20) + grip (<= 0.25) <= 0.95 < 1.0.
-        d_pocket = float(inp.d3_eef_cube if inp.d_pocket is None else inp.d_pocket)
-        dist_term = 0.25 * (1.0 - _clip01(d_pocket / 0.22)) + 0.25 * float(np.exp(-12.0 * d_pocket))
-        open_frac = _clip01((inp.q_grip - 0.15) / 0.30)
-        close_frac = _clip01((0.45 - inp.q_grip) / 0.40)
-        in_pocket = _clip01((0.028 - d_pocket) / 0.020)  # 0 at >=28 mm, 1 at <=8 mm
-        if weights is not None and weights.s0_monotone > 0.5:
-            outer, inner = float(weights.s0_pocket_outer_m), float(weights.s0_pocket_inner_m)
-            in_pocket = _clip01((outer - d_pocket) / max(outer - inner, 1e-9))
-            grip_term = (
-                float(weights.s0_open_bonus) * open_frac
-                + float(weights.s0_close_bonus) * in_pocket * close_frac
+    """Stage potential Phi(s) in [0, 7] and the judge stage index (see the module docstring)."""
+    w = RewardWeights() if weights is None else weights
+    h = float(inp.h_bottom)
+    if inp.has_lifted:
+        dxy = float(inp.dxy_cube_tgt)
+        if inp.resting_inside and inp.fully_released:  # 6 retreat
+            phi = 6.0 + 0.40 * _clip01(inp.dxy_eef_cube / 0.090) + 0.60 * _clip01(inp.hold_steps / 21.0)
+            return float(phi), 5
+        if inp.resting_inside:  # 5 release: open the gripper only
+            return float(5.0 + 0.80 * _clip01((inp.q_grip - 0.05) / 0.20)), 4
+        if dxy <= w.place_r_m:  # 4 descend: horizontal + height, saturating at the release height
+            phi = (
+                4.0
+                + 0.30 * (1.0 - _clip01(dxy / w.place_r_m))
+                + 0.55 * (1.0 - _clip01((h - w.release_h_m) / w.carry_h_hi_m))
             )
-        else:
-            grip_term = 0.10 * (1.0 - in_pocket) * open_frac + 0.25 * in_pocket * close_frac
-        phi = (
-            dist_term
-            + 0.20 * 0.5 * (1.0 + float(np.cos(4.0 * (inp.psi_ee - inp.psi_cube))))
-            + grip_term
-        )
-        return float(phi), 0
+            return float(phi), 3
+        if h >= w.carry_h_m:  # 3 carry: horizontal distance only, soft band above carry_h_hi
+            phi = (
+                3.0
+                + 0.55 * (1.0 - _clip01(dxy / 0.20))
+                + 0.25 * float(np.exp(-10.0 * dxy))
+                - 0.15 * _clip01((h - w.carry_h_hi_m) / 0.080)
+            )
+            return float(phi), 2
+        return float(2.0 + 0.80 * _clip01(h / w.carry_h_m)), 2  # 2 lift
+    if inp.both_jaws:  # 1 grasp
+        return float(1.0 + 0.90 * _clip01(h / 0.030)), 1
+    # 0 approach: multi-scale pocket distance (<= 0.50) + yaw (<= 0.20) + grip (<= 0.20).
+    d = float(inp.d3_eef_cube if inp.d_pocket is None else inp.d_pocket)
+    dist_term = 0.25 * (1.0 - _clip01(d / 0.22)) + 0.25 * float(np.exp(-12.0 * d))
+    yaw_term = 0.20 * 0.5 * (1.0 + float(np.cos(4.0 * (inp.psi_ee - inp.psi_cube))))
+    open_frac = _clip01((inp.q_grip - 0.15) / 0.30)
+    close_frac = _clip01((0.45 - inp.q_grip) / 0.40)
+    in_pocket = _clip01((w.s0_pocket_outer_m - d) / (w.s0_pocket_outer_m - w.s0_pocket_inner_m))
+    grip_term = w.s0_open_bonus * open_frac + w.s0_close_bonus * in_pocket * close_frac
+    return float(dist_term + yaw_term + grip_term), 0
 
 
 def compute_step_reward(
@@ -298,11 +238,8 @@ def compute_step_reward(
     clr = float(inp.step_min_mon_clr_mm)
     soft_mm = float(w.monitor_soft_mm)
     r_monitor = -float(w.monitor_soft_coef) * (soft_mm - clr) / soft_mm if clr < soft_mm else 0.0
-    r_push = 0.0
-    if (not inp.has_lifted) and (not inp.both_jaws):
-        r_push = -float(w.push_coef) * max(
-            0.0, float(inp.cube_xy_disp_mm) - float(w.push_deadzone_mm)
-        )
+    excess_disp = max(0.0, float(inp.cube_xy_disp_mm) - float(w.push_deadzone_mm))
+    r_push = -float(w.push_coef) * excess_disp if (not inp.has_lifted and not inp.both_jaws) else 0.0
     r_shield = -float(w.shield_hard_penalty) * float(bool(inp.shield_hard)) - float(
         w.shield_vel_coef
     ) * (1.0 - float(inp.shield_vel_scale))
@@ -321,6 +258,12 @@ def compute_step_reward(
     if inp.out_of_workspace:
         r_term += float(w.out_of_ws_penalty)
 
+    # After the first full release: no touching / shoving the cube.
+    r_release = 0.0
+    if inp.released_once:
+        r_release = float(w.release_touch_penalty) * float(bool(inp.robot_cube_contact_in_step))
+        r_release -= float(w.release_disp_coef) * excess_disp
+
     terms: dict[str, float] = {
         "prog": float(r_prog),
         "milestone": float(r_milestone),
@@ -333,14 +276,7 @@ def compute_step_reward(
         "smooth_diff": float(r_smooth_diff),
         "smooth_mag": float(r_smooth_mag),
         "terminal": float(r_term),
+        "release_touch": float(r_release),
     }
-    if float(w.s_split) > 0.5:
-        r_release = 0.0
-        if inp.released_once:
-            r_release = float(w.release_touch_penalty) * float(bool(inp.robot_cube_contact_in_step))
-            r_release -= float(w.release_disp_coef) * max(
-                0.0, float(inp.cube_xy_disp_mm) - float(w.push_deadzone_mm)
-            )
-        terms["release_touch"] = float(r_release)
     total = float(sum(terms.values()))
     return total, terms, paid

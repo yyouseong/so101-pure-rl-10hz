@@ -136,9 +136,9 @@ scripts/run_round.sh gates <상위 2개 run>
 
 #### 3A-1 — 단계별 보상 설계 (v2.1 + v2.2)
 
-중간 시작 상태가 없으면 기존 보상(v2.0)에서 두 곳이 막혔다. 보상만 고쳐서 해결한다. 두 변경 모두 설정 플래그로 켜며 기본값은 꺼짐이다. 기존 설정과 결과는 그대로 재현된다.
+중간 시작 상태가 없으면 기존 보상(v2.0)에서 두 곳이 막혔다. 보상만 고쳐서 해결한다. 이 식(v2.2)이 이제 `pure_rl/reward.py`의 유일한 보상이다(플래그 없음). 이전 보상 v2.0·v2.1은 커밋 `b0cc74e`(세 버전이 플래그로 공존하던 마지막 커밋)에서 확인할 수 있다. 학습된 모델 파일과 Gate 판정은 보상 식과 무관하므로 기존 모델의 평가는 그대로다.
 
-**단계 구성** (`pure_rl/reward.py`, 들어 올린 뒤는 `reward.s_split: 1`)
+**단계 구성** (`pure_rl/reward.py`)
 
 | 단계 | 판정 조건 (위에서부터 검사) | 단계 안에서 보상이 늘어나는 방향 | potential 범위 |
 |---|---|---|---|
@@ -206,17 +206,17 @@ scripts/run_round.sh gates <상위 2개 run>
 | lift ≥ 10% | 계속 학습 |
 | lift 2–10% | 400k에서 다시 확인 |
 | 모든 seed lift < 2% | 중단 |
-- 로컬 설정은 다음과 같고, 모두 `--start-level 4`로 실행한다.
-  - 기본 보상: `outputs/teacher_ready_only.yaml`
-  - v2.1 보상: `outputs/teacher_ready_only_v21.yaml` (`reward.s0_monotone: 1` 추가)
-  - v2.2 보상: `outputs/teacher_ready_only_v22.yaml` (v2.1에 `reward.s_split: 1` 추가) 새 체크아웃에서 재현하려면 `pure_rl/config.yaml`을 복사해 L4의 `stage_probs`를 `{ready: 1.0}`, Phase B의 `ready_probs`를 `[1.0, 1.0, 1.0, 1.0]`으로 바꾼다. Phase C는 이미 `ready`만 쓴다. 실제 사용한 설정은 실행 결과와 함께 보관한다. `outputs/`는 Git에서 제외된다.
+- 설정과 실행 옵션(`--start-level 4`):
+  - `pure_rl/config_ready.yaml` 하나를 쓴다(Git 포함). `pure_rl/config.yaml`과 비교해 L4의 `stage_probs`가 `{ready: 1.0}`, Phase B의 `ready_probs`가 `[1.0, 1.0, 1.0, 1.0]`이라는 점만 다르다. Phase C는 원래 `ready`만 쓴다.
+  - L0–L3(중간 시작 레벨)은 설정에 남아 있지만 `--start-level 4`로 건너뛰므로 사용하지 않는다.
+  - 실제 사용한 설정은 각 실행 디렉터리의 `run_config.yaml`에 보관된다.
 - Clean에서 시작해 Phase B·C의 관측 오차, 물리 변화, 지연을 도입한다. 성능에 따라 Phase B 진입 시점이 달라질 수 있으므로 전환 스텝을 기록한다. **중간 리셋만의 효과**를 비교하는 별도 실험에서는 현재 코드와 동일 보상·학습 시드·스텝 예산을 사용하는 역방향 리셋 대조군을 두고, 두 군에 같은 학습 스텝에서 동일한 오차 조건을 적용한다.
 - 두 교사를 같은 DEV 시드와 기본·스트레스 조건으로 평가한다. 기존 교사의 Clean·Std `30/30`씩은 목표치로 삼고, 같은 조건으로 재학습한 교사와의 비교도 기록한다. 이후 같은 DAgger 설정으로 만든 학생을 비교한다. 본 학습과 재증류는 아직 실행하지 않았다.
 
 로컬 설정을 사용하는 본 학습 명령은 아래와 같다.
 
 ```bash
-python -m pure_rl.train --config outputs/teacher_ready_only_v22.yaml \
+python -m pure_rl.train --config pure_rl/config_ready.yaml \
   --run-name teacher_ready_only_v22_s42 --obs-mode privileged \
   --start-level 4 --steps 1000000 --n-envs 48 --device cuda --no-early-stop --seed 42
 ```
