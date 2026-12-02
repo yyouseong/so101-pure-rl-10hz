@@ -11,7 +11,7 @@ Loop (deadline-locked 20 Hz, max 30 s):
   [ready] -> 5-frame median initial observation
     1. joint states + watchdog (0.5 s)
     2. vision: retain the last visible cube pose
-    3. 66D observation with the *same* ``ObservationBuilder`` as ``PureRLPickPlace20HzEnv``
+    3. 57D observation with the *same* ``ObservationBuilder`` as ``PureRLPickPlace20HzEnv``
     4. ``model.predict(obs_66d, deterministic=True)``
     5. shared ``ActionInterface``
     6. publish the joint target to the 100 Hz driver
@@ -64,8 +64,8 @@ from .env import (
     DRConfig,
     PureRLPickPlace20HzEnv,
 )
-from .kinematics import SURFACE_Z, SceneMonitor
-from .observation import OBSERVATION_SIZE, WS_HI, WS_LO
+from .kinematics import CUBE_X, CUBE_Y, SURFACE_Z, SceneMonitor
+from .observation import ACTOR_OBS_SIZE
 from .action import DRIVER_CONTROL_HZ, DRIVER_MAX_VEL_RAD_S, ActionInterface, driver_rate_limit
 from .vision import cube_top_visible
 from .timing import CONTROL_HZ, DT
@@ -105,8 +105,8 @@ def load_policy_for_deploy(policy_path: str | Path, expected_version: str) -> An
     if saved != expected_version:
         raise ValueError(f"Policy environment_version={saved!r} != {expected_version!r}; retrain required.")
     obs_shape = tuple(model.observation_space.shape)
-    if obs_shape != (OBSERVATION_SIZE,):
-        raise ValueError(f"Policy observation shape {obs_shape} != ({OBSERVATION_SIZE},)")
+    if obs_shape != (ACTOR_OBS_SIZE,):
+        raise ValueError(f"Policy observation shape {obs_shape} != ({ACTOR_OBS_SIZE},)")
     return model
 
 
@@ -262,8 +262,8 @@ class ZeroLoopholeJudge:
         if within_time and self.hold_steps_rule >= HOLD_STEPS_REQUIRED:
             self.is_success_rule = True
         if (
-            not (WS_LO[0] <= cube[0] <= WS_HI[0])
-            or not (WS_LO[1] <= cube[1] <= WS_HI[1])
+            not (CUBE_X[0] <= cube[0] <= CUBE_X[1])
+            or not (CUBE_Y[0] <= cube[1] <= CUBE_Y[1])
             or cube[2] < SURFACE_Z - 0.01
         ):
             self.out_of_workspace = True
@@ -558,8 +558,8 @@ class PureRLRealController:
     def _is_sim(backend: Any) -> bool:
         return bool(getattr(backend, "is_simulated", False))
 
-    def _predict(self, obs66: np.ndarray) -> np.ndarray:
-        action, _ = self.policy.predict(obs66, deterministic=True)
+    def _predict(self, actor_obs: np.ndarray) -> np.ndarray:
+        action, _ = self.policy.predict(actor_obs, deterministic=True)
         return np.clip(np.asarray(action, dtype=np.float64).reshape(ACTION_DIM), -1.0, 1.0)
 
     def _publish(self, backend: Any, q: np.ndarray, *, deadline: Optional[float], is_dry: bool) -> None:
@@ -689,7 +689,7 @@ class PureRLRealController:
                     break
                 if not hist:
                     # replicate padding (identical to env.reset)
-                    snap0 = self.obs_builder.make_snap(q_meas, q_target[-1], prev_action)
+                    snap0 = self.obs_builder.make_snap(q_meas, prev_action)
                     hist = [snap0, snap0.copy()]
 
                 frame = backend.get_camera_frame()
@@ -739,28 +739,24 @@ class PureRLRealController:
                 if hold_steps >= HOLD_STEPS_REQUIRED:
                     break
 
-                # ---- 3. 66D observation (same ObservationBuilder as the env) ----
-                obs66 = self.obs_builder.build(
+                # ---- 3. 57D observation (same ObservationBuilder as the env) ----
+                actor_obs = self.obs_builder.build(
                     q_meas=q_meas,
                     q_meas_prev=q_prev,
                     tcp_meas=tcp_meas,
-                    tcp_cmd=self.ik.eef_for_joints(q_target),
-                    grip_cmd=q_target[-1],
-                    latched_xy=np.asarray(lat_xy, dtype=np.float64),
-                    latched_yaw=float(lat_yaw),
-                    is_latched=not all_visible,
+                    cube_xy=np.asarray(lat_xy, dtype=np.float64),
+                    cube_yaw=float(lat_yaw),
+                    all_visible=all_visible,
                     prev_action=prev_action,
                     elapsed_time_s=t * DT,
-                    hist_t1=hist[0],
-                    hist_t2=hist[1],
-                    is_first_step=(t == 0),
+                    history=hist,
                 )
 
                 # ---- 4. standard SB3 predict ----
-                a = self._predict(obs66)
+                a = self._predict(actor_obs)
 
                 # history push: snap(t) with a_{t-1} (env.step order)
-                snap_t = self.obs_builder.make_snap(q_meas, q_target[-1], prev_action)
+                snap_t = self.obs_builder.make_snap(q_meas, prev_action)
                 hist = [snap_t, hist[0]]
 
                 qpos = self._ref_env.data.qpos

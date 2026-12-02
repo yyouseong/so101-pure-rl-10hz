@@ -23,7 +23,7 @@ import numpy as np
 from .timing import DT
 from .env import DRConfig, PureRLPickPlace20HzEnv
 from .evaluate import load_policy_cpu, resolve_policy_path
-from .observation import OBSERVATION_SIZE
+from .observation import ACTOR_OBS_SIZE
 from .visualization import SceneRenderer, hud_lines
 
 TOP_WINDOW = "PureRL 20Hz - Top camera"
@@ -63,7 +63,7 @@ def main() -> None:
         print(f"policy={policy_path}")
     else:
         print("Policy 없이 초기 장면(ready 자세)만 확인합니다.")
-    print(f"observation={OBSERVATION_SIZE}D, action=6D Δ-pose + Δgrip, mode={args.mode}")
+    print(f"observation={ACTOR_OBS_SIZE}D, action=6D Δ-pose + Δgrip, mode={args.mode}")
 
     renderer = SceneRenderer(environment)
     seed = int(args.seed)

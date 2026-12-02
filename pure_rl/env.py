@@ -1,12 +1,12 @@
 """PureRLPickPlace20HzEnv: Week-11-aligned 20 Hz 6-DOF Pick-and-Place environment.
 
-- Single 1D observation space: ``Box(-1.0, 1.0, (66,), float32)`` (100% real-sensor only).
+- Single 1D observation space: ``Box(-1.0, 1.0, (57,), float32)`` (100% real-sensor only).
 - Action space: ``Box(-1.0, 1.0, (6,), float32)`` -> 6D delta-pose + gripper through
   ``SafetyShield`` -> 25-substep stepping in MuJoCo.
 - Zero-loophole success judge (§2.3) + Monotone potential reward (§3.4).
 - Every episode starts from the empty-gripper ``ready`` pose (the only reset stage). Training envs
   receive the gated curriculum's DR level via ``set_curriculum_override``.
-- ``obs_mode="privileged"``: 91D teacher observation (66D actor obs + 25D simulator state).
+- ``obs_mode="privileged"``: 76D teacher observation (57D actor observation + 19 simulator features).
 """
 
 from __future__ import annotations
@@ -28,6 +28,10 @@ from .vision import cube_top_visible
 from .timing import CONTROL_HZ, DT, EPISODE_TIME_LIMIT_S, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .kinematics import (
     CUBE_CENTER_Z,
+    CUBE_X,
+    CUBE_Y,
+    CUBE_X,
+    CUBE_Y,
     SPAWN_X,
     SPAWN_Y,
     SURFACE_Z,
@@ -35,15 +39,14 @@ from .kinematics import (
     SceneMonitor,
 )
 from .observation import (
+    ACTOR_OBS_SIZE,
     OBS_MODES,
-    OBSERVATION_SIZE,
     PRIVILEGED_OBS_SIZE,
-    TEACHER_ENV_VERSION,
-    WS_HI,
-    WS_LO,
     ObservationBuilder,
-    build_privileged_extra_25d,
+    expected_version_for_obs_mode,
 )
+from .pocket import find_grip_reference
+from .pocket import find_grip_reference
 from .reward import (
     PotentialInput,
     RewardStepInput,
@@ -73,10 +76,6 @@ RIGID_Q5_STOP_RANGE = (0.05, 0.15)
 
 # Every episode starts from the empty-gripper ready pose; ``reset_stage`` only accepts "ready".
 RESET_STAGES = ("ready",)
-
-# Grasp pocket point (reward-only geometry): p_pocket = tcp + POCKET_C * c_axis + POCKET_A * a_axis
-POCKET_C_OFFSET_M = 0.010
-POCKET_A_OFFSET_M = 0.0055
 
 IMAGE_WIDTH = 640
 IMAGE_HEIGHT = 480
@@ -283,7 +282,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         render_mode: Optional[str] = None,
         fixed_latency_ms: Optional[float] = None,
         fixed_vel_scale: Optional[float] = None,
-        obs_mode: str = "actor_66d",
+        obs_mode: str = "actor",
     ) -> None:
         super().__init__()
         if render_mode not in (None, "rgb_array"):
@@ -297,13 +296,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.config = self.full_config["task"]
         self.reward_config = self.full_config["reward"]
         self.reward_weights = RewardWeights.from_config(self.reward_config)
-        if self.obs_mode == "privileged":
-            # Strict version isolation: a 91D teacher can never be loaded as the 66D deploy policy.
-            self.environment_version = TEACHER_ENV_VERSION
-        else:
-            self.environment_version = str(
-                self.full_config.get("environment_version", "pure_rl_6dof_20hz_obs66_v2")
-            )
+        self.environment_version = expected_version_for_obs_mode(self.obs_mode)
 
         xml_rel = self.config.get("model_xml", "models_pick_place/pick_place_scene.xml")
         xml_path = Path(model_xml_path) if model_xml_path is not None else (PROJECT_ROOT / xml_rel)
@@ -329,6 +322,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.data = mujoco.MjData(self.model)
         self.action_interface = ActionInterface(self.model)
         self.mon = SceneMonitor(self.model)
+        self.grip_reference_offset = find_grip_reference(self.action_interface, self.mon)
+        self.grip_reference_offset = find_grip_reference(self.action_interface, self.mon)
         self.act_ids = np.array([self.model.actuator(name).id for name in JOINT_NAMES])
         self.q_ready = READY_QPOS.copy()
         self._qadr_grip = int(self.action_interface.qadr[-1])
@@ -343,12 +338,12 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._default_cube_mass = float(self.model.body_mass[self.mon.cube_bid])
         self._default_cube_inertia = self.model.body_inertia[self.mon.cube_bid].copy()
 
-        self._obs_builder = ObservationBuilder(self.action_interface, dt=self._dt)
+        self._obs_builder = ObservationBuilder(self.model, self.action_interface.ranges)
         if self.obs_mode == "privileged":
             self.observation_space = spaces.Box(-1.0, 1.0, shape=(PRIVILEGED_OBS_SIZE,), dtype=np.float32)
         else:
             self.observation_space = self._obs_builder.space
-        self._last_actor_obs_66d = np.zeros(OBSERVATION_SIZE, dtype=np.float32)
+        self._last_actor_obs = np.zeros(ACTOR_OBS_SIZE, dtype=np.float32)
         self.action_space = spaces.Box(-1.0, 1.0, shape=(ACTION_DIM,), dtype=np.float32)
 
         self._rng = np.random.default_rng([self.seed_offset, 0x5EED])
@@ -618,9 +613,9 @@ class PureRLPickPlace20HzEnv(gym.Env):
         both_jaws = bool(c["fixed"] and c["moving"])
         q_meas = self.get_q_meas()
         q_obs = self._observed_q(q_meas, both_jaws)
-        snap0 = self._obs_builder.make_snap(q_obs, self.q_target[-1], self._prev_action)
+        snap0 = self._obs_builder.make_snap(q_obs, self._prev_action)
         self._history = [snap0, snap0.copy()]  # replicate padding
-        obs = self._build_obs(q_obs, None, is_first_step=True)
+        obs = self._build_obs(q_obs, None)
         self._q_obs_last = q_obs
 
         geo = self._judge_geometry(c)
@@ -664,88 +659,62 @@ class PureRLPickPlace20HzEnv(gym.Env):
         }
         return obs, info
 
-    def _build_obs(
-        self, q_obs: np.ndarray, q_obs_prev: Optional[np.ndarray], *, is_first_step: bool
-    ) -> np.ndarray:
-        tcp_meas = self.action_interface.eef_for_joints(q_obs)
-        obs = self._obs_builder.build(
+    def _build_obs(self, q_obs: np.ndarray, q_obs_prev: Optional[np.ndarray]) -> np.ndarray:
+        return self._obs_builder.build(
             q_meas=q_obs,
             q_meas_prev=q_obs_prev,
-            tcp_meas=tcp_meas,
-            tcp_cmd=self.action_interface.eef_for_joints(self.q_target),
-            grip_cmd=self.q_target[-1],
-            latched_xy=self._latched_xy,
-            latched_yaw=self._latched_yaw,
-            is_latched=self._is_latched,
+            tcp_meas=self.action_interface.eef_for_joints(q_obs),
+            cube_xy=self._latched_xy,
+            cube_yaw=self._latched_yaw,
+            all_visible=self.all_visible,
             prev_action=self._prev_action,
             elapsed_time_s=float(self.data.time),
-            hist_t1=self._history[0],
-            hist_t2=self._history[1],
-            is_first_step=is_first_step,
+            history=self._history,
         )
-        assert obs.shape == (OBSERVATION_SIZE,)
-        return obs
 
-    # ------------------------------------------------- privileged 91D (teacher only)
-    def get_last_actor_obs_66d(self) -> np.ndarray:
-        """Copy of the last 66D real-sensor actor observation (``obs[:66]`` in privileged mode)."""
-        return self._last_actor_obs_66d.copy()
+    def get_last_actor_obs(self) -> np.ndarray:
+        """The actor observation is the exact prefix of each teacher observation."""
+        return self._last_actor_obs.copy()
 
     def _compose_obs(
         self,
-        obs_66d: np.ndarray,
+        actor_obs: np.ndarray,
         *,
         contacts: dict[str, bool],
         resting_inside: bool,
         fully_released: bool,
     ) -> np.ndarray:
-        """``actor_66d``: returns ``obs_66d`` unchanged. ``privileged``: ``[obs_66d, extra_25d]`` (91D)."""
-        self._last_actor_obs_66d = np.asarray(obs_66d, dtype=np.float32).copy()
+        self._last_actor_obs = actor_obs.copy()
         if self.obs_mode != "privileged":
-            return obs_66d
-        extra = self._privileged_extra_25d(contacts, resting_inside, fully_released)
-        obs = np.concatenate([self._last_actor_obs_66d, extra]).astype(np.float32)
-        assert obs.shape == (PRIVILEGED_OBS_SIZE,)
-        return obs
-
-    def _privileged_extra_25d(
-        self, contacts: dict[str, bool], resting_inside: bool, fully_released: bool
-    ) -> np.ndarray:
-        cube = self._cube_pos()
-        cube_vel = self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3].copy()
-        return build_privileged_extra_25d(
-            cube_pos=cube,
-            cube_vel=cube_vel,
-            psi_cube=float(self.mon.cube_yaw(self.data)),
-            p_pocket=self._pocket_point(),
-            h_bottom=float(self.mon.cube_bottom_above_surface(self.data)),
-            margin_mm=float(self.mon.target_margin_mm(self.data)),
-            contact_fixed_jaw=bool(contacts.get("fixed", False)),
-            contact_moving_jaw=bool(contacts.get("moving", False)),
-            contact_cube_floor=bool(contacts.get("cube_floor", False)),
-            contact_robot_floor=bool(contacts.get("robot_floor", False)),
-            has_lifted=bool(self._has_lifted),
-            resting_inside=bool(resting_inside),
-            fully_released=bool(fully_released),
-            hold_steps=int(self._hold_steps),
-            friction_scale=float(self._friction_scale),
-            latency_ms=float(self._latency_ms),
+            return actor_obs
+        extra = self._obs_builder.privileged_extra(
+            cube_pos=self._cube_pos(),
+            cube_vel=self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3],
+            cube_yaw=self.mon.cube_yaw(self.data),
+            pocket=self._pocket_point(),
+            h_bottom=self.mon.cube_bottom_above_surface(self.data),
+            fixed_jaw=contacts["fixed"],
+            moving_jaw=contacts["moving"],
+            lifted=self._has_lifted,
+            resting_inside=resting_inside,
+            released=fully_released,
+            all_visible=self.all_visible,
+            hold_steps=self._hold_steps,
         )
+        return np.concatenate([actor_obs, extra])
 
     def _pocket_point(self) -> np.ndarray:
-        """Grasp pocket point between the jaws (reward geometry / privileged teacher state only)."""
-        tcp = self._tcp_gt()
-        rotation = self.data.site_xmat[self.action_interface.sid_eef].reshape(3, 3)
-        a_unit, _, c_unit = rotation.T
-        return tcp + POCKET_C_OFFSET_M * c_unit + POCKET_A_OFFSET_M * a_unit
+        site = self.action_interface.sid_eef
+        rotation = self.data.site_xmat[site].reshape(3, 3)
+        return self.data.site_xpos[site] + rotation @ self.grip_reference_offset
 
     def _judge_geometry(self, c_end: dict[str, bool]) -> dict[str, Any]:
         tcp = self._tcp_gt()
         cube = self._cube_pos()
         rotation = self.data.site_xmat[self.action_interface.sid_eef].reshape(3, 3)
-        a_unit, _, c_unit = rotation.T
-        # Reward-only grasp pocket point between the jaws (zero change to the 66D observation).
-        p_pocket = tcp + POCKET_C_OFFSET_M * c_unit + POCKET_A_OFFSET_M * a_unit
+        c_unit = rotation[:, 2]
+        # Reward-only grasp pocket point between the jaws (zero change to the 57D observation).
+        p_pocket = self._pocket_point()
         return {
             "d_pocket": float(np.linalg.norm(p_pocket - cube)),
             "d3_eef_cube": float(np.linalg.norm(tcp - cube)),
@@ -807,7 +776,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             raise ValueError("action contains NaN or infinity")
         a = np.clip(a, -1.0, 1.0)
 
-        snap_t = self._obs_builder.make_snap(self._q_obs_last, self.q_target[-1], self._prev_action)
+        snap_t = self._obs_builder.make_snap(self._q_obs_last, self._prev_action)
         self._history = [snap_t, self._history[0]]
         q_obs_prev = self._q_obs_last.copy()
         prev_action = self._prev_action.copy()
@@ -921,8 +890,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
         is_success_rule = bool(self._hold_steps_rule >= HOLD_STEPS_REQUIRED and within_time)
 
         out_of_ws = bool(
-            not (WS_LO[0] <= cube[0] <= WS_HI[0])
-            or not (WS_LO[1] <= cube[1] <= WS_HI[1])
+            not (CUBE_X[0] <= cube[0] <= CUBE_X[1])
+            or not (CUBE_Y[0] <= cube[1] <= CUBE_Y[1])
             or cube[2] < SURFACE_Z - 0.01
         )
 
@@ -931,7 +900,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         q_meas = self.get_q_meas()
         q_obs = self._observed_q(q_meas, both_jaws)
         self._prev_action = a.copy()
-        obs = self._build_obs(q_obs, q_obs_prev, is_first_step=False)
+        obs = self._build_obs(q_obs, q_obs_prev)
         self._q_obs_last = q_obs
         obs = self._compose_obs(
             obs, contacts=c_end, resting_inside=resting_inside, fully_released=fully_released

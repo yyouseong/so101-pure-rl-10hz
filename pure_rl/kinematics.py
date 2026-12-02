@@ -5,13 +5,15 @@ from __future__ import annotations
 import mujoco
 import numpy as np
 
-SURFACE_Z = -0.0048495945
-CUBE_HALF = 0.0125
+SURFACE_Z = -0.0048495945  # physicai_arm.xml floor centre z + floor half-height
+CUBE_HALF = 0.0125  # TERM_PROJECT.pdf and pick_place_scene.xml object_cube_geom
 CUBE_CENTER_Z = SURFACE_Z + CUBE_HALF + 0.0005
-TARGET_XY = np.array([0.390, 0.000], dtype=np.float64)
+TARGET_XY = np.array([0.390, 0.000], dtype=np.float64)  # TERM_PROJECT.pdf
 TARGET_HALF = 0.025  # 50 x 50 mm Advanced target square
-SPAWN_X = (0.270, 0.330)
-SPAWN_Y = (-0.060, 0.060)
+SPAWN_X = (0.270, 0.330)  # TERM_PROJECT.pdf
+SPAWN_Y = (-0.060, 0.060)  # TERM_PROJECT.pdf
+CUBE_X = (0.14, 0.41)  # week11 config.yaml task.workspace.cube_x
+CUBE_Y = (-0.13, 0.13)  # week11 config.yaml task.workspace.cube_y
 
 def yaw_mod_90(yaw_rad: float) -> float:
     """Fold cube yaw into [-pi/4, +pi/4] ([-45, +45] deg) via 4-fold symmetry."""

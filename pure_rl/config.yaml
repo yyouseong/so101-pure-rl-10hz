@@ -1,5 +1,3 @@
-environment_version: pure_rl_6dof_20hz_obs66_v2
-
 task:
   model_xml: models_pick_place/pick_place_scene.xml
   surface_z_m: -0.0048495945

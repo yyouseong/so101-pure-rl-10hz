@@ -8,7 +8,7 @@ from gymnasium.utils.env_checker import check_env
 from .action import ACTION_SCALE_XYZ_M
 from .timing import MAX_STEPS
 from .env import RESET_STAGES, PureRLPickPlace20HzEnv
-from .observation import OBSERVATION_SIZE
+from .observation import ACTOR_OBS_SIZE
 from .reward import REWARD_VERSION
 
 
@@ -23,7 +23,7 @@ def main() -> None:
         print("reward version:", REWARD_VERSION, "| weights:", environment.reward_weights.as_dict())
         print("episode horizon:", environment.max_steps)
         assert environment._episode_max_steps == MAX_STEPS
-        assert obs.shape == (OBSERVATION_SIZE,) and obs.dtype == np.float32
+        assert obs.shape == (ACTOR_OBS_SIZE,) and obs.dtype == np.float32
         assert np.all(np.isfinite(obs))
         print("spawn_xy:", np.round(info["spawn_xy"], 4), "yaw_rad:", round(info["spawn_yaw_rad"], 4))
         print("initial tcp_cmd:", np.round(environment._tcp_gt(), 6))

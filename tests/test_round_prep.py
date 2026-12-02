@@ -15,7 +15,7 @@ from stable_baselines3 import SAC
 from pure_rl.distill import DAggerDataset, dagger_selection_score, train_student_actor
 from pure_rl.env import PureRLPickPlace20HzEnv
 from pure_rl.evaluate import FAILURE_CATEGORIES, classify_failure, write_evaluation
-from pure_rl.observation import PRIVILEGED_OBS_SIZE
+from pure_rl.observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE
 from pure_rl.train import _compute_validation_score
 
 
@@ -112,7 +112,7 @@ def test_train_student_actor_weighted_and_smooth() -> None:
 
         def jump(m: SAC) -> float:
             with torch.no_grad():
-                mean, _, _ = m.policy.actor.get_action_dist_params(torch.as_tensor(obs[:, :66]))
+                mean, _, _ = m.policy.actor.get_action_dist_params(torch.as_tensor(obs[:, :ACTOR_OBS_SIZE]))
                 a = torch.tanh(mean)
                 return float(((a[1:] - a[:-1]) ** 2).mean())
 

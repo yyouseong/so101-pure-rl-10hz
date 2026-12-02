@@ -22,7 +22,7 @@ import pure_rl.visualize as visualize_mod
 from pure_rl import gates as G
 from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv
 from pure_rl.evaluate import evaluate_policy_on_seeds, load_policy_cpu
-from pure_rl.observation import OBSERVATION_SIZE
+from pure_rl.observation import ACTOR_FRAME_DIM, ACTOR_OBS_SIZE, HISTORY_SNAP_DIM
 from pure_rl.real_controller import (
     PureRLControllerConfig,
     PureRLLoopbackBackend,
@@ -111,7 +111,7 @@ def test_gate5_judgement() -> None:
 def test_loopback_controller_short_episode() -> None:
     class ZeroPolicy:
         def predict(self, obs, deterministic=True):
-            assert obs.shape == (66,) and obs.dtype == np.float32
+            assert obs.shape == (ACTOR_OBS_SIZE,) and obs.dtype == np.float32
             return np.zeros(6, dtype=np.float32), None
 
     backend = PureRLLoopbackBackend(latency_ms=50.0, vel_scale=0.7)
@@ -451,7 +451,7 @@ def test_visualize_cli_refuses_official_seeds(monkeypatch) -> None:
 
 
 # =============================================================================
-# 1:1 66D observation parity: PureRLPickPlace20HzEnv vs PureRLRealController
+# 1:1 57D observation parity: PureRLPickPlace20HzEnv vs PureRLRealController
 # =============================================================================
 class _EnvLatchVision:
     """Vision stub reporting the env's own latch, so only the observation pipeline is compared
@@ -569,7 +569,7 @@ def test_observation_parity_env_vs_real_controller(seed: int) -> None:
 
         ctrl_obs = np.asarray(policy.seen)
         env_obs = np.asarray(backend.env_obs[:n_steps])
-        assert ctrl_obs.shape == env_obs.shape == (n_steps, OBSERVATION_SIZE)
+        assert ctrl_obs.shape == env_obs.shape == (n_steps, ACTOR_OBS_SIZE)
         assert ctrl_obs.dtype == env_obs.dtype == np.float32
         np.testing.assert_allclose(ctrl_obs, env_obs, rtol=0.0, atol=1e-6)
         # the shared action interface produced the same joint command on both sides

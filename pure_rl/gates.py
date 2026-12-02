@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 import numpy as np
 
 from .env import DRConfig, PureRLPickPlace20HzEnv
-from .observation import OBSERVATION_SIZE
+from .observation import ACTOR_OBS_SIZE
 
 if TYPE_CHECKING:  # pragma: no cover
     from .evaluate import EvalWorkerPool
@@ -178,8 +178,8 @@ def gate1_portability(policy_path: Path, environment: PureRLPickPlace20HzEnv, se
     saved = getattr(model, "environment_version", None)
     g.add("environment_version", str(saved), environment.environment_version, saved == environment.environment_version)
     obs_shape = tuple(model.observation_space.shape)
-    g.add("observation space", f"{obs_shape} {model.observation_space.dtype}", f"({OBSERVATION_SIZE},) float32",
-          obs_shape == (OBSERVATION_SIZE,) and model.observation_space.dtype == np.float32)
+    g.add("observation space", f"{obs_shape} {model.observation_space.dtype}", f"({ACTOR_OBS_SIZE},) float32",
+          obs_shape == (ACTOR_OBS_SIZE,) and model.observation_space.dtype == np.float32)
     policy_cls = f"{type(model.policy).__module__}.{type(model.policy).__name__}"
     g.add("policy class", policy_cls, "stable_baselines3.sac.policies.*",
           type(model.policy).__module__.startswith("stable_baselines3."))

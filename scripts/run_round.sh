@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One improvement round, phase by phase (each phase launches its runs in parallel and waits).
 #
-#   scripts/run_round.sh teacher R               # 91D privileged ready-start teachers (L4 -> L6), 2 seeds
+#   scripts/run_round.sh teacher R               # 76D privileged ready-start teachers (L4 -> L6), 2 seeds
 #   scripts/run_round.sh phase0                  # re-evaluate the current best students (Gate 0-4)
 #   scripts/run_round.sh phase1 R                # DAgger: 4 variants x 2 seeds (CPU-bound, 8 parallel)
 #   scripts/run_round.sh gates  RUN [RUN ...]    # Gate 0-4 of policy_best.zip of the given runs (2 parallel)

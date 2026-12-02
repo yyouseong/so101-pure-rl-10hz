@@ -26,7 +26,7 @@ from pure_rl.env import (
     load_config,
 )
 from pure_rl.evaluate import DEV_SEEDS, evaluate_policy_on_seeds, load_policy_cpu
-from pure_rl.observation import OBSERVATION_SIZE, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION
+from pure_rl.observation import ACTOR_FRAME_DIM, ACTOR_OBS_SIZE, HISTORY_SNAP_DIM, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION
 from pure_rl.reward import (
     PotentialInput,
     RewardStepInput,
@@ -37,7 +37,7 @@ from pure_rl.reward import (
 from pure_rl.timing import DT, MAX_STEPS
 from pure_rl.train import resolve_gradient_steps
 
-ENV_VERSION = "pure_rl_6dof_20hz_obs66_v2"
+ENV_VERSION = "pure_rl_6dof_20hz_v3"
 TERM_KEYS = [
     "prog",
     "milestone",
@@ -58,15 +58,15 @@ def test_check_env_and_1d_obs_space() -> None:
     env = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         check_env(env, skip_render_check=True)
-        assert env.observation_space.shape == (OBSERVATION_SIZE,)
+        assert env.observation_space.shape == (ACTOR_OBS_SIZE,)
         assert env.observation_space.dtype == np.float32
         assert env.action_space.shape == (6,)
         obs, info = env.reset(seed=100)
-        assert obs.shape == (66,) and obs.dtype == np.float32
+        assert obs.shape == (ACTOR_OBS_SIZE,) and obs.dtype == np.float32
         assert np.all(obs >= -1.0) and np.all(obs <= 1.0)
         assert info["reset_stage"] == "ready"
         # Replicate padding at t=0: hist(t-1) == hist(t-2)
-        assert np.allclose(obs[40:53], obs[53:66], atol=1e-7)
+        assert np.allclose(obs[ACTOR_FRAME_DIM:ACTOR_FRAME_DIM + HISTORY_SNAP_DIM], obs[-HISTORY_SNAP_DIM:], atol=1e-7)
     finally:
         env.close()
 
@@ -196,7 +196,7 @@ def test_ready_only_reset_and_anti_free_milestone() -> None:
     try:
         for k in range(4):
             obs, info = env.reset(seed=200 + k, options={"reset_stage": "ready"})
-            assert obs.shape == (66,) and np.all(np.isfinite(obs))
+            assert obs.shape == (ACTOR_OBS_SIZE,) and np.all(np.isfinite(obs))
             assert info["reset_stage"] == "ready"
             # Take a ZeroAction step: must NOT pay free +2.0 lift milestone
             _, rew, _, _, step_info = env.step(np.zeros(6, dtype=np.float32))
@@ -247,7 +247,7 @@ def test_standard_sb3_sac_save_and_cpu_load(tmp_path: Path) -> None:
         loaded = SAC.load(str(zip_path), env=env, device="cpu", custom_objects=None)
         assert type(loaded) is SAC
         assert loaded.environment_version == ENV_VERSION
-        assert loaded.observation_space.shape == (OBSERVATION_SIZE,)
+        assert loaded.observation_space.shape == (ACTOR_OBS_SIZE,)
         assert loaded.action_space.shape == (6,)
         assert loaded.policy.critic.n_critics == 3
         assert float(loaded.target_entropy) == -3.0
@@ -256,7 +256,7 @@ def test_standard_sb3_sac_save_and_cpu_load(tmp_path: Path) -> None:
 
         obs, _ = env.reset(seed=110)
         for _ in range(5):
-            assert obs.shape == (66,) and obs.dtype == np.float32
+            assert obs.shape == (ACTOR_OBS_SIZE,) and obs.dtype == np.float32
             a1, _ = model.predict(obs, deterministic=True)
             a2, _ = loaded.predict(obs, deterministic=True)
             a3, _ = loaded_v.predict(obs, deterministic=True)
@@ -525,7 +525,7 @@ def test_episode_horizon_is_thirty_physical_seconds(eval_mode: bool) -> None:
             assert not terminated
             assert truncated is (step == MAX_STEPS)
         assert env.data.time == pytest.approx(30.0)
-        assert obs[39] == pytest.approx(1.0)
+        assert obs[ACTOR_FRAME_DIM - 1] == pytest.approx(1.0)
     finally:
         env.close()
 
@@ -555,7 +555,7 @@ def test_gated_curriculum_progression_and_override() -> None:
         env.set_curriculum_override("phase_a", {"ready": 1.0}, None, 0.0, level_id=40)
         assert not env.dr_config.enabled
         obs, info = env.reset(seed=300)
-        assert obs.shape == (66,) and info["reset_stage"] == "ready"
+        assert obs.shape == (ACTOR_OBS_SIZE,) and info["reset_stage"] == "ready"
         assert info["curriculum_level_id"] == 40
         with pytest.raises(ValueError):
             env.set_curriculum_override("phase_a", {"pre_grasp": 1.0})
@@ -726,46 +726,46 @@ def test_parallel_eval_bit_identical(tmp_path: Path) -> None:
 
 
 # =============================================================================
-# Phase 2B Plan B: privileged 91D teacher obs + strict version isolation
+# Phase 2B Plan B: privileged 76D teacher obs + strict version isolation
 # =============================================================================
-def test_privileged_obs_91d_and_version_isolation(tmp_path: Path, monkeypatch) -> None:
+def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) -> None:
     with pytest.raises(ValueError):
         PureRLPickPlace20HzEnv(eval_mode=True, obs_mode="bogus")
     env = PureRLPickPlace20HzEnv(eval_mode=True, obs_mode="privileged")
     env66 = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
-        assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (91,)
+        assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (76,)
         assert env.observation_space.dtype == np.float32
-        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_obs91_teacher_v2"
-        # Default actor_66d stays exactly as before.
-        assert env66.observation_space.shape == (66,) and env66.environment_version == ENV_VERSION
+        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v3"
+        # Default actor stays exactly as before.
+        assert env66.observation_space.shape == (ACTOR_OBS_SIZE,) and env66.environment_version == ENV_VERSION
         check_env(env, skip_render_check=True)
 
         obs, _ = env.reset(seed=101)
         obs66, _ = env66.reset(seed=101)
-        assert obs.shape == (91,) and obs.dtype == np.float32
+        assert obs.shape == (PRIVILEGED_OBS_SIZE,) and obs.dtype == np.float32
         assert np.all(obs >= -1.0) and np.all(obs <= 1.0)
-        assert np.array_equal(obs[:66], env.get_last_actor_obs_66d())
-        assert np.array_equal(obs[:66], obs66)  # bit-identical to the actor_66d env
-        assert np.array_equal(obs66, env66.get_last_actor_obs_66d())
+        assert np.array_equal(obs[:ACTOR_OBS_SIZE], env.get_last_actor_obs())
+        assert np.array_equal(obs[:ACTOR_OBS_SIZE], obs66)  # bit-identical to the actor env
+        assert np.array_equal(obs66, env66.get_last_actor_obs())
         rng = np.random.default_rng(11)
         for _ in range(12):
             a = rng.uniform(-1.0, 1.0, size=6).astype(np.float32)
             obs, rew, term, trunc, info = env.step(a)
             obs66, rew66, term66, trunc66, _ = env66.step(a)
-            assert obs.shape == (91,) and obs.dtype == np.float32
+            assert obs.shape == (PRIVILEGED_OBS_SIZE,) and obs.dtype == np.float32
             assert np.all(np.isfinite(obs)) and np.all(obs >= -1.0) and np.all(obs <= 1.0)
-            assert np.array_equal(obs[:66], env.get_last_actor_obs_66d())
-            assert np.array_equal(obs[:66], obs66)
+            assert np.array_equal(obs[:ACTOR_OBS_SIZE], env.get_last_actor_obs())
+            assert np.array_equal(obs[:ACTOR_OBS_SIZE], obs66)
             assert rew == rew66 and term == term66 and trunc == trunc66
             if term or trunc:
                 break
         # The returned copy cannot alias env state.
-        snap = env.get_last_actor_obs_66d()
+        snap = env.get_last_actor_obs()
         snap[:] = 5.0
-        assert np.all(env.get_last_actor_obs_66d() <= 1.0)
+        assert np.all(env.get_last_actor_obs() <= 1.0)
 
-        # A 91D teacher zip is NEVER accepted as the 66D deploy policy.
+        # A 76D teacher zip is NEVER accepted as the 57D deploy policy.
         teacher = SAC(
             "MlpPolicy",
             env,
@@ -811,7 +811,7 @@ def test_privileged_obs_91d_and_version_isolation(tmp_path: Path, monkeypatch) -
 
 
 # =============================================================================
-# Phase 2B Plan B: online DAgger 91D teacher -> standard 66D SB3 SAC student
+# Phase 2B Plan B: online DAgger 76D teacher -> standard 57D SB3 SAC student
 # =============================================================================
 def test_dagger_distill_smoke_gate1_compatible(tmp_path: Path) -> None:
     from pure_rl.distill import dagger_beta, run_distillation
@@ -867,7 +867,7 @@ def test_dagger_distill_smoke_gate1_compatible(tmp_path: Path) -> None:
             student = SAC.load(str(out / name), env=env66, device="cpu", custom_objects=None)
             assert type(student) is SAC
             assert student.environment_version == ENV_VERSION
-            assert student.observation_space.shape == (66,)
+            assert student.observation_space.shape == (ACTOR_OBS_SIZE,)
             assert type(student.policy).__module__.startswith("stable_baselines3.")
             obs, _ = env66.reset(seed=105)
             for _ in range(3):
@@ -880,7 +880,7 @@ def test_dagger_distill_smoke_gate1_compatible(tmp_path: Path) -> None:
     finally:
         env66.close()
 
-    # A 66D student (or any non-teacher zip) is refused as a teacher, before any output is written.
+    # A 57D student (or any non-teacher zip) is refused as a teacher, before any output is written.
     with pytest.raises(ValueError):
         run_distillation(teacher_path=out / "policy_final.zip", run_name="dagger_bad", **common)
     assert not (tmp_path / "dagger_bad").exists()
@@ -1162,18 +1162,18 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
             seed=20901,
             verbose=0,
         )
-        ds = DAggerDataset(64)  # stores the FULL 91D obs; the actor sees obs_91d[:, :66]
-        assert ds.obs_91d.shape == (64, PRIVILEGED_OBS_SIZE) and ds.target_actions.shape == (64, 6)
-        assert ds.obs is ds.obs_91d and ds.act is ds.target_actions  # zero-copy aliases
+        ds = DAggerDataset(64)  # stores the FULL 76D obs; the actor sees obs_priv[:, :ACTOR_OBS_SIZE]
+        assert ds.obs_priv.shape == (64, PRIVILEGED_OBS_SIZE) and ds.target_actions.shape == (64, 6)
+        assert ds.obs is ds.obs_priv and ds.act is ds.target_actions  # zero-copy aliases
         rng_np = np.random.default_rng(3)
         obs91_np = rng_np.uniform(-1.0, 1.0, (16, PRIVILEGED_OBS_SIZE)).astype(np.float32)
         ds.add_batch(obs91_np, rng_np.uniform(-0.9, 0.9, (16, 6)).astype(np.float32))
-        assert np.array_equal(ds.obs_66d[: ds.size], obs91_np[:, :OBSERVATION_SIZE])
-        assert np.shares_memory(ds.obs_66d, ds.obs_91d)  # no duplicate 66D storage
-        with pytest.raises(ValueError):  # a 66D batch is refused (no silent reshape)
-            ds.add_batch(obs91_np[:, :OBSERVATION_SIZE], np.zeros((16, 6), dtype=np.float32))
+        assert np.array_equal(ds.actor_obs[: ds.size], obs91_np[:, :ACTOR_OBS_SIZE])
+        assert np.shares_memory(ds.actor_obs, ds.obs_priv)  # no duplicate 57D storage
+        with pytest.raises(ValueError):  # a 57D batch is refused (no silent reshape)
+            ds.add_batch(obs91_np[:, :ACTOR_OBS_SIZE], np.zeros((16, 6), dtype=np.float32))
         with torch.no_grad():
-            obs_t = torch.as_tensor(ds.obs[: ds.size, :OBSERVATION_SIZE])
+            obs_t = torch.as_tensor(ds.obs[: ds.size, :ACTOR_OBS_SIZE])
             act_t = torch.as_tensor(ds.act[: ds.size])
             mean, log_std, _ = student.policy.actor.get_action_dist_params(obs_t)
             pred = torch.tanh(mean)
@@ -1257,12 +1257,12 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
         assert run_cfg["teacher_environment_version"] == TEACHER_ENV_VERSION
         assert metrics["teacher_environment_version"] == TEACHER_ENV_VERSION
 
-        # The 66D Student stays a plain SB3 SAC zip: SAC.load(..., env=env_66d, device="cpu").
+        # The 57D Student stays a plain SB3 SAC zip: SAC.load(..., env=env_66d, device="cpu").
         for name in ("policy_best.zip", "policy_final.zip"):
             loaded = SAC.load(str(out / name), env=env66, device="cpu", custom_objects=None)
             assert type(loaded) is SAC and type(loaded.policy).__module__.startswith("stable_baselines3.")
             assert loaded.environment_version == ENV_VERSION
-            assert loaded.observation_space.shape == (OBSERVATION_SIZE,)
+            assert loaded.observation_space.shape == (ACTOR_OBS_SIZE,)
             obs, _ = env66.reset(seed=107)
             a, _ = loaded.predict(obs, deterministic=True)
             assert a.shape == (6,) and np.all(np.isfinite(a)) and np.all(np.abs(a) <= 1.0)
@@ -1373,7 +1373,7 @@ def test_entropy_floor_callback_max_ent_coef_clamp(tmp_path: Path) -> None:
 
 
 # =============================================================================
-# Teacher check (91D privileged only) + DAgger -> [512, 512] 66D student
+# Teacher check (76D privileged only) + DAgger -> [512, 512] 57D student
 # =============================================================================
 def test_teacher_check_and_dagger_512_gate1(tmp_path: Path) -> None:
     import json
@@ -1383,18 +1383,18 @@ def test_teacher_check_and_dagger_512_gate1(tmp_path: Path) -> None:
     from pure_rl.distill import DAggerDataset, load_teacher, run_distillation
     from pure_rl.observation import OBS_MODES, expected_version_for_obs_mode, obs_size_for_obs_mode
 
-    # ---- (0) obs_mode -> version / size mapping (66D actor + 91D teacher only).
-    assert OBS_MODES == ("actor_66d", "privileged")
-    assert expected_version_for_obs_mode("actor_66d") == ENV_VERSION
+    # ---- (0) obs_mode -> version / size mapping (57D actor + 76D teacher only).
+    assert OBS_MODES == ("actor", "privileged")
+    assert expected_version_for_obs_mode("actor") == ENV_VERSION
     assert expected_version_for_obs_mode("privileged") == TEACHER_ENV_VERSION
-    assert (obs_size_for_obs_mode("actor_66d"), obs_size_for_obs_mode("privileged")) == (66, 91)
+    assert (obs_size_for_obs_mode("actor"), obs_size_for_obs_mode("privileged")) == (57, 76)
     for bad in ("bogus", "privileged_76d"):
         with pytest.raises(ValueError):
             expected_version_for_obs_mode(bad)
         with pytest.raises(ValueError):
             PureRLPickPlace20HzEnv(eval_mode=True, obs_mode=bad)
 
-    # ---- (1) tiny 91D SAC("MlpPolicy") teacher (training seed >= 20000, never Seed 0..9).
+    # ---- (1) tiny 76D SAC("MlpPolicy") teacher (training seed >= 20000, never Seed 0..9).
     env91 = PureRLPickPlace20HzEnv(eval_mode=True, obs_mode="privileged")
     try:
         teacher = SAC(
@@ -1410,7 +1410,7 @@ def test_teacher_check_and_dagger_512_gate1(tmp_path: Path) -> None:
         )
         teacher.environment_version = TEACHER_ENV_VERSION
         teacher.save(str(tmp_path / "teacher91"))
-        # Same 91D network but a wrong version tag -> refused as a teacher.
+        # Same 76D network but a wrong version tag -> refused as a teacher.
         teacher.environment_version = ENV_VERSION
         teacher.save(str(tmp_path / "teacher91_badver"))
     finally:
@@ -1423,11 +1423,11 @@ def test_teacher_check_and_dagger_512_gate1(tmp_path: Path) -> None:
 
     rng = np.random.default_rng(20960)
     ds = DAggerDataset(capacity=8)
-    assert ds.obs_priv.shape == (8, PRIVILEGED_OBS_SIZE) and ds.obs is ds.obs_priv and ds.obs_91d is ds.obs_priv
+    assert ds.obs_priv.shape == (8, PRIVILEGED_OBS_SIZE) and ds.obs is ds.obs_priv
     with pytest.raises(ValueError):
-        ds.add_batch(rng.uniform(-1.0, 1.0, (2, 76)).astype(np.float32), np.zeros((2, 6), dtype=np.float32))
+        ds.add_batch(rng.uniform(-1.0, 1.0, (2, ACTOR_OBS_SIZE)).astype(np.float32), np.zeros((2, 6), dtype=np.float32))
 
-    # ---- (2) run_distillation: 91D teacher -> [512, 512] 66D student (actor only).
+    # ---- (2) run_distillation: 76D teacher -> [512, 512] 57D student (actor only).
     common: dict[str, Any] = dict(
         dr_mode="polish_mix",
         net_arch=[512, 512],
@@ -1462,14 +1462,14 @@ def test_teacher_check_and_dagger_512_gate1(tmp_path: Path) -> None:
         for name in ("policy_best.zip", "policy_final.zip"):
             student = SAC.load(str(out / name), env=env66, device="cpu", custom_objects=None)
             assert type(student) is SAC and type(student.policy).__module__.startswith("stable_baselines3.")
-            assert student.environment_version == "pure_rl_6dof_20hz_obs66_v2"
-            assert student.observation_space.shape == (OBSERVATION_SIZE,)
+            assert student.environment_version == "pure_rl_6dof_20hz_v3"
+            assert student.observation_space.shape == (ACTOR_OBS_SIZE,)
             assert student.policy_kwargs["net_arch"] == [512, 512]
             assert student.policy.net_arch == [512, 512]
             actor_widths = [m.out_features for m in student.policy.actor.latent_pi if isinstance(m, torch.nn.Linear)]
             assert actor_widths == [512, 512]
             first = next(m for m in student.policy.actor.latent_pi if isinstance(m, torch.nn.Linear))
-            assert first.in_features == OBSERVATION_SIZE
+            assert first.in_features == ACTOR_OBS_SIZE
             obs, _ = env66.reset(seed=108)
             for _ in range(3):
                 a, _ = student.predict(obs, deterministic=True)
@@ -1485,7 +1485,7 @@ def test_teacher_check_and_dagger_512_gate1(tmp_path: Path) -> None:
     finally:
         env66.close()
 
-    # A 66D student is refused as a teacher, before any output is written.
+    # A 57D student is refused as a teacher, before any output is written.
     with pytest.raises(ValueError):
         load_teacher(out / "policy_final.zip", "cpu")
     with pytest.raises(ValueError):

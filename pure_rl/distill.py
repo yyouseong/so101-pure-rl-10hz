@@ -1,11 +1,11 @@
-"""Plan B (Phase 2B): online DAgger distillation of a privileged TEACHER into a 66D STUDENT.
+"""Plan B (Phase 2B): online DAgger distillation of a privileged TEACHER into a 57D STUDENT.
 
 - Teacher (checked by ``load_teacher``): standard SB3 ``SAC`` trained with ``--obs-mode privileged``
-  (``environment_version = "pure_rl_6dof_20hz_obs91_teacher_v2"``, obs ``(91,)``).
+  (``environment_version = "pure_rl_6dof_20hz_teacher_v3"``, the full teacher observation).
   A teacher is NEVER deployable: it only labels actions in simulation.
-- Student: a 100% standard ``SAC("MlpPolicy", env_66d)`` whose ACTOR is regressed onto the teacher's
+- Student: a 100% standard ``SAC("MlpPolicy", actor_env)`` whose ACTOR is regressed onto the teacher's
   deterministic actions on states visited by a beta-mixture of teacher / student (DAgger). The
-  saved student is a plain SAC ``.zip`` with ``environment_version = "pure_rl_6dof_20hz_obs66_v2"``
+  saved student is a plain SAC ``.zip`` with ``environment_version = "pure_rl_6dof_20hz_v3"``
   that loads with ``SAC.load(..., device="cpu")`` and ``custom_objects=None`` (Gate 1 compatible).
 - Rollouts use training seeds ``>= 30000`` only; validation uses ``DEV_SEEDS`` (100..129).
   Sealed Seed 0..9 are never touched.
@@ -18,8 +18,8 @@ DAgger v2 (Stage B-3):
   (successful episodes are kept in full; ``K = 0`` keeps everything) -> no failure-outlier flooding.
 - Cosine-annealed distillation lr (``--lr`` -> ``--lr-end``) and an outlier-robust
   ``0.5 * MSE + 0.5 * SmoothL1(beta=0.1)`` actor loss with a ``log_std -> -2.2`` anchor.
-- ``DAggerDataset`` stores the FULL 91D teacher ``obs_priv`` (the actor input is the bit-identical
-  prefix ``obs_priv[:, :66]``; no duplicate 66D storage).
+- ``DAggerDataset`` stores the FULL 76D teacher ``obs_priv`` (the actor input is the bit-identical
+  prefix ``obs_priv[:, :ACTOR_OBS_SIZE]``; no duplicate 57D storage).
 
 Run: ``python3 -m pure_rl.distill --teacher outputs/<teacher_run>/policy_best.zip --run-name <name>``
 """
@@ -48,7 +48,7 @@ from . import PROJECT_ROOT
 from .timing import MAX_STEPS
 from .env import DRConfig, PureRLPickPlace20HzEnv, load_config, phase_c_dr_from_config
 from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
-from .observation import ACTOR_ENV_VERSION, OBSERVATION_SIZE, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION
+from .observation import ACTOR_ENV_VERSION, ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION
 from .train import _compute_validation_score
 
 DR_MODES = ("clean", "train_mix", "phase_c", "polish_mix")
@@ -70,7 +70,7 @@ STD_ANCHOR_COEF = 0.01
 SMOOTH_L1_BETA = 0.1
 KEEP_FAILED_STEPS_DEFAULT = 80
 LR_END_DEFAULT = 3e-5
-OBS_SIZE = OBSERVATION_SIZE  # 66D actor obs == obs_priv[:, :OBS_SIZE] (bit-identical prefix of the 91D obs)
+OBS_SIZE = ACTOR_OBS_SIZE  # 57D actor obs == obs_priv[:, :OBS_SIZE] (bit-identical prefix of the 76D obs)
 
 
 # ============================================================================ helpers
@@ -166,11 +166,11 @@ def parse_net_arch(text: str | Sequence[int]) -> list[int]:
 class DAggerDataset:
     """Ring buffer of ``(obs_priv, target_action)`` pairs capped at ``capacity``.
 
-    ``obs_priv`` (``(capacity, obs_dim)`` float32) is the FULL teacher observation (``obs_dim = 91``,
-    the privileged teacher); the student's 66D actor input is
-    its bit-identical prefix ``obs_priv[:, :OBS_SIZE]`` (exposed as the zero-copy view ``obs_66d``), so
+    ``obs_priv`` (``(capacity, obs_dim)`` float32) is the FULL teacher observation (``obs_dim = PRIVILEGED_OBS_SIZE``,
+    the privileged teacher); the student's 57D actor input is
+    its bit-identical prefix ``obs_priv[:, :OBS_SIZE]`` (exposed as the zero-copy view ``actor_obs``), so
     nothing is stored twice. ``target_actions`` (``(capacity, 6)`` float32) are the teacher's actions in
-    the policy's scaled ``[-1, 1]`` space. ``obs`` / ``obs_91d`` (legacy name, holds ``obs_dim`` columns)
+    the policy's scaled ``[-1, 1]`` space. ``obs``
     / ``act`` are zero-copy aliases of ``obs_priv`` / ``target_actions`` (same arrays).
     """
 
@@ -178,7 +178,7 @@ class DAggerDataset:
         if int(capacity) <= 0:
             raise ValueError("capacity must be positive")
         if int(obs_dim) < OBS_SIZE:
-            raise ValueError(f"obs_dim must be >= {OBS_SIZE} (the 66D actor obs is its prefix)")
+            raise ValueError(f"obs_dim must be >= {OBS_SIZE} (the 57D actor obs is its prefix)")
         if int(act_dim) <= 0:
             raise ValueError("act_dim must be positive")
         self.capacity = int(capacity)
@@ -199,17 +199,12 @@ class DAggerDataset:
         return self.obs_priv
 
     @property
-    def obs_91d(self) -> np.ndarray:
-        """Legacy alias of ``obs_priv``."""
-        return self.obs_priv
-
-    @property
     def act(self) -> np.ndarray:
         return self.target_actions
 
     @property
-    def obs_66d(self) -> np.ndarray:
-        """View (no copy) of the 66D actor observations: ``obs_priv[:, :OBS_SIZE]``."""
+    def actor_obs(self) -> np.ndarray:
+        """View (no copy) of the 57D actor observations: ``obs_priv[:, :OBS_SIZE]``."""
         return self.obs_priv[:, :OBS_SIZE]
 
     def add_batch(
@@ -281,7 +276,7 @@ def make_rollout_vec_env(
     n_envs: int,
     seed: int,
 ) -> Any:
-    """``DummyVecEnv`` for ``n_envs == 1`` else ``SubprocVecEnv`` (``spawn``) of 91D teacher-obs envs."""
+    """``DummyVecEnv`` for ``n_envs == 1`` else ``SubprocVecEnv`` (``spawn``) of 76D teacher-obs envs."""
     from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
     base = ROLLOUT_SEED_BASE + (int(seed) % 1000) * 1000
@@ -312,13 +307,13 @@ def collect_dagger_episodes(
     state has ``stage_idx >= 1`` (grasp reached) while ``has_lifted`` is still False -- the window of
     the dominant student failures (grasp without valid lift / drag-in). 1.0 = uniform (legacy).
 
-    Each step: ``a_teacher = teacher(obs_priv)``, ``a_student = student(obs_priv[:, :66])``; the executed
+    Each step: ``a_teacher = teacher(obs_priv)``, ``a_student = student(obs_priv[:, :ACTOR_OBS_SIZE])``; the executed
     action is ``a_teacher`` with probability ``beta`` (per env, per step), else ``a_student``.
-    ``obs_priv`` is the 91D teacher observation (``dataset.obs_dim``); every reset / step observation is
+    ``obs_priv`` is the 76D teacher observation (``dataset.obs_dim``); every reset / step observation is
     validated against it.
 
     Labelled ``(obs_priv, target_action)`` pairs (full teacher obs; the actor input is its
-    ``[:66]`` prefix) are buffered PER ENV / PER EPISODE and only written to
+    ``[:ACTOR_OBS_SIZE]`` prefix) are buffered PER ENV / PER EPISODE and only written to
     ``dataset`` when that episode finishes: a successful episode (``info["is_success"]``) contributes
     ALL of its steps; a failed one contributes all steps if ``keep_failed_steps <= 0`` else only its
     FIRST ``keep_failed_steps`` steps (the rest are counted as ``steps_dropped``). The per-env buffer
@@ -369,9 +364,9 @@ def collect_dagger_episodes(
             ep_w[i] = []
             active[i] = True
         while active.any():
-            obs_66d = np.ascontiguousarray(obs[:, :OBSERVATION_SIZE])
+            actor_obs = np.ascontiguousarray(obs[:, :ACTOR_OBS_SIZE])
             a_teacher = np.asarray(teacher.predict(obs, deterministic=True)[0], dtype=np.float32).reshape(n_envs, -1)
-            a_student = np.asarray(student.predict(obs_66d, deterministic=True)[0], dtype=np.float32).reshape(
+            a_student = np.asarray(student.predict(actor_obs, deterministic=True)[0], dtype=np.float32).reshape(
                 n_envs, -1
             )
             use_teacher = rng.random(n_envs) < float(beta)
@@ -463,7 +458,7 @@ def train_student_actor(
     actor = student.policy.actor
     device = student.device
     n = int(dataset.size)
-    # 66D actor obs == obs_91d[:, :OBS_SIZE] (bit-identical prefix of the stored privileged obs).
+    # 57D actor obs == obs_priv[:, :OBS_SIZE] (bit-identical prefix of the stored privileged obs).
     obs_all = torch.as_tensor(np.ascontiguousarray(dataset.obs[:n, :OBS_SIZE]), device=device)
     act_all = torch.as_tensor(dataset.act[:n], device=device)
     weights_np = np.asarray(getattr(dataset, "weights", np.ones(dataset.capacity, np.float32))[:n], dtype=np.float64)
@@ -516,7 +511,7 @@ def train_student_actor(
 def evaluate_student(
     *,
     student: Any,
-    env_66d: PureRLPickPlace20HzEnv,
+    actor_env: PureRLPickPlace20HzEnv,
     seeds: Sequence[int],
     eval_pool: Optional[EvalWorkerPool],
     eval_workers: int,
@@ -528,11 +523,11 @@ def evaluate_student(
             student.save(str(tmp_zip))
             par = {"eval_workers": int(eval_workers), "eval_pool": eval_pool, "policy_path": tmp_zip}
         clean, _ = evaluate_policy_on_seeds(
-            model=student, environment=env_66d, seeds=seeds, mode_name="clean", dr_config=DRConfig.clean(), **par
+            model=student, environment=actor_env, seeds=seeds, mode_name="clean", dr_config=DRConfig.clean(), **par
         )
         stress, _ = evaluate_policy_on_seeds(
             model=student,
-            environment=env_66d,
+            environment=actor_env,
             seeds=seeds,
             mode_name="std_stress",
             dr_config=DRConfig.eval_standard_stress(),
@@ -547,8 +542,8 @@ def evaluate_student(
 def load_teacher(teacher_path: Path | str, device: str) -> Any:
     """Plain ``SAC.load`` (custom_objects=None) + strict teacher version / shape check.
 
-    The teacher must carry ``environment_version == TEACHER_ENV_VERSION`` with a ``(91,)`` observation
-    and a ``(6,)`` action space; anything else -- e.g. a 66D student -- raises ``ValueError``.
+    The teacher must carry ``environment_version == TEACHER_ENV_VERSION`` with the privileged observation
+    and a ``(6,)`` action space; anything else -- e.g. a 57D student -- raises ``ValueError``.
     """
     from stable_baselines3 import SAC
 
@@ -564,16 +559,16 @@ def load_teacher(teacher_path: Path | str, device: str) -> Any:
     return teacher
 
 
-def verify_student_zip(path: Path, env_66d: PureRLPickPlace20HzEnv) -> Dict[str, Any]:
-    """Gate-1-style check: ``SAC.load(path, env=env_66d, device="cpu")`` with custom_objects=None."""
+def verify_student_zip(path: Path, actor_env: PureRLPickPlace20HzEnv) -> Dict[str, Any]:
+    """Gate-1-style check: ``SAC.load(path, env=actor_env, device="cpu")`` with custom_objects=None."""
     from stable_baselines3 import SAC
 
-    model = SAC.load(str(path), env=env_66d, device="cpu")  # custom_objects=None
+    model = SAC.load(str(path), env=actor_env, device="cpu")  # custom_objects=None
     ver = getattr(model, "environment_version", None)
     if ver != ACTOR_ENV_VERSION:
         raise ValueError(f"Student {path.name} environment_version={ver!r} != {ACTOR_ENV_VERSION!r}")
-    if tuple(model.observation_space.shape) != (OBSERVATION_SIZE,):
-        raise ValueError(f"Student {path.name} observation shape {tuple(model.observation_space.shape)} != (66,)")
+    if tuple(model.observation_space.shape) != (ACTOR_OBS_SIZE,):
+        raise ValueError(f"Student {path.name} observation shape {tuple(model.observation_space.shape)} != ({ACTOR_OBS_SIZE},)")
     if type(model.policy).__module__.split(".")[0] != "stable_baselines3":
         raise ValueError(f"Student {path.name} policy class is not a standard SB3 policy")
     return {
@@ -615,7 +610,7 @@ def run_distillation(
     collision_weight: float = 2.0,
     phase_c_latency_ms: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, Any]:
-    """Online DAgger: 91D privileged teacher -> standard 66D SB3 SAC student (actor only).
+    """Online DAgger: 76D privileged teacher -> standard 57D SB3 SAC student (actor only).
 
     Returns the metrics dict.
     """
@@ -720,10 +715,10 @@ def run_distillation(
     write_run_config()
 
     # ---------------------------------------------------------------- models / envs
-    env_66d = PureRLPickPlace20HzEnv(config_path=cfg_path, eval_mode=True)
-    if env_66d.environment_version != ACTOR_ENV_VERSION:
-        env_66d.close()
-        raise ValueError(f"66D env version {env_66d.environment_version!r} != {ACTOR_ENV_VERSION!r}")
+    actor_env = PureRLPickPlace20HzEnv(config_path=cfg_path, eval_mode=True)
+    if actor_env.environment_version != ACTOR_ENV_VERSION:
+        actor_env.close()
+        raise ValueError(f"57D env version {actor_env.environment_version!r} != {ACTOR_ENV_VERSION!r}")
     vec_env: Any = None
     eval_pool: Optional[EvalWorkerPool] = None
     history: list[Dict[str, Any]] = []
@@ -735,7 +730,7 @@ def run_distillation(
     try:
         student = SAC(
             "MlpPolicy",
-            env_66d,
+            actor_env,
             policy_kwargs={"net_arch": list(arch), "n_critics": int(n_critics)},
             ent_coef="auto_0.2",
             target_entropy=-3.0,
@@ -755,7 +750,7 @@ def run_distillation(
                 config_path=cfg_path,
                 eval_mode=True,
                 allow_official_seeds=False,
-                obs_mode="actor_66d",
+                obs_mode="actor",
             )
 
         dataset = DAggerDataset(capacity=int(max_dataset), obs_dim=PRIVILEGED_OBS_SIZE)
@@ -793,7 +788,7 @@ def run_distillation(
 
         log(
             f"DAgger: teacher={Path(teacher_path).name} (privileged, {PRIVILEGED_OBS_SIZE}D) "
-            f"-> 66D student {arch} | iters={iterations} "
+            f"-> 57D student {arch} | iters={iterations} "
             f"eps/iter={episodes_per_iter} epochs={epochs_per_iter} dr={dr_mode} n_envs={n_envs} "
             f"eval={len(eval_seeds)} DEV seeds x2 (workers={eval_workers}) | device={student.device} | "
             f"lr={float(lr):g}->{float(lr_end):g} (cosine) keep_failed={int(keep_failed_steps)} "
@@ -833,7 +828,7 @@ def run_distillation(
             )
             clean, stress = evaluate_student(
                 student=student,
-                env_66d=env_66d,
+                actor_env=actor_env,
                 seeds=eval_seeds,
                 eval_pool=eval_pool,
                 eval_workers=int(eval_workers),
@@ -891,9 +886,9 @@ def run_distillation(
         best_zip = out_dir / "policy_best.zip"
         student.environment_version = ACTOR_ENV_VERSION
         student.save(str(out_dir / "policy_final"))
-        verified = [verify_student_zip(final_zip, env_66d)]
+        verified = [verify_student_zip(final_zip, actor_env)]
         if best_zip.is_file():
-            verified.append(verify_student_zip(best_zip, env_66d))
+            verified.append(verify_student_zip(best_zip, actor_env))
         elapsed = time.monotonic() - started
         metrics: Dict[str, Any] = {
             "run_name": str(run_name),
@@ -931,17 +926,17 @@ def run_distillation(
             eval_pool.close()
         if vec_env is not None:
             vec_env.close()
-        env_66d.close()
+        actor_env.close()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Online DAgger: privileged 91D SAC teacher -> standard 66D SB3 SAC student (Plan B)."
+        description="Online DAgger: privileged 76D SAC teacher -> standard 57D SB3 SAC student (Plan B)."
     )
     parser.add_argument(
         "--teacher",
         required=True,
-        help="Teacher .zip (environment_version obs91_teacher_v1, 91D obs)",
+        help="Teacher .zip (environment_version teacher_v3, 76D obs)",
     )
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--config", default=None, help="Path to config.yaml (default: pure_rl/config.yaml)")

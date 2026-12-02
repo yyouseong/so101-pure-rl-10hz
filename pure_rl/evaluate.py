@@ -75,12 +75,12 @@ def resolve_policy_path(
 def expected_version_for_env(environment: Any) -> str:
     """``environment_version`` a policy must carry to run on ``environment`` (per its ``obs_mode``).
 
-    ``actor_66d`` -> the env's (config-driven) deploy version; ``privileged`` -> the fixed teacher
+    ``actor`` -> the env's (config-driven) deploy version; ``privileged`` -> the fixed teacher
     version from ``expected_version_for_obs_mode`` (cross-checked against the env).
     """
-    obs_mode = str(getattr(environment, "obs_mode", "actor_66d"))
+    obs_mode = str(getattr(environment, "obs_mode", "actor"))
     env_ver = getattr(environment, "environment_version", None)
-    if obs_mode == "actor_66d":
+    if obs_mode == "actor":
         return str(env_ver) if env_ver is not None else expected_version_for_obs_mode(obs_mode)
     want = expected_version_for_obs_mode(obs_mode)
     if env_ver is not None and str(env_ver) != want:
@@ -95,8 +95,8 @@ def load_policy_cpu(
 ) -> Any:
     """Load a standard SB3 SAC policy on CPU and verify ``environment_version``.
 
-    ``expected_version`` defaults to ``expected_version_for_env(environment)``. A 91D teacher
-    (``pure_rl_6dof_20hz_obs91_teacher_v2``) is therefore always rejected as a 66D deploy policy.
+    ``expected_version`` defaults to ``expected_version_for_env(environment)``. A 76D teacher
+    (``pure_rl_6dof_20hz_teacher_v3``) is therefore always rejected as a 57D deploy policy.
     """
     from stable_baselines3 import SAC
 
@@ -374,7 +374,7 @@ class EvalWorkerPool:
         config_path: Optional[str | Path] = None,
         eval_mode: bool = True,
         allow_official_seeds: bool = False,
-        obs_mode: str = "actor_66d",
+        obs_mode: str = "actor",
     ) -> None:
         if obs_mode not in OBS_MODES:
             raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
@@ -429,7 +429,7 @@ def evaluate_policy_on_seeds(
     eval_workers: int = 1,
     policy_path: Optional[Path | str] = None,
     eval_pool: Optional[EvalWorkerPool] = None,
-    obs_mode: str = "actor_66d",
+    obs_mode: str = "actor",
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Run deterministic episodes on ``seeds`` (100% ``ready`` start) and return ``(summary, rows)``.
 
@@ -475,7 +475,7 @@ def evaluate_policy_on_seeds(
         return _summarize(mode_name, rows), rows
 
     env_obs_mode = str(getattr(environment, "obs_mode", obs_mode))
-    if obs_mode != "actor_66d" and obs_mode != env_obs_mode:
+    if obs_mode != "actor" and obs_mode != env_obs_mode:
         raise ValueError(f"obs_mode={obs_mode!r} does not match environment.obs_mode={env_obs_mode!r}")
     pool = eval_pool
     owns_pool = pool is None
@@ -639,14 +639,14 @@ def main() -> int:
     parser.add_argument(
         "--obs-mode",
         choices=OBS_MODES,
-        default="actor_66d",
-        help="actor_66d (deployable) or privileged (91D teacher; DEV-seed standalone eval only)",
+        default="actor",
+        help="actor (deployable) or privileged (76D teacher; DEV-seed standalone eval only)",
     )
     args = parser.parse_args()
 
-    # Teacher isolation: the teacher obs_mode (91D privileged) never touches
+    # Teacher isolation: the teacher obs_mode (76D privileged) never touches
     # Gate 0..5 or the sealed seeds. Checked before any env / model is created.
-    if args.obs_mode != "actor_66d" and (args.official_seeds or args.gates is not None):
+    if args.obs_mode != "actor" and (args.official_seeds or args.gates is not None):
         parser.error(
             f"--obs-mode {args.obs_mode} is a teacher-only DEV evaluation: --official-seeds/--gates are forbidden"
         )
@@ -681,7 +681,7 @@ def main() -> int:
         assert all(s >= 100 for s in seeds), "Official Seed 0..9 require --official-seeds"
 
     env_kwargs: Dict[str, Any] = {"eval_mode": True, "allow_official_seeds": bool(args.official_seeds)}
-    if args.obs_mode != "actor_66d":
+    if args.obs_mode != "actor":
         env_kwargs["obs_mode"] = args.obs_mode
     environment = PureRLPickPlace20HzEnv(**env_kwargs)
     recorder: Optional[SubmissionRecorder] = None
@@ -776,7 +776,7 @@ def main() -> int:
 
         print(
             f"Policy: {policy_path}"
-            + (f" | obs_mode={args.obs_mode}" if args.obs_mode != "actor_66d" else "")
+            + (f" | obs_mode={args.obs_mode}" if args.obs_mode != "actor" else "")
         )
         print_summary(summaries)
         G.print_gate_report(gate_results)

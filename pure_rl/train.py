@@ -16,7 +16,7 @@ Training additions (all callbacks only; the saved artifact stays a plain SAC ``.
 - Persistent spawn-context ``EvalWorkerPool`` for ``[VAL]`` (Clean + Std-Stress in parallel).
 - n_envs 48 / gradient_steps 24 / batch 1024 defaults; ``--n-envs`` auto-scales gradient steps
   to ``round(0.75 * n_envs)``.
-- ``--obs-mode privileged``: 91D teacher (``pure_rl_6dof_20hz_obs91_teacher_v2``, never deployable).
+- ``--obs-mode privileged``: 76D teacher (``pure_rl_6dof_20hz_teacher_v3``, never deployable).
 """
 
 from __future__ import annotations
@@ -198,7 +198,7 @@ class EntropyFloorCallback(BaseCallback):
 def _make_worker(
     config_path: str | None,
     seed_offset: int,
-    obs_mode: str = "actor_66d",
+    obs_mode: str = "actor",
 ) -> Callable[[], PureRLPickPlace20HzEnv]:
     def _init() -> PureRLPickPlace20HzEnv:
         return PureRLPickPlace20HzEnv(
@@ -243,8 +243,8 @@ def main() -> None:
     parser.add_argument(
         "--obs-mode",
         choices=OBS_MODES,
-        default="actor_66d",
-        help="actor_66d (deployable 66D) or privileged (91D teacher; DAgger-only, never deployable).",
+        default="actor",
+        help="actor (deployable 57D) or privileged (76D teacher; DAgger-only, never deployable).",
     )
     parser.add_argument(
         "--init-ent-coef",
@@ -311,10 +311,7 @@ def main() -> None:
     training = config["training"]
     curriculum_cfg = config.get("curriculum", {})
     obs_mode = str(args.obs_mode)
-    if obs_mode == "actor_66d":
-        env_version = str(config.get("environment_version", expected_version_for_obs_mode(obs_mode)))
-    else:
-        env_version = expected_version_for_obs_mode(obs_mode)  # obs91 teacher (never deployable)
+    env_version = expected_version_for_obs_mode(obs_mode)
 
     total_steps = int(args.steps or training["total_timesteps"])
     seed = int(training["seed"] if args.seed is None else args.seed)
