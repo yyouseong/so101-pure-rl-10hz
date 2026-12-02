@@ -222,9 +222,35 @@ class ActorFreezeCallback(BaseCallback):
     ``train/active_critic_lr``.
     """
 
-    def __init__(self, freeze_steps: int, critic_freeze_lr: Optional[float] = None, verbose: int = 0) -> None:
+    def __init__(
+        self,
+        freeze_steps: int,
+        critic_freeze_lr: Optional[float] = None,
+        verbose: int = 0,
+        max_freeze_steps: int = 0,
+        plateau_tol: float = 0.05,
+        plateau_interval: int = 2000,
+        probe_size: int = 2048,
+    ) -> None:
+        """``max_freeze_steps > freeze_steps`` enables the critic-plateau unfreeze: after the minimum
+        ``freeze_steps`` the actor stays frozen until the probe value ``mean min_i Q_i(s, a_det(s))``
+        over a fixed replay-buffer probe set changes by at most ``plateau_tol * max(1, |Q|)`` on two
+        consecutive checks ``plateau_interval`` timesteps apart, or ``max_freeze_steps`` is reached.
+        ``max_freeze_steps <= freeze_steps`` (default 0) = legacy fixed-length freeze."""
         super().__init__(verbose)
         self.freeze_steps = max(0, int(freeze_steps))
+        self.max_freeze_steps = max(0, int(max_freeze_steps))
+        plateau_tol = float(plateau_tol)
+        if not (math.isfinite(plateau_tol) and plateau_tol > 0.0):
+            raise ValueError(f"plateau_tol must be a positive finite float, got {plateau_tol!r}")
+        self.plateau_tol = plateau_tol
+        self.plateau_interval = max(1, int(plateau_interval))
+        self.probe_size = max(1, int(probe_size))
+        self._probe_obs: Any = None
+        self._q_history: list[float] = []
+        self._last_probe_step: Optional[int] = None
+        self._stable_checks = 0
+        self.unfreeze_reason: Optional[str] = None
         if critic_freeze_lr is not None:
             critic_freeze_lr = float(critic_freeze_lr)
             if not (math.isfinite(critic_freeze_lr) and critic_freeze_lr > 0.0):
@@ -386,14 +412,64 @@ class ActorFreezeCallback(BaseCallback):
             self._freeze()
         self._log_state()
 
+    # ------------------------------------------------------------------ critic-plateau probe
+    @property
+    def plateau_enabled(self) -> bool:
+        return self.max_freeze_steps > self.freeze_steps
+
+    def _probe_q(self) -> Optional[float]:
+        import torch
+
+        rb = getattr(self.model, "replay_buffer", None)
+        if self._probe_obs is None:
+            if rb is None or int(rb.size()) * int(getattr(rb, "n_envs", 1)) < self.probe_size:
+                return None
+            # Fixed probe set (drawn once): the probe value only moves when the critic moves.
+            self._probe_obs = rb.sample(self.probe_size, env=getattr(self.model, "_vec_normalize_env", None)).observations
+        policy = self.model.policy
+        with torch.no_grad():
+            act = policy.actor(self._probe_obs, deterministic=True)
+            q_all = torch.cat(policy.critic(self._probe_obs, act), dim=1)
+            return float(torch.min(q_all, dim=1).values.mean().item())
+
+    def _plateau_reached(self) -> bool:
+        step = int(self.num_timesteps)
+        if self._last_probe_step is not None and step - self._last_probe_step < self.plateau_interval:
+            return False
+        q = self._probe_q()
+        if q is None:
+            return False
+        self._last_probe_step = step
+        if self._q_history:
+            prev = self._q_history[-1]
+            stable = abs(q - prev) <= self.plateau_tol * max(1.0, abs(q))
+            self._stable_checks = self._stable_checks + 1 if stable else 0
+        self._q_history.append(q)
+        self.logger.record("train/freeze_q_probe", q)
+        return self._stable_checks >= 2
+
     def _on_step(self) -> bool:
         if self.frozen:
-            if self.num_timesteps >= self.start_timesteps + self.freeze_steps:
+            elapsed = self.num_timesteps - self.start_timesteps
+            reason: Optional[str] = None
+            if not self.plateau_enabled:
+                if elapsed >= self.freeze_steps:
+                    reason = "fixed"
+            elif elapsed >= self.max_freeze_steps:
+                reason = "max_freeze"
+            elif elapsed >= self.freeze_steps and self._plateau_reached():
+                reason = "critic_plateau"
+            elif elapsed < self.freeze_steps and self.plateau_enabled:
+                self._plateau_reached()  # keep the probe history warm during the minimum freeze
+            if reason is not None:
                 self._unfreeze()
                 self.unfrozen_at = int(self.num_timesteps)
+                self.unfreeze_reason = reason
                 if self.verbose:
+                    q_txt = f" q_probe={self._q_history[-1]:.3f}" if self._q_history else ""
                     print(
-                        f"  [ACTOR-FREEZE] actor unfrozen @{self.num_timesteps} (lr -> {self._base_lr:g})",
+                        f"  [ACTOR-FREEZE] actor unfrozen @{self.num_timesteps} ({reason}{q_txt}) "
+                        f"(lr -> {self._base_lr:g})",
                         flush=True,
                     )
             else:
@@ -419,7 +495,8 @@ class ActorAnchorCallback(BaseCallback):
     Each ``_on_step`` while the actor is trainable runs ``anchor_updates`` Adam steps on
     ``MSE(tanh(mean), tanh(ref_mean)) + log_std_coef * MSE(log_std, ref_log_std)`` over replay-buffer
     observations, at ``lr = anchor_lr * lambda`` with
-    ``lambda = max(0, 1 - (num_timesteps - decay_start) / anchor_steps)``.
+    ``lambda = max(lambda_floor, 1 - (num_timesteps - decay_start) / anchor_steps)``
+    (``lambda_floor > 0`` keeps a persistent behaviour-cloning pull for the whole run).
 
     Interaction with ``ActorFreezeCallback`` (must come BEFORE this callback in ``CallbackList``):
     while every actor parameter has ``requires_grad = False`` nothing happens (no update, decay not
@@ -436,8 +513,13 @@ class ActorAnchorCallback(BaseCallback):
         batch_size: int = 512,
         log_interval: int = 1000,
         verbose: int = 0,
+        lambda_floor: float = 0.0,
     ) -> None:
         super().__init__(verbose)
+        lambda_floor = float(lambda_floor)
+        if not (math.isfinite(lambda_floor) and 0.0 <= lambda_floor <= 1.0):
+            raise ValueError(f"lambda_floor must be in [0, 1], got {lambda_floor!r}")
+        self.lambda_floor = lambda_floor
         anchor_steps = int(anchor_steps)
         if anchor_steps < 0:
             raise ValueError(f"anchor_steps must be >= 0, got {anchor_steps!r}")
@@ -547,7 +629,7 @@ class ActorAnchorCallback(BaseCallback):
             if self.verbose:
                 print(f"  [ACTOR-ANCHOR] decay starts @{self._decay_start_step} (over {self.anchor_steps})", flush=True)
         elapsed = max(0, int(self.num_timesteps) - int(self._decay_start_step))
-        lam = max(0.0, 1.0 - float(elapsed) / float(max(1, self.anchor_steps)))
+        lam = max(self.lambda_floor, 1.0 - float(elapsed) / float(max(1, self.anchor_steps)))
         self._last_lambda = lam
         if lam > 0.0:
             self._anchor_update(lam)
@@ -555,6 +637,142 @@ class ActorAnchorCallback(BaseCallback):
             self.logger.record("train/anchor_lambda", float(self._last_lambda))
             if self._last_loss is not None:
                 self.logger.record("train/anchor_loss", float(self._last_loss))
+            self._last_log_step = int(self.num_timesteps)
+        return True
+
+
+class QBCActorCallback(BaseCallback):
+    """TD3+BC-style actor updates for SAC fine-tuning from a distilled policy (anti-collapse).
+
+    SB3's own actor update stays OFF for the whole run (``ActorFreezeCallback`` with an unbounded
+    window); this callback is the only thing that moves the actor, with ONE combined loss per Adam step
+
+        ``L = -alpha * mean(min_i Q_i(s, a)) / mean|min_i Q_i(s, a)|.detach()
+               + MSE(a, a_ref(s)) + log_std_coef * MSE(log_std, log_std_ref(s))``,  ``a = tanh(mean(s))``
+
+    over replay observations, where ``a_ref`` / ``log_std_ref`` come from a frozen snapshot of the actor
+    at ``learn()`` start (the DAgger student). Why: with a fresh Adam state the plain SAC actor update
+    behaves like sign-SGD along dQ/da of a critic that is wrong off the student's action manifold, and
+    the policy collapses within tens of updates; a separate BC optimizer cannot balance that, a single
+    loss with the Q term normalised to the BC scale (TD3+BC) can. ``alpha`` = RL vs BC trade-off.
+
+    Updates start ``start_after`` timesteps into ``learn()`` (critic warm-up). No SAC / policy subclass:
+    the snapshot and the Adam live only on this callback, the saved ``.zip`` is a plain SB3 ``SAC``.
+    """
+
+    def __init__(
+        self,
+        alpha: float,
+        updates: int = 8,
+        lr: float = 3e-5,
+        batch_size: int = 512,
+        log_std_coef: float = 0.05,
+        start_after: int = 0,
+        log_interval: int = 1000,
+        verbose: int = 0,
+    ) -> None:
+        super().__init__(verbose)
+        alpha = float(alpha)
+        if not (math.isfinite(alpha) and alpha > 0.0):
+            raise ValueError(f"alpha must be a positive finite float, got {alpha!r}")
+        lr = float(lr)
+        if not (math.isfinite(lr) and lr > 0.0):
+            raise ValueError(f"lr must be a positive finite float, got {lr!r}")
+        if int(updates) < 1 or int(batch_size) < 1 or int(start_after) < 0:
+            raise ValueError("updates / batch_size must be >= 1 and start_after >= 0")
+        self.alpha = alpha
+        self.updates = int(updates)
+        self.lr = lr
+        self.batch_size = int(batch_size)
+        self.log_std_coef = float(log_std_coef)
+        self.start_after = int(start_after)
+        self.log_interval = max(1, int(log_interval))
+        self.ref_actor: Any = None
+        self.opt: Any = None
+        self.start_timesteps = 0
+        self.started_at: Optional[int] = None
+        self.total_updates = 0
+        self._last_log_step = 0
+        self._stats: Dict[str, float] = {}
+
+    def _on_training_start(self) -> None:
+        import torch
+
+        actor = self.model.policy.actor
+        memo: Dict[int, Any] = {}
+        sb3_actor_opt = getattr(actor, "optimizer", None)
+        if sb3_actor_opt is not None:
+            memo[id(sb3_actor_opt)] = None
+        action_dist = getattr(actor, "action_dist", None)
+        if action_dist is not None:
+            for value in vars(action_dist).values():
+                if isinstance(value, (torch.Tensor, torch.distributions.Distribution)):
+                    memo[id(value)] = None
+        self.ref_actor = copy.deepcopy(actor, memo).eval()
+        for p in self.ref_actor.parameters():
+            p.requires_grad_(False)
+        self.opt = torch.optim.Adam(actor.parameters(), lr=self.lr)
+        self.start_timesteps = int(self.num_timesteps)
+        self._last_log_step = int(self.num_timesteps)
+
+    def _update(self) -> None:
+        import torch
+        import torch.nn.functional as F
+
+        rb = getattr(self.model, "replay_buffer", None)
+        if rb is None or int(rb.size()) * int(getattr(rb, "n_envs", 1)) < self.batch_size:
+            return
+        policy = self.model.policy
+        actor, critic = policy.actor, policy.critic
+        flags = [p.requires_grad for p in actor.parameters()]
+        critic_flags = [p.requires_grad for p in critic.parameters()]
+        for p in actor.parameters():
+            p.requires_grad_(True)
+        for p in critic.parameters():
+            p.requires_grad_(False)  # Q is a fixed objective here: no critic grads / no critic drift
+        policy.set_training_mode(True)
+        q_vals, bc_vals = [], []
+        try:
+            for _ in range(self.updates):
+                obs = rb.sample(self.batch_size, env=getattr(self.model, "_vec_normalize_env", None)).observations
+                with torch.no_grad():
+                    ref_mean, ref_log_std, _ = self.ref_actor.get_action_dist_params(obs)
+                    a_ref = torch.tanh(ref_mean)
+                mean, log_std, _ = actor.get_action_dist_params(obs)
+                a = torch.tanh(mean)
+                q = torch.min(torch.cat(critic(obs, a), dim=1), dim=1).values
+                lam = self.alpha / q.abs().mean().detach().clamp_min(1e-6)
+                bc = F.mse_loss(a, a_ref)
+                loss = -lam * q.mean() + bc + self.log_std_coef * F.mse_loss(log_std, ref_log_std)
+                self.opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
+                self.opt.step()
+                q_vals.append(float(q.mean().detach().item()))
+                bc_vals.append(float(bc.detach().item()))
+        finally:
+            self.opt.zero_grad(set_to_none=True)
+            for p, f in zip(actor.parameters(), flags):
+                p.requires_grad_(f)
+                p.grad = None
+            for p, f in zip(critic.parameters(), critic_flags):
+                p.requires_grad_(f)
+            policy.set_training_mode(False)
+        self.total_updates += len(q_vals)
+        if q_vals:
+            self._stats = {"qbc_q": float(np.mean(q_vals)), "qbc_bc": float(np.mean(bc_vals))}
+
+    def _on_step(self) -> bool:
+        if self.ref_actor is None or self.num_timesteps - self.start_timesteps < self.start_after:
+            return True
+        if self.started_at is None:
+            self.started_at = int(self.num_timesteps)
+            if self.verbose:
+                print(f"  [QBC] actor updates start @{self.started_at} (alpha={self.alpha:g})", flush=True)
+        self._update()
+        if self.num_timesteps - self._last_log_step >= self.log_interval and self._stats:
+            for key, value in self._stats.items():
+                self.logger.record(f"train/{key}", value)
             self._last_log_step = int(self.num_timesteps)
         return True
 
@@ -1019,6 +1237,55 @@ def main() -> None:
         help="ActorAnchorCallback: anchor the actor to its start-of-learn() snapshot with weight decayed "
         "linearly 1 -> 0 over N timesteps from the first unfrozen step (0 = disabled).",
     )
+    parser.add_argument(
+        "--anchor-floor",
+        type=float,
+        default=0.0,
+        help="Lower bound of the anchor lambda in [0, 1] (0 = legacy decay to 0; >0 = persistent BC pull).",
+    )
+    parser.add_argument(
+        "--max-freeze-steps",
+        type=int,
+        default=0,
+        help="Critic-plateau unfreeze: keep the actor frozen after --actor-freeze-steps until the Q probe "
+        "settles (--plateau-tol) or this many timesteps (0 = legacy fixed freeze).",
+    )
+    parser.add_argument(
+        "--plateau-tol",
+        type=float,
+        default=0.05,
+        help="Relative Q-probe change per --plateau-interval that counts as settled (2 checks in a row).",
+    )
+    parser.add_argument("--plateau-interval", type=int, default=2000, help="Timesteps between Q-probe checks.")
+    parser.add_argument(
+        "--qbc-alpha",
+        type=float,
+        default=0.0,
+        help="TD3+BC-style actor fine-tuning (0 = off): SB3's actor update stays off for the whole run and "
+        "QBCActorCallback minimises -alpha*Q/mean|Q| + MSE(a, a_start) instead.",
+    )
+    parser.add_argument("--qbc-updates", type=int, default=8, help="QBC Adam steps per env step.")
+    parser.add_argument("--qbc-lr", type=float, default=3e-5, help="QBC actor Adam lr.")
+    parser.add_argument("--qbc-batch-size", type=int, default=512, help="QBC replay batch size.")
+    parser.add_argument(
+        "--qbc-start",
+        type=int,
+        default=0,
+        help="Timesteps of critic-only warm-up before the QBC actor updates start.",
+    )
+    parser.add_argument(
+        "--rollback-drop",
+        type=float,
+        default=0.0,
+        help="Rollback guard (0 = off): validate the start policy, then whenever mean(clean, stress) success "
+        "falls more than this below the best seen, restore the last good actor/critic weights.",
+    )
+    parser.add_argument(
+        "--max-rollbacks",
+        type=int,
+        default=3,
+        help="Stop training after this many rollbacks (the best policy stays in policy_best.zip).",
+    )
     parser.add_argument("--anchor-lr", type=float, default=1.5e-4, help="Anchor Adam lr (scaled by lambda).")
     parser.add_argument("--anchor-updates", type=int, default=4, help="Anchor Adam steps per callback step.")
     parser.add_argument(
@@ -1100,6 +1367,35 @@ def main() -> None:
         parser.error("--anchor-log-std-coef must be a finite float >= 0")
     if args.anchor_batch_size < 1:
         parser.error("--anchor-batch-size must be >= 1")
+    if not (math.isfinite(args.anchor_floor) and 0.0 <= args.anchor_floor <= 1.0):
+        parser.error("--anchor-floor must be in [0, 1]")
+    if args.anchor_floor > 0.0 and args.anchor_steps <= 0:
+        parser.error("--anchor-floor requires --anchor-steps > 0")
+    if args.max_freeze_steps < 0:
+        parser.error("--max-freeze-steps must be >= 0")
+    if args.max_freeze_steps > 0 and args.max_freeze_steps <= args.actor_freeze_steps:
+        parser.error("--max-freeze-steps must exceed --actor-freeze-steps (the minimum freeze)")
+    if args.max_freeze_steps > 0 and args.actor_freeze_steps <= 0:
+        parser.error("--max-freeze-steps requires --actor-freeze-steps > 0")
+    if not (math.isfinite(args.plateau_tol) and args.plateau_tol > 0.0):
+        parser.error("--plateau-tol must be a positive finite float")
+    if args.plateau_interval < 1:
+        parser.error("--plateau-interval must be >= 1")
+    if not (math.isfinite(args.rollback_drop) and 0.0 <= args.rollback_drop < 1.0):
+        parser.error("--rollback-drop must be in [0, 1)")
+    if args.max_rollbacks < 0:
+        parser.error("--max-rollbacks must be >= 0")
+    if not (math.isfinite(args.qbc_alpha) and args.qbc_alpha >= 0.0):
+        parser.error("--qbc-alpha must be a finite float >= 0")
+    if args.qbc_alpha > 0.0:
+        if args.anchor_steps > 0 or args.max_freeze_steps > 0 or args.actor_freeze_steps > 0:
+            parser.error("--qbc-alpha replaces --anchor-steps / --actor-freeze-steps / --max-freeze-steps")
+        if args.resume is None:
+            parser.error("--qbc-alpha requires --resume (it fine-tunes a distilled policy)")
+        if args.qbc_updates < 1 or args.qbc_batch_size < 1 or args.qbc_start < 0:
+            parser.error("--qbc-updates / --qbc-batch-size must be >= 1 and --qbc-start >= 0")
+        if not (math.isfinite(args.qbc_lr) and args.qbc_lr > 0.0):
+            parser.error("--qbc-lr must be a positive finite float")
     if args.run_name and Path(args.run_name).name != args.run_name:
         parser.error("--run-name must be a directory name")
     resume_path: Optional[Path] = None
@@ -1577,6 +1873,14 @@ def main() -> None:
             self.early_clean = float(training.get("early_stop_clean_success", 0.967))
             self.early_stress = float(training.get("early_stop_stress_success", 0.933))
             self.early_max_col = float(training.get("early_stop_max_collision", 0.0))
+            # Rollback guard (training-time only; nothing of it is saved into the .zip).
+            self.rollback_drop = float(args.rollback_drop)
+            self.max_rollbacks = int(args.max_rollbacks)
+            self.rollbacks: list[Dict[str, Any]] = []
+            self.best_success_mean = -math.inf
+            self._good_state: Optional[Dict[str, Any]] = None
+            self._good_log_ent: Any = None
+            self._good_step: Optional[int] = None
             self.csv_path = run_directory / "evaluations" / "history.csv"
             self.csv_path.parent.mkdir(parents=True, exist_ok=True)
             with self.csv_path.open("w", newline="", encoding="utf-8") as stream:
@@ -1602,6 +1906,56 @@ def main() -> None:
 
         def _on_training_start(self) -> None:
             self._last_step = self.num_timesteps
+            if self.rollback_drop > 0.0:
+                # Reference point: the start (resumed) policy is validated -- and kept as policy_best
+                # unless something better appears -- before any gradient step can move it.
+                print("  [ROLLBACK] validating the start policy as the reference", flush=True)
+                self.run_validation()
+
+        def _snapshot(self) -> None:
+            self._good_state = {k: v.detach().clone() for k, v in self.model.policy.state_dict().items()}
+            log_ent = getattr(self.model, "log_ent_coef", None)
+            self._good_log_ent = None if log_ent is None else log_ent.detach().clone()
+            self._good_step = int(self.num_timesteps)
+
+        def _rollback(self, success_mean: float) -> None:
+            assert self._good_state is not None
+            self.model.policy.load_state_dict(self._good_state)
+            log_ent = getattr(self.model, "log_ent_coef", None)
+            if log_ent is not None and self._good_log_ent is not None:
+                log_ent.data.copy_(self._good_log_ent)
+            # Fresh Adam moments: the drifted momentum would push straight back into the collapse.
+            for opt in (
+                self.model.policy.actor.optimizer,
+                self.model.policy.critic.optimizer,
+                getattr(self.model, "ent_coef_optimizer", None),
+            ):
+                if opt is not None:
+                    opt.state.clear()
+            self.rollbacks.append(
+                {"step": int(self.num_timesteps), "to_step": self._good_step, "success_mean": success_mean}
+            )
+            print(
+                f"  [ROLLBACK {len(self.rollbacks)}/{self.max_rollbacks}] success_mean={success_mean:.3f} < "
+                f"best {self.best_success_mean:.3f} - {self.rollback_drop:.3f} -> weights restored from "
+                f"@{self._good_step}",
+                flush=True,
+            )
+
+        def _guard(self, c_res: Dict[str, Any], s_res: Dict[str, Any]) -> bool:
+            """Returns False when training must stop (too many rollbacks)."""
+            if self.rollback_drop <= 0.0:
+                return True
+            success_mean = 0.5 * (float(c_res["success_rate"]) + float(s_res["success_rate"]))
+            if self._good_state is None or success_mean >= self.best_success_mean - self.rollback_drop:
+                self.best_success_mean = max(self.best_success_mean, success_mean)
+                self._snapshot()
+                return True
+            self._rollback(success_mean)
+            if len(self.rollbacks) > self.max_rollbacks:
+                print(f"  [ROLLBACK] limit {self.max_rollbacks} exceeded -> stopping training", flush=True)
+                return False
+            return True
 
         def run_validation(self) -> bool:
             t0 = time.monotonic()
@@ -1700,7 +2054,8 @@ def main() -> None:
                 self.stop_step = int(self.num_timesteps)
                 self.model.save(str(run_directory / "policy_converged"))
                 print(f"  [EARLY STOP] Converged at {self.num_timesteps} steps!", flush=True)
-            return not should_stop
+                return False
+            return self._guard(c_res, s_res)
 
         def _on_step(self) -> bool:
             if self.num_timesteps - self._last_step < self.val_interval:
@@ -1804,9 +2159,29 @@ def main() -> None:
     elif curriculum_mode == "progress":
         callback_items.append(CurriculumCallback())
     actor_freeze_callback: Optional[ActorFreezeCallback] = None
-    if actor_freeze_steps > 0:
+    qbc_callback: Optional[QBCActorCallback] = None
+    if args.qbc_alpha > 0.0:
+        # SB3's own actor update is off for the WHOLE run; QBCActorCallback (after it in the list) is the
+        # only actor optimiser. _on_training_end of the freeze callback restores a clean actor for saving.
+        actor_freeze_callback = ActorFreezeCallback(10**15, critic_freeze_lr=critic_freeze_lr, verbose=1)
+        qbc_callback = QBCActorCallback(
+            float(args.qbc_alpha),
+            updates=int(args.qbc_updates),
+            lr=float(args.qbc_lr),
+            batch_size=int(args.qbc_batch_size),
+            start_after=int(args.qbc_start),
+            log_interval=int(training.get("ent_floor_log_interval", 1000)),
+            verbose=1,
+        )
+        callback_items += [actor_freeze_callback, qbc_callback]
+    elif actor_freeze_steps > 0:
         actor_freeze_callback = ActorFreezeCallback(
-            actor_freeze_steps, critic_freeze_lr=critic_freeze_lr, verbose=1
+            actor_freeze_steps,
+            critic_freeze_lr=critic_freeze_lr,
+            verbose=1,
+            max_freeze_steps=int(args.max_freeze_steps),
+            plateau_tol=float(args.plateau_tol),
+            plateau_interval=int(args.plateau_interval),
         )
         callback_items.append(actor_freeze_callback)
     # STRICTLY AFTER ActorFreezeCallback: on the unfreeze step the freeze callback restores
@@ -1821,6 +2196,7 @@ def main() -> None:
             batch_size=anchor_batch_size,
             log_interval=int(training.get("ent_floor_log_interval", 1000)),
             verbose=1,
+            lambda_floor=float(args.anchor_floor),
         )
         callback_items.append(actor_anchor_callback)
     callback_items += [
@@ -1863,6 +2239,23 @@ def main() -> None:
             + (f" | warmup={warmup_collected}" if warmup_collected else "")
             + (f" | actor_freeze={actor_freeze_steps}" if actor_freeze_steps else "")
             + (f" critic_freeze_lr={critic_freeze_lr:g}" if critic_freeze_lr is not None else "")
+            + (
+                f" max_freeze={args.max_freeze_steps} plateau_tol={args.plateau_tol:g}"
+                if args.max_freeze_steps > 0
+                else ""
+            )
+            + (f" | anchor_floor={args.anchor_floor:g}" if args.anchor_floor > 0 else "")
+            + (
+                f" | qbc alpha={args.qbc_alpha:g} updates={args.qbc_updates} lr={args.qbc_lr:g} "
+                f"start={args.qbc_start}"
+                if args.qbc_alpha > 0
+                else ""
+            )
+            + (
+                f" | rollback_drop={args.rollback_drop:g} max_rollbacks={args.max_rollbacks}"
+                if args.rollback_drop > 0
+                else ""
+            )
             + (f" | max_ent_coef={max_ent_coef:g}" if max_ent_coef is not None else "")
             + (f" | gamma={float(model.gamma):g}" if gamma_override is not None else "")
             + (
@@ -1921,6 +2314,17 @@ def main() -> None:
             "anchor_total_updates": (
                 0 if actor_anchor_callback is None else int(actor_anchor_callback._total_anchor_updates)
             ),
+            "anchor_floor": float(args.anchor_floor),
+            "max_freeze_steps": int(args.max_freeze_steps),
+            "unfreeze_reason": None if actor_freeze_callback is None else actor_freeze_callback.unfreeze_reason,
+            "rollback_drop": float(args.rollback_drop),
+            "rollbacks": validation_callback.rollbacks,
+            "qbc_alpha": float(args.qbc_alpha),
+            "qbc_updates": int(args.qbc_updates),
+            "qbc_lr": float(args.qbc_lr),
+            "qbc_start": int(args.qbc_start),
+            "qbc_started_at": None if qbc_callback is None else qbc_callback.started_at,
+            "qbc_total_updates": 0 if qbc_callback is None else int(qbc_callback.total_updates),
             "curriculum_mode": curriculum_mode,
             "curriculum_final_level": None if gated is None else int(gated.level),
             "curriculum_final_substep": None if gated is None else int(gated.substep),

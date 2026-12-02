@@ -126,6 +126,19 @@ def dagger_beta(k: int, iterations: int, beta_start: float, beta_end: float) -> 
     return float(beta_end + (beta_start - beta_end) * frac)
 
 
+def dagger_selection_score(
+    clean: Dict[str, Any], stress: Dict[str, Any], collision_weight: float = 2.0
+) -> Tuple[float, float, float]:
+    """Best-iteration score: ``train._compute_validation_score`` with a configurable collision weight
+    in ``score[0] = succ_c + succ_s - collision_weight * (col_c + col_s)`` (2.0 = identical to legacy)."""
+    base = _compute_validation_score(clean, stress)
+    if float(collision_weight) == 2.0:
+        return base
+    succ = float(clean["success_rate"]) + float(stress["success_rate"])
+    col = float(clean["collision_rate"]) + float(stress["collision_rate"])
+    return (round(succ - float(collision_weight) * col, 4), base[1], base[2])
+
+
 def cosine_lr(k: int, iterations: int, lr: float, lr_end: float) -> float:
     """Cosine-annealed distillation lr: ``lr`` at k=0 -> ``lr_end`` at k=iterations-1."""
     if int(iterations) <= 1:
@@ -217,6 +230,9 @@ class DAggerDataset:
         self.act_dim = int(act_dim)
         self.obs_priv = np.zeros((self.capacity, self.obs_dim), dtype=np.float32)
         self.target_actions = np.zeros((self.capacity, self.act_dim), dtype=np.float32)
+        # Per-row sampling weight (1 = uniform) and "row (i + 1) % capacity is this episode's next step".
+        self.weights = np.ones(self.capacity, dtype=np.float32)
+        self.next_ok = np.zeros(self.capacity, dtype=bool)
         self.ptr = 0
         self.size = 0
         self.total_added = 0
@@ -240,7 +256,15 @@ class DAggerDataset:
         """View (no copy) of the 66D actor observations: ``obs_priv[:, :OBS_SIZE]``."""
         return self.obs_priv[:, :OBS_SIZE]
 
-    def add_batch(self, obs: np.ndarray, act: np.ndarray) -> None:
+    def add_batch(
+        self,
+        obs: np.ndarray,
+        act: np.ndarray,
+        weights: Optional[np.ndarray] = None,
+        next_ok: Optional[np.ndarray] = None,
+    ) -> None:
+        """Append ``n`` rows. ``weights`` (default 1) / ``next_ok`` (default False) are per row; a whole
+        episode should be added in one call with ``next_ok = [True] * (n - 1) + [False]``."""
         obs = np.asarray(obs, dtype=np.float32)
         act = np.asarray(act, dtype=np.float32)
         if obs.ndim == 1:
@@ -256,13 +280,27 @@ class DAggerDataset:
         n = int(obs.shape[0])
         if n == 0:
             return
+        w = np.ones(n, dtype=np.float32) if weights is None else np.asarray(weights, dtype=np.float32).reshape(-1)
+        nx = np.zeros(n, dtype=bool) if next_ok is None else np.asarray(next_ok, dtype=bool).reshape(-1)
+        if w.shape != (n,) or nx.shape != (n,):
+            raise ValueError(f"weights / next_ok must have shape ({n},)")
+        if not (np.all(np.isfinite(w)) and np.all(w > 0.0)):
+            raise ValueError("weights must be finite and > 0")
+        nx = nx.copy()
+        nx[-1] = False  # a batch never links past its own last row
         self.total_added += n
         if n >= self.capacity:
             obs, act = obs[-self.capacity :], act[-self.capacity :]
+            w, nx = w[-self.capacity :], nx[-self.capacity :]
             n = self.capacity
         idx = (self.ptr + np.arange(n)) % self.capacity
+        # Ring consistency: the row before ``idx[0]`` is the previous batch's last row (next_ok False by
+        # contract) and every new row's successor is either a new row or flagged False -> no row ever
+        # points at a foreign episode, even when older episodes are overwritten.
         self.obs_priv[idx] = obs
         self.target_actions[idx] = act
+        self.weights[idx] = w
+        self.next_ok[idx] = nx
         self.ptr = int((self.ptr + n) % self.capacity)
         self.size = int(min(self.capacity, self.size + n))
 
@@ -330,8 +368,13 @@ def collect_dagger_episodes(
     dataset: DAggerDataset,
     keep_failed_steps: int = KEEP_FAILED_STEPS_DEFAULT,
     phase_c_dr: Optional[DRConfig] = None,
+    lift_weight: float = 1.0,
 ) -> Dict[str, Any]:
     """Collect ``n_episodes`` full ``ready`` episodes; label every visited state with the teacher.
+
+    ``lift_weight`` (>= 1): sampling weight of the grasp -> lift window, i.e. steps whose resulting
+    state has ``stage_idx >= 1`` (grasp reached) while ``has_lifted`` is still False -- the window of
+    the dominant student failures (grasp without valid lift / drag-in). 1.0 = uniform (legacy).
 
     Each step: ``a_teacher = teacher(obs_priv)``, ``a_student = student(obs_priv[:, :66])``; the executed
     action is ``a_teacher`` with probability ``beta`` (per env, per step), else ``a_student``.
@@ -351,10 +394,15 @@ def collect_dagger_episodes(
     if obs_dim not in TEACHER_OBS_DIMS:
         raise ValueError(f"DAgger dataset must store a full teacher obs {TEACHER_OBS_DIMS}, got {obs_dim}")
     keep_failed = int(keep_failed_steps)
+    lift_w = float(lift_weight)
+    if not (math.isfinite(lift_w) and lift_w >= 1.0):
+        raise ValueError(f"lift_weight must be a finite float >= 1, got {lift_weight!r}")
     n_envs = int(vec_env.num_envs)
     obs = np.zeros((n_envs, obs_dim), dtype=np.float32)
     ep_obs: list[list[np.ndarray]] = [[] for _ in range(n_envs)]
     ep_act: list[list[np.ndarray]] = [[] for _ in range(n_envs)]
+    ep_w: list[list[float]] = [[] for _ in range(n_envs)]
+    lift_window_steps = 0
     next_seed = int(seed_start)
     episodes_done = 0
     steps = 0
@@ -382,6 +430,7 @@ def collect_dagger_episodes(
             obs[i] = o_arr
             ep_obs[i] = []
             ep_act[i] = []
+            ep_w[i] = []
             active[i] = True
         while active.any():
             obs_66d = np.ascontiguousarray(obs[:, :OBSERVATION_SIZE])
@@ -399,6 +448,11 @@ def collect_dagger_episodes(
             steps += int(active.sum())
             teacher_steps += int((use_teacher & active).sum())
             new_obs, _rew, dones, infos = vec_env.step(actions)
+            for i in np.flatnonzero(active):
+                # Weight of the state just labelled, from the state its action led to (one-step lag).
+                in_window = int(infos[i].get("stage_idx", 0)) >= 1 and not bool(infos[i].get("has_lifted", False))
+                lift_window_steps += int(in_window)
+                ep_w[i].append(lift_w if in_window else 1.0)
             for i in range(n_envs):
                 if active[i] and bool(dones[i]):
                     active[i] = False
@@ -408,13 +462,19 @@ def collect_dagger_episodes(
                     n_ep = len(ep_obs[i])
                     n_keep = n_ep if (success or keep_failed <= 0) else min(n_ep, keep_failed)
                     if n_keep > 0:
-                        dataset.add_batch(np.stack(ep_obs[i][:n_keep]), np.stack(ep_act[i][:n_keep]))
+                        dataset.add_batch(
+                            np.stack(ep_obs[i][:n_keep]),
+                            np.stack(ep_act[i][:n_keep]),
+                            weights=np.asarray(ep_w[i][:n_keep], dtype=np.float32),
+                            next_ok=np.arange(n_keep) < n_keep - 1,
+                        )
                     steps_kept += n_keep
                     steps_dropped += n_ep - n_keep
                     episode_lengths.append(n_ep)
                     episode_successes.append(success)
                     ep_obs[i] = []
                     ep_act[i] = []
+                    ep_w[i] = []
             new_obs_arr = np.asarray(new_obs, dtype=np.float32)
             if new_obs_arr.shape != (n_envs, obs_dim):
                 raise ValueError(f"rollout env obs shape {new_obs_arr.shape} != ({n_envs}, {obs_dim})")
@@ -430,6 +490,7 @@ def collect_dagger_episodes(
         "episode_successes": episode_successes,
         "teacher_action_frac": float(teacher_steps / max(1, steps)),
         "rollout_success_rate": float(successes / max(1, episodes_done)),
+        "lift_window_frac": float(lift_window_steps / max(1, steps)),
         "dr_counts": dr_counts,
         "next_seed": int(next_seed),
     }
@@ -443,23 +504,38 @@ def train_student_actor(
     epochs: int,
     batch_size: int,
     generator_seed: int,
+    smooth_coef: float = 0.0,
 ) -> float:
     """Regress ``tanh(mean)`` of the SB3 SAC actor onto the teacher actions (+ log-std anchor).
 
     ``loss = 0.5 * MSE + 0.5 * SmoothL1(beta=0.1) + STD_ANCHOR_COEF * MSE(log_std, STD_ANCHOR_LOG_STD)``
-    (the SmoothL1 half is linear beyond 0.1, i.e. robust to the remaining outlier labels).
+    (the SmoothL1 half is linear beyond 0.1, i.e. robust to the remaining outlier labels)
+    ``+ smooth_coef * mean((tanh(mean(o_{t+1})) - tanh(mean(o_t)))^2)`` over rows whose successor is the
+    same episode's next step (``dataset.next_ok``) -- the deployment RMS(Δa) metric squared.
+
+    Rows are drawn uniformly (``randperm``, legacy) unless ``dataset.weights`` is non-uniform, in which
+    case each epoch draws ``size`` rows with replacement proportional to the weights.
     """
     import torch
     import torch.nn.functional as F
 
     if dataset.size == 0 or int(epochs) <= 0:
         return float("nan")
+    smooth = float(smooth_coef)
+    if not (math.isfinite(smooth) and smooth >= 0.0):
+        raise ValueError(f"smooth_coef must be a finite float >= 0, got {smooth_coef!r}")
     actor = student.policy.actor
     device = student.device
-    # 66D actor obs == obs_91d[:, :OBS_SIZE] (bit-identical prefix of the stored privileged obs).
-    obs_all = torch.as_tensor(np.ascontiguousarray(dataset.obs[: dataset.size, :OBS_SIZE]), device=device)
-    act_all = torch.as_tensor(dataset.act[: dataset.size], device=device)
     n = int(dataset.size)
+    # 66D actor obs == obs_91d[:, :OBS_SIZE] (bit-identical prefix of the stored privileged obs).
+    obs_all = torch.as_tensor(np.ascontiguousarray(dataset.obs[:n, :OBS_SIZE]), device=device)
+    act_all = torch.as_tensor(dataset.act[:n], device=device)
+    weights_np = np.asarray(getattr(dataset, "weights", np.ones(dataset.capacity, np.float32))[:n], dtype=np.float64)
+    weighted = bool(np.any(weights_np != weights_np[0]))
+    weights_t = torch.as_tensor(weights_np, dtype=torch.float64) if weighted else None
+    next_ok_t = (
+        torch.as_tensor(np.asarray(dataset.next_ok[:n], dtype=bool), device=device) if smooth > 0.0 else None
+    )
     bs = max(1, int(batch_size))
     gen = torch.Generator(device="cpu")
     gen.manual_seed(int(generator_seed))
@@ -467,7 +543,10 @@ def train_student_actor(
     last_epoch_losses: list[float] = []
     try:
         for _epoch in range(int(epochs)):
-            perm = torch.randperm(n, generator=gen).to(device)
+            if weights_t is not None:
+                perm = torch.multinomial(weights_t, n, replacement=True, generator=gen).to(device)
+            else:
+                perm = torch.randperm(n, generator=gen).to(device)
             last_epoch_losses = []
             for start in range(0, n, bs):
                 idx = perm[start : start + bs]
@@ -480,6 +559,14 @@ def train_student_actor(
                     + 0.5 * F.smooth_l1_loss(pred_det, target_act_t, beta=SMOOTH_L1_BETA)
                     + STD_ANCHOR_COEF * F.mse_loss(log_std, torch.full_like(log_std, STD_ANCHOR_LOG_STD))
                 )
+                if next_ok_t is not None:
+                    sel = idx[next_ok_t[idx]]
+                    if sel.numel() > 0:
+                        # next_ok rows always have their successor inside [0, n) (ring wraps only when full).
+                        nxt = (sel + 1) % n
+                        mean_next, _, _ = actor.get_action_dist_params(obs_all[nxt])
+                        mean_cur, _, _ = actor.get_action_dist_params(obs_all[sel])
+                        loss = loss + smooth * torch.mean((torch.tanh(mean_next) - torch.tanh(mean_cur)) ** 2)
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
@@ -787,6 +874,10 @@ def run_distillation(
     output_root: Optional[Path | str] = None,
     verbose: bool = True,
     honest_privileged_xy: bool = False,
+    lift_weight: float = 1.0,
+    smooth_coef: float = 0.0,
+    collision_weight: float = 2.0,
+    phase_c_latency_ms: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, Any]:
     """Online DAgger: teacher (auto-detected 91D privileged or 76D Vision-Honest) -> standard 66D SB3
     SAC student. Returns the metrics dict (incl. ``teacher_obs_mode`` / ``teacher_obs_dim``).
@@ -831,10 +922,21 @@ def run_distillation(
         raise ValueError("critic_lr must be a positive finite float")
     if not (math.isfinite(float(critic_lr_end)) and float(critic_lr_end) >= 0.0):
         raise ValueError("critic_lr_end must be a finite float >= 0")
+    if not (math.isfinite(float(lift_weight)) and float(lift_weight) >= 1.0):
+        raise ValueError("lift_weight must be a finite float >= 1")
+    if not (math.isfinite(float(smooth_coef)) and float(smooth_coef) >= 0.0):
+        raise ValueError("smooth_coef must be a finite float >= 0")
+    if not (math.isfinite(float(collision_weight)) and float(collision_weight) >= 0.0):
+        raise ValueError("collision_weight must be a finite float >= 0")
     arch = parse_net_arch(net_arch)
     cfg_path = None if config_path is None else str(Path(config_path).resolve())
     # Phase C DR of THIS run's --config (every curriculum.phase_c_* key; stock values if omitted).
     phase_c_dr = phase_c_dr_for_config(cfg_path)
+    if phase_c_latency_ms is not None:
+        lo_ms, hi_ms = (float(v) for v in phase_c_latency_ms)
+        if not (0.0 <= lo_ms <= hi_ms <= 200.0):
+            raise ValueError("phase_c_latency_ms must satisfy 0 <= lo <= hi <= 200")
+        phase_c_dr = dataclasses.replace(phase_c_dr, latency_ms_range=(lo_ms, hi_ms))
     eval_seeds = list(DEV_SEEDS[: int(eval_episodes)])
     assert all(s >= 100 for s in eval_seeds), "Seed 0..9 forbidden in distillation validation"
 
@@ -884,9 +986,14 @@ def run_distillation(
         "teacher_obs_dim": int(teacher_obs_dim),
         "honest_privileged_xy": honest_privileged_xy,
         "student_environment_version": ACTOR_ENV_VERSION,
+        "lift_weight": float(lift_weight),
+        "smooth_coef": float(smooth_coef),
+        "collision_weight": float(collision_weight),
         "loss": (
             f"0.5 * mse(tanh(mean), a_teacher) + 0.5 * smooth_l1(tanh(mean), a_teacher, beta={SMOOTH_L1_BETA}) "
             f"+ {STD_ANCHOR_COEF} * mse(log_std, {STD_ANCHOR_LOG_STD})"
+            + (f" + {float(smooth_coef)} * mean((tanh(mean_t+1) - tanh(mean_t))^2)" if float(smooth_coef) > 0 else "")
+            + (f"; grasp->lift window sampled x{float(lift_weight)}" if float(lift_weight) != 1.0 else "")
         ),
         "critic_epochs": int(critic_epochs),
         "critic_lr": float(critic_lr),
@@ -1017,6 +1124,7 @@ def run_distillation(
                 dataset=dataset,
                 keep_failed_steps=int(keep_failed_steps),
                 phase_c_dr=phase_c_dr,
+                lift_weight=float(lift_weight),
             )
             next_seed = int(roll["next_seed"])
             steps_kept_total += int(roll["steps_kept"])
@@ -1028,6 +1136,7 @@ def run_distillation(
                 epochs=int(epochs_per_iter),
                 batch_size=int(batch_size),
                 generator_seed=int(seed) * 1000 + k,
+                smooth_coef=float(smooth_coef),
             )
             clean, stress = evaluate_student(
                 student=student,
@@ -1037,7 +1146,7 @@ def run_distillation(
                 eval_workers=int(eval_workers),
                 tmp_zip=out_dir / "_eval_tmp.zip",
             )
-            score = _compute_validation_score(clean, stress)
+            score = dagger_selection_score(clean, stress, float(collision_weight))
             improved = score > best_score
             if improved:
                 best_score = score
@@ -1077,6 +1186,7 @@ def run_distillation(
                 f"  [DAgger {k + 1}/{iterations}] beta={beta:.2f} lr={lr_k:.2e} steps={roll['steps']} "
                 f"kept={roll['steps_kept']} dropped={roll['steps_dropped']} "
                 f"teacher_frac={roll['teacher_action_frac']:.2f} roll_succ={100 * roll['rollout_success_rate']:4.1f}% "
+                f"lift_win={100 * roll['lift_window_frac']:4.1f}% "
                 f"|D|={dataset.size} loss={loss:.5f} | Clean={100 * clean['success_rate']:5.1f}% "
                 f"col={100 * clean['collision_rate']:4.1f}% rms_da={float(clean['mean_rms_da']):.4f} | "
                 f"Stress={100 * stress['success_rate']:5.1f}% col={100 * stress['collision_rate']:4.1f}% "
@@ -1251,6 +1361,29 @@ def main() -> int:
         help="91D privileged teacher only: rollout envs use the Vision-Honest 91D masking (cube XY / XY vel / "
         "yaw / margin from the vision latch or the jaw pocket, never ground truth)",
     )
+    parser.add_argument(
+        "--lift-weight",
+        type=float,
+        default=1.0,
+        help="Sampling weight (>= 1) of grasp->lift window states (stage>=1, not yet lifted); 1 = uniform",
+    )
+    parser.add_argument(
+        "--smooth-coef",
+        type=float,
+        default=0.0,
+        help="Weight of mean((tanh(mean_t+1) - tanh(mean_t))^2) over consecutive steps (0 = off)",
+    )
+    parser.add_argument(
+        "--collision-weight",
+        type=float,
+        default=2.0,
+        help="Collision penalty in the best-iteration score[0] (2.0 = legacy validation score)",
+    )
+    parser.add_argument(
+        "--phase-c-latency-ms",
+        default=None,
+        help="Override the Phase C rollout latency range 'LO,HI' in ms (default: from --config)",
+    )
     args = parser.parse_args()
 
     teacher_path = Path(args.teacher).expanduser().resolve()
@@ -1268,6 +1401,21 @@ def main() -> int:
         parser.error("--critic-lr must be a positive finite float")
     if not (math.isfinite(args.critic_lr_end) and args.critic_lr_end >= 0.0):
         parser.error("--critic-lr-end must be a finite float >= 0")
+    if not (math.isfinite(args.lift_weight) and args.lift_weight >= 1.0):
+        parser.error("--lift-weight must be a finite float >= 1")
+    if not (math.isfinite(args.smooth_coef) and args.smooth_coef >= 0.0):
+        parser.error("--smooth-coef must be a finite float >= 0")
+    if not (math.isfinite(args.collision_weight) and args.collision_weight >= 0.0):
+        parser.error("--collision-weight must be a finite float >= 0")
+    latency_ms: Optional[Tuple[float, float]] = None
+    if args.phase_c_latency_ms is not None:
+        try:
+            lo_s, hi_s = args.phase_c_latency_ms.split(",")
+            latency_ms = (float(lo_s), float(hi_s))
+        except ValueError:
+            parser.error("--phase-c-latency-ms must be 'LO,HI' (ms)")
+        if not (0.0 <= latency_ms[0] <= latency_ms[1] <= 200.0):
+            parser.error("--phase-c-latency-ms must satisfy 0 <= LO <= HI <= 200")
     try:
         net_arch = parse_net_arch(args.net_arch)
     except ValueError as exc:
@@ -1299,6 +1447,10 @@ def main() -> int:
         critic_lr=args.critic_lr,
         critic_lr_end=args.critic_lr_end,
         honest_privileged_xy=bool(args.honest_privileged_xy),
+        lift_weight=float(args.lift_weight),
+        smooth_coef=float(args.smooth_coef),
+        collision_weight=float(args.collision_weight),
+        phase_c_latency_ms=latency_ms,
     )
     return 0
 

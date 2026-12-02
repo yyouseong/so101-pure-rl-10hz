@@ -14,6 +14,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -193,7 +194,7 @@ def _run_episode(
         or info.get("episode_robot_floor", False)
         or info.get("episode_monitor_hit", False)
     )
-    return {
+    row: Dict[str, Any] = {
         "mode": mode_name,
         "seed": int(seed),
         "spawn_x": float(info["spawn_xy"][0]),
@@ -221,6 +222,38 @@ def _run_episode(
         "empty_grip_injected": bool(injected),
         "max_abs_dq_cmd": float(max_abs_dq_cmd),
     }
+    row["failure_category"] = classify_failure(row)
+    return row
+
+
+FAILURE_CATEGORIES = (
+    "success",
+    "collision",
+    "no_grasp",
+    "drag_in",
+    "grasp_no_lift",
+    "lift_no_release",
+    "release_no_hold",
+)
+
+
+def classify_failure(row: Dict[str, Any]) -> str:
+    """Logging-only failure bucket of one evaluated episode (never feeds any success / gate decision).
+
+    ``drag_in``: the cube ends inside the target (margin >= 0) without a valid lift, i.e. it was
+    pushed / dragged in -- the anti-push rule keeps ``has_lifted`` False so Hold never starts.
+    """
+    if row.get("is_success"):
+        return "success"
+    if row.get("collision"):
+        return "collision"
+    if not row.get("reached_grasp"):
+        return "no_grasp"
+    if not row.get("reached_lift"):
+        return "drag_in" if float(row.get("margin_mm", -999.0)) >= 0.0 else "grasp_no_lift"
+    if not row.get("reached_release"):
+        return "lift_no_release"
+    return "release_no_hold"
 
 
 def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -528,11 +561,36 @@ def write_evaluation(
     rows: List[Dict[str, Any]],
     directory: Path,
     gates: Optional[List[Dict[str, Any]]] = None,
+    meta: Optional[Dict[str, Any]] = None,
 ) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "evaluation_summary.json").write_text(
         json.dumps(summaries, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+    if meta is not None:
+        # Provenance per output file: a later --mode run may overwrite the summary / episodes while an
+        # older gates.json (different policy) stays behind -- the meta records which policy wrote which.
+        meta_path = directory / "evaluation_meta.json"
+        try:
+            per_file: Dict[str, Any] = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(per_file, dict):
+                per_file = {}
+        except (OSError, ValueError):
+            per_file = {}
+        record = dict(meta)
+        counts: Dict[str, Dict[str, int]] = {}
+        for row in rows:
+            cat = row.get("failure_category")
+            if cat is not None:
+                mode_counts = counts.setdefault(str(row.get("mode", "")), {})
+                mode_counts[str(cat)] = mode_counts.get(str(cat), 0) + 1
+        record["failure_categories"] = counts
+        written = ["evaluation_summary.json"] + (["evaluation_episodes.csv"] if rows else [])
+        if gates is not None:
+            written.append("gates.json")
+        for name in written:
+            per_file[name] = record
+        meta_path.write_text(json.dumps(per_file, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
     if rows:
         fieldnames: List[str] = []
         for row in rows:
@@ -772,11 +830,24 @@ def main() -> int:
             out_subdir = "evaluation_teacher_honest"
         else:
             out_subdir = "evaluation_final"
+        p_stat = policy_path.stat()
         write_evaluation(
             summaries,
             all_rows,
             run_directory / out_subdir,
             gates=[g.to_dict() for g in gate_results] if gate_results else None,
+            meta={
+                "policy_path": str(policy_path),
+                "policy_size": int(p_stat.st_size),
+                "policy_mtime": float(p_stat.st_mtime),
+                "model_tag": "explicit" if args.policy else args.model,
+                "mode": None if gate_set else args.mode,
+                "gates": sorted(gate_set) if gate_set else None,
+                "seeds": [int(seeds[0]), int(seeds[-1])] if seeds else None,
+                "obs_mode": args.obs_mode,
+                "honest_privileged_xy": bool(args.honest_privileged_xy),
+                "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            },
         )
     finally:
         if pool is not None:
