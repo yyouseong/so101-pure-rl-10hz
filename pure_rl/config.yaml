@@ -9,12 +9,6 @@ task:
   target:
     xy_m: [0.390, 0.000]
     half_size_m: 0.025
-  episode:
-    lift_height_m: 0.025
-    lift_streak_required: 2
-    release_grip_rad: 0.25
-    release_dist_m: 0.035
-    retreat_dxy_m: 0.090
 
 reward:
   # Progress term: prog_scale * (prog_gamma * Phi' - Phi). prog_gamma = 1.0 -> exact telescoping

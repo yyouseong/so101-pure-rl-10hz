@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import PROJECT_ROOT
+from .judge import target_contains_bottom
 from .timing import DT
 from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
 from .observation import OBS_MODES, expected_version_for_obs_mode
@@ -250,7 +251,7 @@ def classify_failure(row: Dict[str, Any]) -> str:
     if not row.get("reached_grasp"):
         return "no_grasp"
     if not row.get("reached_lift"):
-        return "drag_in" if float(row.get("margin_mm", -999.0)) >= 0.0 else "grasp_no_lift"
+        return "drag_in" if target_contains_bottom(float(row.get("margin_mm", -np.inf))) else "grasp_no_lift"
     if not row.get("reached_release"):
         return "lift_no_release"
     return "release_no_hold"

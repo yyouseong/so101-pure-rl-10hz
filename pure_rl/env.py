@@ -25,13 +25,9 @@ from gymnasium import spaces
 from . import DEFAULT_CONFIG_PATH, PROJECT_ROOT
 from .action import ACTION_DIM, DRIVER_CONTROL_HZ, FRAME_SKIP, JOINT_NAMES, READY_QPOS, ActionInterface, driver_rate_limit
 from .vision import cube_top_visible
-from .timing import CONTROL_HZ, DT, EPISODE_TIME_LIMIT_S, HOLD_STEPS_REQUIRED, MAX_STEPS
+from .timing import CONTROL_HZ, DT, MAX_STEPS
 from .kinematics import (
     CUBE_CENTER_Z,
-    CUBE_X,
-    CUBE_Y,
-    CUBE_X,
-    CUBE_Y,
     SPAWN_X,
     SPAWN_Y,
     SURFACE_Z,
@@ -45,6 +41,7 @@ from .observation import (
     ObservationBuilder,
     expected_version_for_obs_mode,
 )
+from .judge import PickPlaceJudge, SimStepContacts
 from .pocket import find_grip_reference
 from .pocket import find_grip_reference
 from .reward import (
@@ -55,15 +52,6 @@ from .reward import (
     compute_step_reward,
 )
 OFFICIAL_SEED_RANGE = (0, 10)
-
-# Judge thresholds (§2.3)
-LIFT_HEIGHT_M = 0.025
-LIFT_STREAK_REQUIRED = 2
-PUSH_RESET_BOTTOM_M = 0.002
-RELEASE_GRIP_RAD = 0.25
-RELEASE_DIST_M = 0.035
-RETREAT_DXY_M = 0.090
-MONITOR_CHECK_SUBSTEPS = (FRAME_SKIP,)
 
 # Empty-grip perturbation (Phase C DR / Gate 3)
 EMPTY_GRIP_Z_MAX = SURFACE_Z + 0.055
@@ -322,6 +310,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.data = mujoco.MjData(self.model)
         self.action_interface = ActionInterface(self.model)
         self.mon = SceneMonitor(self.model)
+        self._step_contacts = SimStepContacts(self.mon)
         self.grip_reference_offset = find_grip_reference(self.action_interface, self.mon)
         self.grip_reference_offset = find_grip_reference(self.action_interface, self.mon)
         self.act_ids = np.array([self.model.actuator(name).id for name in JOINT_NAMES])
@@ -428,18 +417,13 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.q_target = self.q_ready.copy()
         self._driver_cmd = self.q_ready.copy()
         self._cmd_queue: deque[np.ndarray] = deque([self.q_ready.copy()])
-        # Judge
-        self._has_lifted = False
+        self.judge = PickPlaceJudge()
+        self._step_contacts.clear()
         self._released_once = False
-        self._lift_streak = 0
-        self._lift_reset_count = 0
         self._lift_milestone_paid = False
-        self._hold_steps = 0
-        self._hold_steps_rule = 0
-        self._episode_collision = False
         self._episode_robot_floor = False
         self._episode_monitor_hit = False
-        self._min_monitor_clear_mm = 999.0
+        self._min_monitor_clear_mm = float("inf")
         # Stage tracking (for TensorBoard)
         self._max_stage_reached = 0
         self._reached_grasp = False
@@ -565,7 +549,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
             mujoco.mj_step(self.model, self.data)
         self._set_robot_pose(self.q_ready)
         mujoco.mj_forward(self.model, self.data)
-        self._has_lifted = False
         self._lift_milestone_paid = False
         self._reset_stage = "ready"
         return self.q_ready.copy()
@@ -619,12 +602,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._q_obs_last = q_obs
 
         geo = self._judge_geometry(c)
-        geo["resting_inside"] = bool(geo["margin_mm"] >= 0.0 and self.mon.resting_on_floor(self.data))
-        geo["fully_released"] = bool(
-            (not c["robot_cube"])
-            and self.data.qpos[self._qadr_grip] >= RELEASE_GRIP_RAD
-            and geo["d3_eef_cube"] >= RELEASE_DIST_M
-        )
+        geo["resting_inside"] = bool(geo["margin_mm"] >= 0 and c["cube_floor"])
+        geo["fully_released"] = not c["robot_cube"]
         obs = self._compose_obs(
             obs,
             contacts=c,
@@ -634,7 +613,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._phi_prev, self._stage_idx = compute_potential(self._potential_input(geo, both_jaws), self.reward_weights)
         self._max_stage_reached = int(self._stage_idx)
         self._reached_grasp = bool(self._stage_idx >= 1 or both_jaws)
-        self._reached_lift = bool(self._has_lifted)
+        self._reached_lift = bool(self.judge.lifted)
         self._reached_place = bool(self._stage_idx >= 3)
         self._reached_release = bool(self._stage_idx >= 5)
 
@@ -695,11 +674,11 @@ class PureRLPickPlace20HzEnv(gym.Env):
             h_bottom=self.mon.cube_bottom_above_surface(self.data),
             fixed_jaw=contacts["fixed"],
             moving_jaw=contacts["moving"],
-            lifted=self._has_lifted,
+            lifted=self.judge.lifted,
             resting_inside=resting_inside,
             released=fully_released,
             all_visible=self.all_visible,
-            hold_steps=self._hold_steps,
+            hold_steps=self.judge.hold_steps,
         )
         return np.concatenate([actor_obs, extra])
 
@@ -731,11 +710,11 @@ class PureRLPickPlace20HzEnv(gym.Env):
 
     def _potential_input(self, geo: dict[str, Any], both_jaws: bool) -> PotentialInput:
         return PotentialInput(
-            has_lifted=bool(self._has_lifted),
+            has_lifted=bool(self.judge.lifted),
             resting_inside=bool(geo["resting_inside"]),
             fully_released=bool(geo["fully_released"]),
             both_jaws=bool(both_jaws),
-            hold_steps=int(self._hold_steps),
+            hold_steps=int(self.judge.hold_steps),
             q_grip=float(geo["q_grip"]),
             d3_eef_cube=float(geo["d3_eef_cube"]),
             dxy_eef_cube=float(geo["dxy_eef_cube"]),
@@ -780,7 +759,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._history = [snap_t, self._history[0]]
         q_obs_prev = self._q_obs_last.copy()
         prev_action = self._prev_action.copy()
-        prev_has_lifted = bool(self._has_lifted)
+        prev_has_lifted = bool(self.judge.lifted)
 
         q_meas = self.get_q_meas()
         res = self.action_interface.compute_target(
@@ -789,13 +768,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.q_target = res.q_target
 
         cube_xy_before = self.data.xpos[self.mon.cube_bid][:2].copy()
-        any_robot_cube = False
-        any_obstacle = False
-        any_floor = False
-        any_monitor = False
-        any_other = False  # robot <-> obstacle other than floor/monitor, tracked per substep
-        step_min_clr = 999.0
-
         for k in range(1, self._frame_skip + 1):
             if self._delay_steps <= 0:
                 delayed = self.q_target
@@ -812,39 +784,25 @@ class PureRLPickPlace20HzEnv(gym.Env):
                 )
             mujoco.mj_step(self.model, self.data)
 
-            c = self.mon.contacts(self.data)
-            any_robot_cube |= c["robot_cube"]
-            any_obstacle |= c["robot_obstacle"]
-            any_floor |= c["robot_floor"]
-            any_monitor |= c["monitor_hit"]
-            any_other |= bool(
-                c.get(
-                    "other_obstacle",
-                    c["robot_obstacle"] and not c["robot_floor"] and not c["monitor_hit"],
-                )
-            )
+            self._step_contacts.observe_substep(self.data)
 
-            if self._has_lifted and c["cube_floor"]:
-                if (
-                    self.mon.cube_bottom_above_surface(self.data) <= PUSH_RESET_BOTTOM_M
-                    and not (self.mon.target_margin_mm(self.data) >= 0.0)
-                ):
-                    self._has_lifted = False
-                    self._lift_streak = 0
-                    self._lift_reset_count += 1
-
-            if k in MONITOR_CHECK_SUBSTEPS:
-                clr = self.mon.min_monitor_clearance_mm(self.data)
-                step_min_clr = min(step_min_clr, clr)
-
+        mujoco.mj_kinematics(self.model, self.data)
         self._step_count += 1
+        step_min_clr = self.mon.min_monitor_clearance_mm(self.data)
         self._min_monitor_clear_mm = min(self._min_monitor_clear_mm, step_min_clr)
-        self._episode_collision |= any_obstacle
-        self._episode_robot_floor |= any_floor
-        self._episode_monitor_hit |= any_monitor
-        cube_xy_disp_mm = float(np.linalg.norm(self.data.xpos[self.mon.cube_bid][:2] - cube_xy_before) * 1000.0)
+        cube_xy_disp_mm = float(np.linalg.norm(self._cube_pos()[:2] - cube_xy_before) * 1000.0)
+        self._update_vision()
+        facts = self._step_contacts.finish(self.data, self.all_visible)
+        self.judge.advance(facts)
+        self._episode_robot_floor |= facts.robot_floor
+        self._episode_monitor_hit |= facts.robot_monitor
+        any_robot_cube = facts.robot_cube
+        any_obstacle = facts.robot_obstacle
+        any_floor = facts.robot_floor
+        any_monitor = facts.robot_monitor
+        any_other = facts.other_obstacle
 
-        if self._empty_grip_armed and not self._empty_grip_triggered and not self._has_lifted:
+        if self._empty_grip_armed and not self._empty_grip_triggered and not self.judge.lifted:
             q_m = self.get_q_meas()
             tcp_m = self.action_interface.eef_for_joints(q_m)
             if (
@@ -856,47 +814,19 @@ class PureRLPickPlace20HzEnv(gym.Env):
                 disp = float(self._dr_rng.uniform(*EMPTY_GRIP_DISP_RANGE_M))
                 self.inject_cube_displacement(disp)
 
-        c_end = self.mon.contacts(self.data)
-        both_jaws = bool(c_end["fixed"] and c_end["moving"])
-
-        if both_jaws and self.mon.cube_bottom_above_surface(self.data) >= LIFT_HEIGHT_M:
-            self._lift_streak += 1
-        else:
-            self._lift_streak = 0
-        if self._lift_streak >= LIFT_STREAK_REQUIRED:
-            self._has_lifted = True
-
+        both_jaws = facts.both_jaws
+        c_end = {"fixed": facts.fixed_jaw, "moving": facts.moving_jaw}
+        resting_inside = self.judge.resting_inside
+        fully_released = self.judge.released
+        retreated = self.judge.retreated
         geo = self._judge_geometry(c_end)
-        tcp_gt = self._tcp_gt()
-        cube = self._cube_pos()
-        bottom_xy_inside = geo["margin_mm"] >= 0.0
-        resting_inside = bool(bottom_xy_inside and self.mon.resting_on_floor(self.data))
-        fully_released = bool(
-            (not any_robot_cube)
-            and self.data.qpos[self._qadr_grip] >= RELEASE_GRIP_RAD
-            and float(np.linalg.norm(tcp_gt - cube)) >= RELEASE_DIST_M
-        )
-        retreated = bool(geo["dxy_eef_cube"] >= RETREAT_DXY_M)
         geo["resting_inside"] = resting_inside
         geo["fully_released"] = fully_released
+        released_before = self._released_once
+        self._released_once |= self.judge.lifted and resting_inside and fully_released
+        is_success = self.judge.success
+        out_of_ws = self.judge.out_of_workspace
 
-        base_ok = self._has_lifted and resting_inside and fully_released
-        released_before = bool(self._released_once)
-        self._released_once |= bool(base_ok)
-        self._hold_steps = self._hold_steps + 1 if (base_ok and retreated) else 0
-        self._hold_steps_rule = self._hold_steps_rule + 1 if base_ok else 0
-        within_time = float(self.data.time) <= EPISODE_TIME_LIMIT_S + 1e-9
-        is_success = bool(self._hold_steps >= HOLD_STEPS_REQUIRED and within_time)
-        is_success_rule = bool(self._hold_steps_rule >= HOLD_STEPS_REQUIRED and within_time)
-
-        out_of_ws = bool(
-            not (CUBE_X[0] <= cube[0] <= CUBE_X[1])
-            or not (CUBE_Y[0] <= cube[1] <= CUBE_Y[1])
-            or cube[2] < SURFACE_Z - 0.01
-        )
-
-        mujoco.mj_kinematics(self.model, self.data)
-        self._update_vision()
         q_meas = self.get_q_meas()
         q_obs = self._observed_q(q_meas, both_jaws)
         self._prev_action = a.copy()
@@ -915,7 +845,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
                 is_success=is_success,
                 out_of_workspace=out_of_ws,
                 prev_has_lifted=prev_has_lifted,
-                has_lifted=bool(self._has_lifted),
+                has_lifted=bool(self.judge.lifted),
                 lift_milestone_paid=self._lift_milestone_paid,
                 both_jaws=both_jaws,
                 margin_mm=float(geo["margin_mm"]),
@@ -941,26 +871,26 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._stage_idx = stage_idx
         self._max_stage_reached = max(self._max_stage_reached, int(stage_idx))
         self._reached_grasp |= bool(stage_idx >= 1 or both_jaws)
-        self._reached_lift |= bool(self._has_lifted)
-        self._reached_place |= bool(stage_idx >= 3)
-        self._reached_release |= bool(stage_idx >= 5)
+        self._reached_lift |= bool(self.judge.lifted)
+        self._reached_place |= self.judge.lifted and resting_inside
+        self._reached_release |= self.judge.lifted and resting_inside and fully_released
 
-        terminated = bool(is_success or out_of_ws)
+        terminated = self.judge.terminated
         truncated = bool((not terminated) and self._step_count >= self._episode_max_steps)
-        failure_reason = "out_of_workspace" if (out_of_ws and not is_success) else ""
+        failure_reason = self.judge.failure_reason
 
         info: dict[str, Any] = {
             "is_success": is_success,
-            "is_success_rule": is_success_rule,
+            "is_success_rule": is_success,
             "failure_reason": failure_reason,
             "reset_stage": self._reset_stage,
             "curriculum_phase": self._curriculum_phase,
             "curriculum_level_id": int(self._episode_level_id),
             "episode_max_steps": int(self._episode_max_steps),
-            "has_lifted": bool(self._has_lifted),
-            "lift_reset_count": int(self._lift_reset_count),
-            "hold_steps": int(self._hold_steps),
-            "hold_steps_rule": int(self._hold_steps_rule),
+            "has_lifted": bool(self.judge.lifted),
+            "lift_reset_count": int(self.judge.lift_reset_count),
+            "hold_steps": int(self.judge.hold_steps),
+            "hold_steps_rule": int(self.judge.hold_steps),
             "resting_inside": resting_inside,
             "fully_released": fully_released,
             "retreated": retreated,
@@ -973,7 +903,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "any_robot_floor": bool(any_floor),
             "any_monitor_hit": bool(any_monitor),
             "any_other_obstacle": bool(any_other),
-            "episode_collision": bool(self._episode_collision),
+            "episode_collision": bool(self.judge.collision),
             "episode_robot_floor": bool(self._episode_robot_floor),
             "episode_monitor_hit": bool(self._episode_monitor_hit),
             "min_monitor_clear_mm": float(self._min_monitor_clear_mm),

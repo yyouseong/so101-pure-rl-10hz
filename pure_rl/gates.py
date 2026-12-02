@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 import numpy as np
 
 from .env import DRConfig, PureRLPickPlace20HzEnv
+from .judge import within_time
 from .observation import ACTOR_OBS_SIZE
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -401,7 +402,7 @@ def gate5_official(summary: dict[str, Any], rows: Sequence[dict[str, Any]]) -> G
     n = len(rows)
     k = int(summary["successes"])
     k_rule = sum(bool(r["is_success_rule"]) for r in rows)
-    over_time = sum(1 for r in rows if r["is_success"] and r["elapsed_time_s"] > 30.0 + 1e-9)
+    over_time = sum(1 for r in rows if r["is_success"] and not within_time(r["elapsed_time_s"]))
     col = sum(1 for r in rows if r["collision"])
     g.add("success (is_success)", _rate(k, n), ">= 8/10 (target 10/10)", k >= 8)
     g.add("success (is_success_rule)", _rate(k_rule, n), "reported", True)

@@ -1,0 +1,64 @@
+"""Release, lift and hold rules using step-wide contact facts."""
+
+from dataclasses import replace
+
+import numpy as np
+
+from pure_rl.env import PureRLPickPlace20HzEnv
+from pure_rl.judge import PickPlaceJudge, StepFacts
+from pure_rl.timing import DT, HOLD_STEPS_REQUIRED
+
+
+def test_lift_hold_release_and_push_reset() -> None:
+    judge = PickPlaceJudge()
+    supported_grasp = StepFacts(both_jaws=True, robot_cube=True, cube_floor=True, floor_outside=True)
+    airborne_grasp = replace(supported_grasp, cube_floor=False, floor_outside=False)
+    placed = StepFacts(cube_floor=True, robot_cube=False, all_visible=True, margin_mm=0)
+    judge.advance(supported_grasp)
+    assert not judge.lifted
+    for _ in range(HOLD_STEPS_REQUIRED):
+        judge.advance(placed)
+    assert judge.resting_inside and judge.released and not judge.success
+
+    judge.advance(airborne_grasp)
+    assert judge.lifted
+    judge.advance(supported_grasp)
+    assert not judge.lifted and judge.lift_reset_count == 1
+    judge.advance(airborne_grasp)
+
+    for _ in range(HOLD_STEPS_REQUIRED):
+        judge.advance(replace(placed, robot_cube=True))
+    assert not judge.success and not judge.released
+    for _ in range(HOLD_STEPS_REQUIRED - 1):
+        judge.advance(placed)
+    judge.advance(replace(placed, all_visible=False))
+    assert judge.hold_steps == 0 and not judge.retreated
+    for _ in range(HOLD_STEPS_REQUIRED - 1):
+        judge.advance(placed)
+    assert not judge.success
+    judge.advance(placed)
+    assert judge.success and judge.terminated
+    assert judge.hold_steps * DT == 2.0
+
+
+def test_transient_obstacle_contact_terminates_the_physics_step(monkeypatch) -> None:
+    env = PureRLPickPlace20HzEnv()
+    try:
+        env.reset(seed=100)
+        contacts = env.mon.contacts
+        hits = iter([True])
+
+        def hit_once(data):
+            facts = contacts(data)
+            if next(hits, False):
+                facts["robot_obstacle"] = facts["robot_floor"] = True
+            return facts
+
+        monkeypatch.setattr(env.mon, "contacts", hit_once)
+        _, _, terminated, truncated, info = env.step(np.zeros(env.action_space.shape))
+        assert terminated and not truncated
+        assert info["episode_collision"] and info["any_robot_floor"]
+        assert info["failure_reason"] == "collision"
+        assert not info["is_success"] and not info["collision_rejected"]
+    finally:
+        env.close()

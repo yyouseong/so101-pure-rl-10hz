@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import product
+
 import mujoco
 import numpy as np
 
@@ -14,6 +16,19 @@ SPAWN_X = (0.270, 0.330)  # TERM_PROJECT.pdf
 SPAWN_Y = (-0.060, 0.060)  # TERM_PROJECT.pdf
 CUBE_X = (0.14, 0.41)  # week11 config.yaml task.workspace.cube_x
 CUBE_Y = (-0.13, 0.13)  # week11 config.yaml task.workspace.cube_y
+
+# The four combinations of the two in-plane signs give the square's corners.
+FACE_SIGNS = np.array(list(product((-1, 1), repeat=2)))
+
+
+def cube_face(centre: np.ndarray, rotation: np.ndarray, vertical_sign: int) -> tuple[np.ndarray, np.ndarray]:
+    """Centre and corners of the face with its outward normal closest to vertical."""
+    normal_axis = int(np.argmax(np.abs(rotation[2])))
+    direction = vertical_sign * np.copysign(1.0, rotation[2, normal_axis])
+    face_centre = centre + direction * CUBE_HALF * rotation[:, normal_axis]
+    in_plane = rotation[:, np.arange(rotation.shape[1]) != normal_axis]
+    return face_centre, face_centre + (FACE_SIGNS * CUBE_HALF) @ in_plane.T
+
 
 def yaw_mod_90(yaw_rad: float) -> float:
     """Fold cube yaw into [-pi/4, +pi/4] ([-45, +45] deg) via 4-fold symmetry."""
@@ -40,21 +55,8 @@ class SceneMonitor:
         names = [model.geom(g).name or "" for g in range(model.ngeom)]
         self.is_fixed_jaw = np.array([n.startswith("fixed_jaw_collision") for n in names])
         self.is_moving_jaw = np.array([n.startswith("moving_jaw_collision") for n in names])
-        self.is_env_obstacle = np.array([
-            n in (
-                "floor",
-                "monitor_collision",
-                "frame_x_near",
-                "frame_x_far",
-                "frame_y_positive",
-                "frame_y_negative",
-                "rear_pillar_collision",
-                "upper_frame_collision",
-                "black_basket_collision",
-                "white_basket_collision",
-            )
-            for n in names
-        ])
+        collidable = (model.geom_contype != 0) | (model.geom_conaffinity != 0)
+        self.is_env_obstacle = collidable & ~self.is_robot & (model.geom_bodyid != self.cube_bid)
 
         robot_col_gids = [
             g
@@ -145,8 +147,9 @@ class SceneMonitor:
         return center + (signs * CUBE_HALF) @ rot.T
 
     def cube_bottom_corners(self, data: mujoco.MjData) -> np.ndarray:
-        c = self.cube_corners(data)
-        return c[np.argsort(c[:, 2])[:4]]
+        center = data.xpos[self.cube_bid]
+        rotation = data.xmat[self.cube_bid].reshape(3, 3)
+        return cube_face(center, rotation, -1)[1]
 
     def cube_bottom_above_surface(self, data: mujoco.MjData) -> float:
         return float(np.min(self.cube_corners(data)[:, 2]) - SURFACE_Z)
@@ -155,19 +158,11 @@ class SceneMonitor:
         rot = data.xmat[self.cube_bid].reshape(3, 3)
         return float(np.arctan2(rot[1, 0], rot[0, 0]))
 
-    def cube_speed(self, data: mujoco.MjData) -> float:
-        return float(np.linalg.norm(data.qvel[self.cube_dadr : self.cube_dadr + 3]))
-
     def target_margin_mm(self, data: mujoco.MjData) -> float:
         b = self.cube_bottom_corners(data)
         mx = TARGET_HALF - np.abs(b[:, 0] - TARGET_XY[0])
         my = TARGET_HALF - np.abs(b[:, 1] - TARGET_XY[1])
         return float(min(np.min(mx), np.min(my)) * 1000.0)
-
-    def resting_on_floor(self, data: mujoco.MjData) -> bool:
-        b = self.cube_bottom_corners(data)
-        flat = float(np.max(b[:, 2]) - SURFACE_Z) <= 0.002
-        return bool(flat and self.contacts(data)["cube_floor"] and self.cube_speed(data) < 0.02)
 
     def min_monitor_clearance_mm(self, data: mujoco.MjData) -> float:
         min_d2 = 1e9

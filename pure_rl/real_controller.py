@@ -1,31 +1,5 @@
 #!/usr/bin/env python3
-"""20 Hz pure-RL real-robot controller + offline EGL loopback backend (docs/archive/pure_rl_10hz_design.md §6, Gate 4).
-
-Inference is the Week 11 standard pair only::
-
-    model = SAC.load(path, device="cpu")                      # no custom_objects
-    action, _ = model.predict(obs_66d, deterministic=True)
-
-Loop (deadline-locked 20 Hz, max 30 s):
-
-  [ready] -> 5-frame median initial observation
-    1. joint states + watchdog (0.5 s)
-    2. vision: retain the last visible cube pose
-    3. 57D observation with the *same* ``ObservationBuilder`` as ``PureRLPickPlace20HzEnv``
-    4. ``model.predict(obs_66d, deterministic=True)``
-    5. shared ``ActionInterface``
-    6. publish the joint target to the 100 Hz driver
-    7. vision termination: released & retreated & cube in target & frame jump < 3 mm,
-       ``hold_steps >= 40`` (2.00 s) with 1-frame jitter pause, or 30 s timeout
-
-There is deliberately NO scripted empty-grip retry: recovery is the policy's own reaction to the
-vision un-latching (``latch_flag = -1``) in its observation.
-
-``PureRLLoopbackBackend`` reproduces the env physics (same scene, spawn and driver chain:
-latency queue -> ``vel_scale`` rate limiter -> ctrl) driven by 50 Hz joint targets, renders the
-16:9 -> 4:3 stretched top camera (lighting +-20 %, noise sigma 8) for ``HybridCubeVision`` and
-scores the episode with the same zero-loophole judge as the env (§2.3).
-"""
+"""20 Hz real-robot policy runner and MuJoCo loopback."""
 
 from __future__ import annotations
 
@@ -50,25 +24,15 @@ import yaml
 from . import PROJECT_ROOT
 from .env import (
     ACTION_DIM,
-    EPISODE_TIME_LIMIT_S,
     FRAME_SKIP,
-    HOLD_STEPS_REQUIRED,
-    LIFT_HEIGHT_M,
-    LIFT_STREAK_REQUIRED,
-    MAX_STEPS,
-    MONITOR_CHECK_SUBSTEPS,
-    PUSH_RESET_BOTTOM_M,
-    RELEASE_DIST_M,
-    RELEASE_GRIP_RAD,
-    RETREAT_DXY_M,
     DRConfig,
     PureRLPickPlace20HzEnv,
 )
-from .kinematics import CUBE_X, CUBE_Y, SURFACE_Z, SceneMonitor
+from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_workspace
 from .observation import ACTOR_OBS_SIZE
 from .action import DRIVER_CONTROL_HZ, DRIVER_MAX_VEL_RAD_S, ActionInterface, driver_rate_limit
 from .vision import cube_top_visible
-from .timing import CONTROL_HZ, DT
+from .timing import CONTROL_HZ, DT, EPISODE_TIME_LIMIT_S, MAX_STEPS
 
 from real_deploy.homography_calib import (  # noqa: E402
     HSV_COLOR_PRESETS,
@@ -90,7 +54,6 @@ from real_deploy.ros2_backend import (  # noqa: E402
 DEFAULT_CONFIG_YAML = PROJECT_ROOT / "real_deploy" / "config" / "real_deploy.yaml"
 DEFAULT_HOMOGRAPHY_YAML = PROJECT_ROOT / "real_deploy" / "config" / "homography.yaml"
 
-HOLD_MAX_CENTER_JUMP_M = 0.003
 
 
 # =============================================================================
@@ -166,117 +129,6 @@ class PureRLControllerConfig:
 
 
 # =============================================================================
-# Zero-loophole judge (same rules as PureRLPickPlace20HzEnv.step, §2.3)
-# =============================================================================
-class ZeroLoopholeJudge:
-    """Per-substep accumulation, push/drag lift reset, 2-step lift streak, 21-step hold."""
-
-    def __init__(self, model: mujoco.MjModel, ik: ActionInterface, mon: SceneMonitor) -> None:
-        self.model = model
-        self.ik = ik
-        self.mon = mon
-        self._qadr_grip = int(ik.qadr[5])
-        self.reset()
-
-    def reset(self) -> None:
-        self.n_steps = 0
-        self.has_lifted = False
-        self.ever_lifted = False
-        self.lift_streak = 0
-        self.lift_reset_count = 0
-        self.hold_steps = 0
-        self.hold_steps_rule = 0
-        self.max_hold_steps = 0
-        self.is_success = False
-        self.is_success_rule = False
-        self.success_time_s: Optional[float] = None
-        self.out_of_workspace = False
-        self.episode_collision = False
-        self.episode_robot_floor = False
-        self.episode_monitor_hit = False
-        self.min_monitor_clear_mm = 999.0
-        self.margin_mm = -99.0
-        self._reset_step_accumulators()
-
-    def _reset_step_accumulators(self) -> None:
-        self.k = 0
-        self._any_robot_cube = False
-        self._any_obstacle = False
-        self._any_floor = False
-        self._any_monitor = False
-
-    def substep(self, data: mujoco.MjData, elapsed_s: float) -> None:
-        self.k += 1
-        c = self.mon.contacts(data)
-        self._any_robot_cube |= c["robot_cube"]
-        self._any_obstacle |= c["robot_obstacle"]
-        self._any_floor |= c["robot_floor"]
-        self._any_monitor |= c["monitor_hit"]
-        if self.has_lifted and c["cube_floor"]:
-            if (
-                self.mon.cube_bottom_above_surface(data) <= PUSH_RESET_BOTTOM_M
-                and not (self.mon.target_margin_mm(data) >= 0.0)
-            ):
-                self.has_lifted = False
-                self.lift_streak = 0
-                self.lift_reset_count += 1
-        if self.k in MONITOR_CHECK_SUBSTEPS:
-            self.min_monitor_clear_mm = min(self.min_monitor_clear_mm, self.mon.min_monitor_clearance_mm(data))
-        if self.k >= FRAME_SKIP:
-            self._end_of_step(data, elapsed_s)
-
-    def _end_of_step(self, data: mujoco.MjData, elapsed_s: float) -> None:
-        self.n_steps += 1
-        self.episode_collision |= self._any_obstacle
-        self.episode_robot_floor |= self._any_floor
-        self.episode_monitor_hit |= self._any_monitor
-
-        c_end = self.mon.contacts(data)
-        both_jaws = bool(c_end["fixed"] and c_end["moving"])
-        if both_jaws and self.mon.cube_bottom_above_surface(data) >= LIFT_HEIGHT_M:
-            self.lift_streak += 1
-        else:
-            self.lift_streak = 0
-        if self.lift_streak >= LIFT_STREAK_REQUIRED:
-            self.has_lifted = True
-            self.ever_lifted = True
-
-        tcp = data.site_xpos[self.ik.sid_eef].copy()
-        cube = data.xpos[self.mon.cube_bid].copy()
-        self.margin_mm = float(self.mon.target_margin_mm(data))
-        resting_inside = bool(self.margin_mm >= 0.0 and self.mon.resting_on_floor(data))
-        fully_released = bool(
-            (not self._any_robot_cube)
-            and data.qpos[self._qadr_grip] >= RELEASE_GRIP_RAD
-            and float(np.linalg.norm(tcp - cube)) >= RELEASE_DIST_M
-        )
-        retreated = bool(float(np.linalg.norm(tcp[:2] - cube[:2])) >= RETREAT_DXY_M)
-        base_ok = self.has_lifted and resting_inside and fully_released
-        self.hold_steps = self.hold_steps + 1 if (base_ok and retreated) else 0
-        self.hold_steps_rule = self.hold_steps_rule + 1 if base_ok else 0
-        self.max_hold_steps = max(self.max_hold_steps, self.hold_steps)
-        within_time = float(elapsed_s) <= EPISODE_TIME_LIMIT_S + 1e-9
-        if within_time and self.hold_steps >= HOLD_STEPS_REQUIRED and not self.is_success:
-            self.is_success = True
-            self.success_time_s = float(elapsed_s)
-        if within_time and self.hold_steps_rule >= HOLD_STEPS_REQUIRED:
-            self.is_success_rule = True
-        if (
-            not (CUBE_X[0] <= cube[0] <= CUBE_X[1])
-            or not (CUBE_Y[0] <= cube[1] <= CUBE_Y[1])
-            or cube[2] < SURFACE_Z - 0.01
-        ):
-            self.out_of_workspace = True
-        self._reset_step_accumulators()
-
-    @property
-    def done(self) -> bool:
-        return bool(self.is_success or self.out_of_workspace)
-
-
-# =============================================================================
-# Offline EGL loopback backend (Gate 4 ①/②)
-# =============================================================================
 class PureRLLoopbackBackend:
     """MuJoCo loopback emulating the real ``arm_driver`` + ``/top_cam`` chain.
 
@@ -284,7 +136,7 @@ class PureRLLoopbackBackend:
     * driver chain per 2 ms substep: latency queue (``round(latency_ms / 2 ms)``) ->
       ``vel_scale * DRIVER_MAX_VEL_RAD_S`` rate limiter -> ``data.ctrl``
     * camera: ``MuJoCoStretchedTopCam`` 1280x720 -> 640x480 + lighting +-20 % + noise sigma 8
-    * judge: ``ZeroLoopholeJudge`` (identical rules to the env)
+    * judge: ``PickPlaceJudge`` (identical rules to the env)
     * optional rigid-cube encoder stop: ``q_meas[5] = max(q_meas[5], rigid_q5_fixed_rad)``
       while both jaws touch the cube.
     """
@@ -342,13 +194,15 @@ class PureRLLoopbackBackend:
             hsv_ranges=HSV_COLOR_PRESETS[color_name],
             sim_cam=self.sim_cam,
         )
-        self.judge = ZeroLoopholeJudge(self.model, self.ik, self.mon)
+        self.judge = PickPlaceJudge()
+        self._step_contacts = SimStepContacts(self.mon)
+        self._substeps = 0
+        self._start_episode_judgement()
         self._driver_cmd = self.q_ready.copy()
         self._cmd_queue: deque[np.ndarray] = deque([self.q_ready.copy()])
         self._last_target = self.q_ready.copy()
         self._t0 = 0.0
         self._spawn = (0.30, 0.0, 0.0)
-        self._settle_extra_s = 0.0
         self.last_debug_image: Optional[np.ndarray] = None
         self.torque_enabled = False
 
@@ -361,16 +215,26 @@ class PureRLLoopbackBackend:
         self._cmd_queue = deque([self.q_ready.copy() for _ in range(max(1, self._delay_steps))])
         self._last_target = self.q_ready.copy()
         self._t0 = float(self.data.time)
-        self._settle_extra_s = 0.0
         self._driver_phase = 0
-        self.judge.reset()
+        self._start_episode_judgement()
         self.torque_enabled = True
         return self._spawn
 
     def reset_clock(self) -> None:
         """Episode t = 0 (called by the controller right after the init observation)."""
         self._t0 = float(self.data.time)
-        self.judge.reset()
+        self._start_episode_judgement()
+        self._judge_active = True
+
+    def _start_episode_judgement(self) -> None:
+        self.judge = PickPlaceJudge()
+        self._step_contacts.clear()
+        self._substeps = 0
+        self._judge_active = False
+        self._margin_mm = self.mon.target_margin_mm(self.data)
+        self._min_monitor_clear_mm = self.mon.min_monitor_clearance_mm(self.data)
+        self._robot_floor = False
+        self._monitor_hit = False
 
     @property
     def spawn(self) -> tuple[float, float, float]:
@@ -409,7 +273,19 @@ class PureRLLoopbackBackend:
                 self.data.ctrl[self.env.act_ids] = self._driver_cmd
             self._driver_phase = (self._driver_phase + 1) % self.env._driver_substeps
             mujoco.mj_step(self.model, self.data)
-            self.judge.substep(self.data, self.get_time_s())
+            if not self._judge_active or self.judge.done:
+                continue
+            self._step_contacts.observe_substep(self.data)
+            self._substeps += 1
+            if self._substeps % FRAME_SKIP == 0:
+                facts = self._step_contacts.finish(self.data, self.cube_visibility())
+                self.judge.advance(facts)
+                self._margin_mm = facts.margin_mm
+                self._min_monitor_clear_mm = min(
+                    self._min_monitor_clear_mm, self.mon.min_monitor_clearance_mm(self.data)
+                )
+                self._robot_floor |= facts.robot_floor
+                self._monitor_hit |= facts.robot_monitor
 
     def get_camera_frame(self) -> Optional[np.ndarray]:
         return self.sim_cam.render_bgr(self.data, apply_perturbation=True)
@@ -432,51 +308,35 @@ class PureRLLoopbackBackend:
         self.torque_enabled = False
 
     # ------------------------------------------------------------- judge access
-    def settle_after_episode(self, max_extra_s: float = 1.0) -> float:
-        """Hold the last target (no new commands) so the physics judge observes the hold the
-        vision check already confirmed; never exceeds the 30 s limit."""
-        tick = DT
-        extra = 0.0
-        while (
-            not self.judge.done
-            and extra < float(max_extra_s) - 1e-9
-            and self.get_time_s() + tick <= EPISODE_TIME_LIMIT_S + 1e-9
-        ):
-            self.send_joint_target(self._last_target, tick)
-            extra += tick
-        self._settle_extra_s = extra
-        return extra
-
     def evaluate_sim_result(self) -> dict[str, Any]:
         j = self.judge
-        if j.is_success:
+        if j.success:
             reason = "success_2s_hold"
-        elif j.out_of_workspace:
-            reason = "out_of_workspace"
+        elif j.failure_reason:
+            reason = j.failure_reason
         elif not j.ever_lifted:
             reason = "never_lifted"
         elif self.get_time_s() >= EPISODE_TIME_LIMIT_S - 1e-9:
             reason = "timeout_30s"
-        elif j.margin_mm < 0.0:
+        elif self._margin_mm < 0.0:
             reason = "outside_target_square"
         else:
             reason = "hold_incomplete"
         return {
-            "is_success": bool(j.is_success),
-            "is_success_rule": bool(j.is_success_rule),
+            "is_success": bool(j.success),
+            "is_success_rule": bool(j.success),
             "reason": reason,
-            "success_time_s": j.success_time_s,
-            "margin_mm": round(float(j.margin_mm), 3),
+            "success_time_s": (j.n_steps * DT if j.success else None),
+            "margin_mm": round(float(self._margin_mm), 3),
             "max_hold_steps": int(j.max_hold_steps),
             "elapsed_time_s": round(self.get_time_s(), 3),
-            "abnormal_collision": bool(j.episode_collision),
-            "robot_floor": bool(j.episode_robot_floor),
-            "monitor_hit": bool(j.episode_monitor_hit),
-            "min_monitor_clear_mm": round(float(j.min_monitor_clear_mm), 2),
-            "has_lifted": bool(j.has_lifted),
+            "abnormal_collision": bool(j.collision),
+            "robot_floor": bool(self._robot_floor),
+            "monitor_hit": bool(self._monitor_hit),
+            "min_monitor_clear_mm": round(float(self._min_monitor_clear_mm), 2),
+            "has_lifted": bool(j.lifted),
             "ever_lifted": bool(j.ever_lifted),
             "lift_reset_count": int(j.lift_reset_count),
-            "settle_extra_s": round(self._settle_extra_s, 3),
             "spawn": tuple(float(v) for v in self._spawn),
             "latency_ms": self.latency_ms,
             "vel_scale": self.vel_scale,
@@ -629,7 +489,7 @@ class PureRLRealController:
         is_sim = self._is_sim(backend)
         actions: list[np.ndarray] = []
         step_log: list[dict[str, Any]] = []
-        hold_steps = 0
+        judge = getattr(backend, "judge", PickPlaceJudge())
         init_area = 0.0
         collision_rejected_steps = 0
         ik_rejected_steps = 0
@@ -644,7 +504,7 @@ class PureRLRealController:
                 elapsed_time_s=float(elapsed),
                 n_steps=t,
                 actions=np.asarray(actions, dtype=np.float32).reshape(-1, ACTION_DIM),
-                hold_steps=hold_steps,
+                hold_steps=judge.hold_steps,
                 init_contour_area_px=float(init_area),
                 collision_rejected_steps=collision_rejected_steps,
                 ik_rejected_steps=ik_rejected_steps,
@@ -671,12 +531,11 @@ class PureRLRealController:
             observation = self.vision.update_observation(init_det)
             if hasattr(backend, "reset_clock"):
                 backend.reset_clock()
+                judge = getattr(backend, "judge", judge)
 
             prev_action = np.zeros(ACTION_DIM, dtype=np.float64)
             q_prev: Optional[np.ndarray] = None
             hist: list[np.ndarray] = []
-            miss_streak = 0
-            prev_center: Optional[np.ndarray] = None
             loop_t0 = time.monotonic()
             max_steps = min(MAX_STEPS, int(round(cfg.max_time_s / DT)))
 
@@ -698,46 +557,15 @@ class PureRLRealController:
                     observation = self.vision.update_observation(det)
                 lat_xy, lat_yaw, all_visible = observation
 
-                # ---- 7. termination check (vision hold with 1-frame jitter tolerance) ----
-                ref_xy = np.array([det.x_m, det.y_m]) if det.detected else np.asarray(lat_xy, dtype=np.float64)
-                robot_released = bool(
-                    q_meas[5] >= RELEASE_GRIP_RAD
-                    and float(np.linalg.norm(tcp_meas[:2] - ref_xy)) >= RETREAT_DXY_M
-                )
-                vision_ok = False
-                center: Optional[np.ndarray] = None
-                if frame is not None and robot_released:
-                    # reuse this tick's detection of the same frame (no second vision.detect pass)
-                    in_tgt, vision_margin, tdet = self.vision.check_cube_in_target(frame, det=det)
-                    center = np.array([tdet.x_m, tdet.y_m]) if tdet.detected else None
-                    stable = bool(
-                        center is not None
-                        and prev_center is not None
-                        and float(np.linalg.norm(center - prev_center)) < HOLD_MAX_CENTER_JUMP_M
-                    )
-                    vision_ok = bool(in_tgt and tdet.detected and stable)
-                elif det.detected:
-                    center = np.array([det.x_m, det.y_m], dtype=np.float64)
-                if robot_released and vision_ok:
-                    hold_steps += 1
-                    miss_streak = 0
-                elif robot_released and hold_steps >= 1:
-                    miss_streak += 1  # pause (no false increment) on a single bad frame
-                    if miss_streak >= 2:
-                        hold_steps = 0
-                        miss_streak = 0
-                else:
-                    hold_steps = 0
-                    miss_streak = 0
-                if vision_ok or hold_steps == 0:
-                    prev_center = center
+                if judge.done:
+                    break
                 if not is_sim and frame is not None:
-                    status = f"t={t * DT:5.2f}s hold={hold_steps:02d}/{HOLD_STEPS_REQUIRED} miss={miss_streak}"
+                    if all_visible:
+                        _, vision_margin, _ = self.vision.check_cube_in_target(frame, det=det)
+                    status = f"t={t * DT:5.2f}s hold={judge.hold_steps}"
                     backend.publish_debug_image(
                         self.vision.draw_debug_overlay(frame, det, phase=0, tcp_xy=tcp_meas[:2], status_text=status)
                     )
-                if hold_steps >= HOLD_STEPS_REQUIRED:
-                    break
 
                 # ---- 3. 57D observation (same ObservationBuilder as the env) ----
                 actor_obs = self.obs_builder.build(
@@ -769,6 +597,17 @@ class PureRLRealController:
 
                 for k in range(1, cfg.ticks_per_step + 1):
                     self._publish(backend, q_target, deadline=step_t0 + k * cfg.tick_dt_s, is_dry=is_dry)
+                if not is_sim:
+                    if hasattr(backend, "get_step_facts"):
+                        facts = backend.get_step_facts()
+                    else:
+                        # TODO(source): ROS joint states and top-camera detections do not measure
+                        # jaw, floor or obstacle contacts. Obtain qualified hardware contact facts.
+                        facts = StepFacts()
+                    if all_visible:
+                        facts.out_of_workspace |= not cube_xy_in_workspace(lat_xy)
+                    facts.all_visible = all_visible
+                    judge.advance(facts)
                 if not is_sim and time.monotonic() > step_t0 + DT + 0.010:
                     overruns += 1
                     loop_t0 = time.monotonic() - (t + 1) * DT  # re-anchor after an overrun
@@ -782,27 +621,26 @@ class PureRLRealController:
                         "det_area_px": round(float(det.contour_area_px), 1),
                         "collision_rejected": res.collision_rejected,
                         "ik_rejected": res.ik_rejected,
-                        "hold": hold_steps,
+                        "hold": judge.hold_steps,
                     })
                 prev_action = a
                 q_prev = q_meas
                 t += 1
 
             elapsed = float(backend.get_time_s())
-            if hold_steps >= HOLD_STEPS_REQUIRED:
-                success, reason = True, "vision_hold_2s"
-            elif t >= max_steps or elapsed >= cfg.max_time_s:
-                success, reason = False, "timeout_30s"
+            if judge.success:
+                success, reason = True, "success_2s_hold"
+            elif judge.failure_reason:
+                success, reason = False, judge.failure_reason
+            elif not is_sim and not hasattr(backend, "get_step_facts"):
+                success, reason = False, "contact_telemetry_unavailable"
             else:
-                success, reason = False, "stopped"
+                success, reason = False, "timeout_30s"
             out = _result(success, reason, elapsed)
-
             if hasattr(backend, "evaluate_sim_result"):
-                if hasattr(backend, "settle_after_episode") and not is_dry:
-                    backend.settle_after_episode()
                 out.sim_metrics = backend.evaluate_sim_result()
                 out.success = bool(out.sim_metrics["is_success"])
-                out.reason = f"{reason}|sim:{out.sim_metrics['reason']}"
+                out.reason = str(out.sim_metrics["reason"])
             return out
 
         except (SafetyViolationError, CommunicationTimeoutError) as exc:
