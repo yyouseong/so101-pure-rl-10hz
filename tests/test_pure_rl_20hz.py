@@ -125,6 +125,40 @@ def test_action_collision_rejection_keeps_previous_target(monkeypatch) -> None:
         env.close()
 
 
+def test_collision_query_covers_rate_limited_driver_commands(monkeypatch) -> None:
+    env = PureRLPickPlace20HzEnv()
+    try:
+        env.reset(seed=102)
+        interface = env.action_interface
+        command = env.get_q_meas().copy()
+        wrist_flex = np.array([0, 0, 0, 1.0, 0, 0])
+        target = interface.compute_target(
+            env.data.qpos, wrist_flex, env.get_q_meas(), interface.eef_base(env.data)
+        ).q_target
+        queried = []
+
+        def contact_between(qpos, q):
+            # Only poses strictly between the command and the new target touch.
+            queried.append(q.copy())
+            return command[3] < q[3] < target[3]
+
+        monkeypatch.setattr(interface, "touches_environment", contact_between)
+        previous = env.q_target.copy()
+        _, _, _, _, info = env.step(wrist_flex)
+        assert info["collision_rejected"]
+        np.testing.assert_array_equal(env.q_target, previous)
+        assert len(queried) > 2
+
+        # When the previous target's driver path also touches, the measured pose is held.
+        env.q_target = target.copy()
+        command = env.get_q_meas().copy()
+        _, _, _, _, info = env.step(wrist_flex)
+        assert info["collision_rejected"]
+        np.testing.assert_array_equal(env.q_target, command)
+    finally:
+        env.close()
+
+
 def test_ready_only_reset() -> None:
     assert RESET_STAGES == ("ready",)
     env = PureRLPickPlace20HzEnv(eval_mode=False, seed_offset=25000)

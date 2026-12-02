@@ -76,6 +76,8 @@ class ActionInterface:
         collidable = (model.geom_contype != 0) | (model.geom_conaffinity != 0)
         self.is_robot_geom = geom_root == self.robot_root
         self.is_obstacle_geom = collidable & ~self.is_robot_geom & (model.geom_bodyid != cube_bid)
+        # Driver ticks per control step: FRAME_SKIP x MJCF timestep x week6 100 Hz.
+        self.driver_ticks = round(FRAME_SKIP * float(model.opt.timestep) * DRIVER_CONTROL_HZ)
 
     # ---- frames -------------------------------------------------------------------------
     @staticmethod
@@ -131,13 +133,30 @@ class ActionInterface:
         d.qpos[:] = qpos
         d.qpos[self.qadr] = q_target
         d.qvel[:] = 0.0
-        mujoco.mj_forward(self.model, d)
+        # Geometry and contacts only; the query never needs dynamics.
+        mujoco.mj_kinematics(self.model, d)
+        mujoco.mj_collision(self.model, d)
         for i in range(d.ncon):
             c = d.contact[i]
             g1, g2 = int(c.geom1), int(c.geom2)
             if (self.is_robot_geom[g1] and self.is_obstacle_geom[g2]) or (
                 self.is_robot_geom[g2] and self.is_obstacle_geom[g1]
             ):
+                return True
+        return False
+
+    def path_touches_environment(self, qpos: np.ndarray, q_command: np.ndarray, q_target: np.ndarray) -> bool:
+        """Query the target and every week6 driver command of the next control step.
+
+        The driver rate-limits each joint separately, so the commanded path leaves the straight
+        IK path and can dip below a contact-free target.
+        """
+        if self.touches_environment(qpos, q_target):
+            return True
+        command = np.asarray(q_command, dtype=np.float64)
+        for _ in range(self.driver_ticks):
+            command = driver_rate_limit(command, q_target, 1.0 / DRIVER_CONTROL_HZ)
+            if self.touches_environment(qpos, command):
                 return True
         return False
 
@@ -153,7 +172,9 @@ class ActionInterface:
         """``qpos``: full simulator state used for IK / collision geometry (the real controller
         passes a model state built from measured joints). ``q_meas`` / ``eef_meas_base``: measured
         joints and measured ``gripperframe`` position the action is applied to (week11: relative
-        to the current EEF, never to an accumulated command)."""
+        to the current EEF, never to an accumulated command). The collision query replays the
+        rate-limited driver ticks of the coming control step from ``q_meas``, which the simulator
+        and the real controller share."""
         a = np.clip(np.asarray(action, dtype=np.float64).reshape(ACTION_DIM), -1.0, 1.0)
         q_meas = np.asarray(q_meas, dtype=np.float64).reshape(6)
         q_prev = q_meas.copy() if q_prev_target is None else np.asarray(q_prev_target, dtype=np.float64)
@@ -182,8 +203,11 @@ class ActionInterface:
             break
         q_new[:IK_JOINTS] = accepted
 
-        if self.touches_environment(qpos, q_new):
-            return ActionResult(q_target=q_prev.copy(), ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=True)
+        if self.path_touches_environment(qpos, q_meas, q_new):
+            # Keep the previous target when the driver can follow it without contact; otherwise
+            # hold the measured pose.
+            fallback = q_meas if self.path_touches_environment(qpos, q_meas, q_prev) else q_prev
+            return ActionResult(q_target=fallback.copy(), ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=True)
         return ActionResult(q_target=q_new, ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=False)
 
 
