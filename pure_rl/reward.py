@@ -60,6 +60,15 @@ class RewardWeights:
     smooth_mag_coef: float = 0.001  # Phase 2C (was 0.003)
     success_bonus: float = 20.0
     out_of_ws_penalty: float = -3.0
+    # v2.1 monotone Stage-0 grip shaping (0 = legacy v2.0 potential, 1 = enabled). With the legacy
+    # grip term an open gripper peaks at 28 mm and loses potential closer in (hover local optimum).
+    # v2.1: constant open bonus + close bonus that grows inside the pocket -> Phi strictly
+    # decreasing in d_pocket for every fixed grip, still bounded by 0.5 + 0.2 + 0.20 + 0.05 < 1.0.
+    s0_monotone: float = 0.0
+    s0_open_bonus: float = 0.05
+    s0_close_bonus: float = 0.20
+    s0_pocket_outer_m: float = 0.040
+    s0_pocket_inner_m: float = 0.008
 
     @classmethod
     def from_config(
@@ -140,7 +149,9 @@ def _clip01(x: float) -> float:
     return float(min(1.0, max(0.0, x)))
 
 
-def compute_potential(inp: PotentialInput) -> tuple[float, int]:
+def compute_potential(
+    inp: PotentialInput, weights: Optional[RewardWeights] = None
+) -> tuple[float, int]:
     """Monotone stage potential Phi(s) in [0, 6]; strict Stage 5 -> 0 ``if/elif`` order.
 
     Stage 0 is bounded in ``[0, 0.95]`` (strictly below Stage 1's floor of 1.0).
@@ -184,7 +195,15 @@ def compute_potential(inp: PotentialInput) -> tuple[float, int]:
         open_frac = _clip01((inp.q_grip - 0.15) / 0.30)
         close_frac = _clip01((0.45 - inp.q_grip) / 0.40)
         in_pocket = _clip01((0.028 - d_pocket) / 0.020)  # 0 at >=28 mm, 1 at <=8 mm
-        grip_term = 0.10 * (1.0 - in_pocket) * open_frac + 0.25 * in_pocket * close_frac
+        if weights is not None and weights.s0_monotone > 0.5:
+            outer, inner = float(weights.s0_pocket_outer_m), float(weights.s0_pocket_inner_m)
+            in_pocket = _clip01((outer - d_pocket) / max(outer - inner, 1e-9))
+            grip_term = (
+                float(weights.s0_open_bonus) * open_frac
+                + float(weights.s0_close_bonus) * in_pocket * close_frac
+            )
+        else:
+            grip_term = 0.10 * (1.0 - in_pocket) * open_frac + 0.25 * in_pocket * close_frac
         phi = (
             dist_term
             + 0.20 * 0.5 * (1.0 + float(np.cos(4.0 * (inp.psi_ee - inp.psi_cube))))

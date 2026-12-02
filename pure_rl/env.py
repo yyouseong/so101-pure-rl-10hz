@@ -1426,7 +1426,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
             resting_inside=bool(geo["resting_inside"]),
             fully_released=bool(geo["fully_released"]),
         )
-        self._phi_prev, self._stage_idx = compute_potential(self._potential_input(geo, both_jaws))
+        self._phi_prev, self._stage_idx = compute_potential(self._potential_input(geo, both_jaws), self.reward_weights)
         self._max_stage_reached = int(self._stage_idx)
         self._reached_grasp = bool(self._stage_idx >= 1 or both_jaws)
         self._reached_lift = bool(self._has_lifted)
@@ -1800,7 +1800,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
             obs, contacts=c_end, resting_inside=resting_inside, fully_released=fully_released
         )
 
-        phi_next, stage_idx = compute_potential(self._potential_input(geo, both_jaws))
+        phi_next, stage_idx = compute_potential(self._potential_input(geo, both_jaws), self.reward_weights)
         final_yaw = float(geo["psi_cube"])
         reward, terms, paid = compute_step_reward(
             RewardStepInput(

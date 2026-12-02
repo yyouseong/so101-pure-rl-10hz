@@ -235,3 +235,25 @@ def test_qbc_actor_callback_moves_only_actor_after_start(tmp_path: Path) -> None
             QBCActorCallback(alpha=0.0)
     finally:
         env.close()
+
+
+def test_stage0_monotone_shaping_v21():
+    from pure_rl.reward import PotentialInput, RewardWeights, compute_potential
+
+    def phi(d, g, w):
+        inp = PotentialInput(False, False, False, False, False, 0, g, d, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0, d_pocket=d)
+        return compute_potential(inp, w)
+
+    legacy, v21 = RewardWeights(), RewardWeights(s0_monotone=1.0)
+    ds = [0.08, 0.05, 0.04, 0.03, 0.028, 0.02, 0.015, 0.01, 0.008, 0.004, 0.0]
+    # Legacy: open-gripper potential dips inside 28 mm (the hover trap); default stays legacy.
+    assert phi(0.008, 0.5, legacy)[0] < phi(0.028, 0.5, legacy)[0]
+    assert phi(0.02, 0.3, None) == phi(0.02, 0.3, legacy)
+    for g in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.65):
+        vals = [phi(d, g, v21) for d in ds]
+        assert all(s == 0 for _, s in vals)
+        assert all(b[0] > a[0] for a, b in zip(vals, vals[1:])), g  # strictly increasing as d -> 0
+        assert max(v for v, _ in vals) < 1.0
+    # Closing inside the pocket beats staying open there; closing far away does not.
+    assert phi(0.005, 0.05, v21)[0] > phi(0.005, 0.5, v21)[0]
+    assert phi(0.06, 0.05, v21)[0] < phi(0.06, 0.5, v21)[0]
