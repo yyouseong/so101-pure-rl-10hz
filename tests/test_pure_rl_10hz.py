@@ -19,8 +19,12 @@ from pure_rl import gates as G
 from pure_rl.curriculum import N_LEVELS, PHASE_B_LEVEL, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
 from pure_rl.env import (
     DRConfig,
+    PRE_GRASP_BRIDGE_ALPHA_RANGE,
     PureRLPickPlace10HzEnv,
+    READY_UNLATCH_X_MAX,
+    READY_UNLATCH_Z_MIN,
     RESET_STAGES,
+    UNLATCH_DXY_M,
     compute_curriculum_schedule,
     load_config,
 )
@@ -628,6 +632,51 @@ def test_bridge_resets_grasp_pocket_and_closed() -> None:
     finally:
         train.close()
         ev.close()
+
+
+def test_pre_grasp_bridge_spans_near_and_mid_approach() -> None:
+    seeds = [int(s) for s in DEV_SEEDS[:16]]
+    assert len(seeds) == 16 and all(100 <= s < 130 for s in seeds)  # Seed 0..9 stays sealed
+    a_lo, a_hi = PRE_GRASP_BRIDGE_ALPHA_RANGE
+    train = PureRLPickPlace10HzEnv(
+        eval_mode=False, curriculum_enabled=True, seed_offset=28500, dr_config=DRConfig.clean()
+    )
+    try:
+        hits = 0
+        d_pockets: list[float] = []
+        alphas: list[float] = []
+        for seed in seeds:
+            obs, info = train.reset(seed=seed, options={"reset_stage": "pre_grasp"})
+            assert obs.shape == (66,) and np.all(np.isfinite(obs))
+            if info["reset_stage"] != "pre_grasp":
+                continue  # fell back to ready
+            hits += 1
+            c = train.mon.contacts(train.data)
+            assert not (c["robot_obstacle"] or c["robot_cube"] or c["fixed"] or c["moving"]), seed
+            assert train._episode_max_steps == info["episode_max_steps"] == 90
+            assert not train._has_lifted and not train._lift_milestone_paid
+            alpha = float(train._pre_grasp_bridge_alpha)
+            assert alpha == 0.0 or a_lo <= alpha <= a_hi, (seed, alpha)
+            alphas.append(alpha)
+            d_pockets.append(float(np.linalg.norm(train._pocket_point() - train._cube_pos())))
+            # Vision init follows the real latch rule (unlatched iff d_xy >= 90 mm or in the ready box).
+            tcp_m = train.shield.fk_tcp(train.get_q_meas())
+            d_xy = float(np.linalg.norm(tcp_m[:2] - train._cube_pos()[:2]))
+            unlatched = d_xy >= UNLATCH_DXY_M or (
+                tcp_m[0] <= READY_UNLATCH_X_MAX and tcp_m[2] >= READY_UNLATCH_Z_MIN
+            )
+            assert bool(info["is_latched"]) == (not unlatched), seed
+            _, rew, term, trunc, step_info = train.step(np.zeros(6, dtype=np.float32))
+            assert step_info["reward_terms"]["milestone"] <= 0.0, seed
+            assert not step_info["has_lifted"]
+            assert abs(sum(step_info["reward_terms"].values()) - rew) < 1e-12
+            assert not term and not trunc
+        assert hits >= 15, f"pre_grasp reset succeeded only {hits}/16 DEV seeds"
+        d = np.asarray(d_pockets)
+        assert np.any(d < 0.050) and np.any(d >= 0.050), np.round(d, 4)  # near AND mid-approach
+        assert any(a == 0.0 for a in alphas) and any(a > 0.0 for a in alphas), alphas
+    finally:
+        train.close()
 
 
 # =============================================================================

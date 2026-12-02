@@ -161,6 +161,14 @@ GRASP_CLOSED_MAX_D_POCKET_M = 0.015
 BRIDGE_MAX_H_BOTTOM_M = 0.004  # cube must stay on the floor (no tilt / pre-lift at reset)
 PRE_GRASP_BACKOFF_RANGE_M = (0.018, 0.034)
 PRE_GRASP_GRIP_RANGE = (0.40, 0.52)
+# ``pre_grasp`` continuous bridge (training-only): with prob 0.5 the (tcp, pitch, q4, grip) pose is
+# linearly interpolated from the tight pre_grasp pose (alpha = 0) toward the nominal ready pose
+# (alpha = 1), covering the mid-approach gap between ``ready`` and the near-cube ``pre_grasp``.
+# Any IK / clearance / contact / cube-disturbance failure falls back to the tight pose.
+PRE_GRASP_BRIDGE_PROB = 0.5
+PRE_GRASP_BRIDGE_ALPHA_RANGE = (0.20, 0.85)
+PRE_GRASP_SETTLE_SUBSTEPS = 25
+PRE_GRASP_BRIDGE_MAX_CUBE_DISP_M = 0.002  # cube must stay untouched on the floor
 
 IMAGE_WIDTH = 640
 IMAGE_HEIGHT = 480
@@ -653,6 +661,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._episode_level_id = int(self._curriculum_level_id)
         self._spawn = (0.30, 0.0, 0.0)
         self._reset_stage = "ready"
+        self._pre_grasp_bridge_alpha = 0.0  # diagnostics: 0.0 = tight pre_grasp (or other stage)
         self._xy_bias = np.zeros(2, dtype=np.float64)
         self._yaw_bias = 0.0
         self._friction_scale = 1.0
@@ -861,9 +870,69 @@ class PureRLPickPlace10HzEnv(gym.Env):
             return False
         return bool(WS_LO[0] <= cube[0] <= WS_HI[0] and WS_LO[1] <= cube[1] <= WS_HI[1])
 
+    def _pre_grasp_bridge_cmd(
+        self, q_tight: np.ndarray, pitch_tight: float, alpha: float
+    ) -> Optional[np.ndarray]:
+        """Linear ``(tcp, pitch, q4, grip)`` interpolation from the tight pre_grasp pose
+        (``alpha = 0``) toward the nominal ready pose (``alpha = 1``); ``None`` if infeasible."""
+        a = float(np.clip(alpha, 0.0, 1.0))
+        ready = self.shield.make_ready_state()  # FK(q_ready): the configured nominal ready pose
+        tcp_tight = self.shield.fk_tcp(q_tight)
+        tcp = (1.0 - a) * tcp_tight + a * ready.tcp_cmd
+        tcp_lo = np.maximum(WS_LO, self.shield.tcp_bounds_lo)
+        tcp_hi = np.minimum(WS_HI, self.shield.tcp_bounds_hi)
+        tcp = np.clip(tcp, tcp_lo, tcp_hi)
+        tcp[2] = max(float(tcp[2]), BRIDGE_MIN_TCP_Z)
+        pitch = float(np.clip((1.0 - a) * float(pitch_tight) + a * ready.pitch_cmd, *self.shield.pitch_bounds_rad))
+        q4 = float(np.clip((1.0 - a) * float(q_tight[4]) + a * ready.q4_cmd, *self.shield.q4_bounds_rad))
+        grip = float(np.clip((1.0 - a) * float(q_tight[5]) + a * ready.grip_cmd, *self.shield.grip_bounds_rad))
+
+        q5 = solve_nearest(self.ik, tcp, pitch, q4, self.q_ready)  # same IK helper / seed as tight
+        if q5 is None:
+            return None
+        q_cmd = np.concatenate([q5, [grip]]).astype(np.float64)
+        if self.shield.min_monitor_clearance_mm(q_cmd) < self.shield.min_clearance_mm + 2.0:
+            return None
+        return q_cmd
+
+    def _settle_pre_grasp_pose(
+        self, q_cmd: np.ndarray, sx: float, sy: float, syaw: float, *, strict: bool
+    ) -> bool:
+        """Place robot + floor cube and settle. ``strict`` (bridge poses) additionally rejects any
+        per-substep robot/jaw-cube or obstacle contact and any cube displacement / lift."""
+        mujoco.mj_resetData(self.model, self.data)
+        self._set_robot_pose(q_cmd)
+        self._set_cube_pose(sx, sy, CUBE_CENTER_Z, syaw)
+        mujoco.mj_forward(self.model, self.data)
+        c0 = self.mon.contacts(self.data)
+        if c0["robot_cube"] or c0["robot_obstacle"]:
+            return False
+        for _ in range(PRE_GRASP_SETTLE_SUBSTEPS):
+            mujoco.mj_step(self.model, self.data)
+            if strict:
+                c = self.mon.contacts(self.data)
+                if c["robot_cube"] or c["fixed"] or c["moving"] or c["robot_obstacle"]:
+                    return False
+        mujoco.mj_forward(self.model, self.data)
+        c1 = self.mon.contacts(self.data)
+        if c1["robot_cube"] or c1["robot_obstacle"]:
+            return False
+        if strict:
+            if c1["fixed"] or c1["moving"]:
+                return False
+            if not self._cube_still_on_floor(sx, sy, PRE_GRASP_BRIDGE_MAX_CUBE_DISP_M):
+                return False
+        return True
+
     def _try_reset_pre_grasp(self, sx: float, sy: float, syaw: float) -> Optional[np.ndarray]:
         """Open jaws pulled back along ``-a_axis`` from the exact pocket center (Phase 2C aligned):
-        a straight descent along ``+a_axis`` lands directly inside ``grasp_pocket``."""
+        a straight descent along ``+a_axis`` lands directly inside ``grasp_pocket``.
+
+        With probability ``PRE_GRASP_BRIDGE_PROB`` the pose is instead a continuous bridge sample
+        ``alpha ~ U(0.20, 0.85)`` interpolated from this tight pose toward the nominal ready pose
+        (mid-approach coverage). A failed bridge sample falls back to the tight pose. The bridge
+        draws use ``self._rng`` so the tight ``_curr_rng`` stream is unchanged.
+        """
         r = self._curr_rng
         pitch_deg = float(np.clip(75.0 + r.uniform(-4.0, 3.0), 55.0, 80.0))
         pitch_rad = float(np.radians(pitch_deg))
@@ -884,24 +953,24 @@ class PureRLPickPlace10HzEnv(gym.Env):
         if self.shield.min_monitor_clearance_mm(q_cmd) < self.shield.min_clearance_mm + 2.0:
             return None
 
-        mujoco.mj_resetData(self.model, self.data)
-        self._set_robot_pose(q_cmd)
-        self._set_cube_pose(sx, sy, CUBE_CENTER_Z, syaw)
-        mujoco.mj_forward(self.model, self.data)
-        c0 = self.mon.contacts(self.data)
-        if c0["robot_cube"] or c0["robot_obstacle"]:
-            return None
-        for _ in range(25):
-            mujoco.mj_step(self.model, self.data)
-        mujoco.mj_forward(self.model, self.data)
-        c1 = self.mon.contacts(self.data)
-        if c1["robot_cube"] or c1["robot_obstacle"]:
-            return None
+        q_out: Optional[np.ndarray] = None
+        alpha_out = 0.0
+        if self._rng.random() < PRE_GRASP_BRIDGE_PROB:
+            alpha = float(self._rng.uniform(*PRE_GRASP_BRIDGE_ALPHA_RANGE))
+            q_bridge = self._pre_grasp_bridge_cmd(q_cmd, pitch_rad, alpha)
+            if q_bridge is not None and self._settle_pre_grasp_pose(q_bridge, sx, sy, syaw, strict=True):
+                q_out, alpha_out = q_bridge, alpha
+        if q_out is None:
+            # Tight pre_grasp (also the clean fallback for a rejected bridge sample).
+            if not self._settle_pre_grasp_pose(q_cmd, sx, sy, syaw, strict=False):
+                return None
+            q_out = q_cmd
 
         self._has_lifted = False
         self._lift_milestone_paid = False
         self._reset_stage = "pre_grasp"
-        return q_cmd
+        self._pre_grasp_bridge_alpha = float(alpha_out)
+        return q_out
 
     def _try_reset_grasp_pocket(self, sx: float, sy: float, syaw: float) -> Optional[np.ndarray]:
         """Bridge stage: open jaws already around the floor cube (pocket center +- small offsets).
