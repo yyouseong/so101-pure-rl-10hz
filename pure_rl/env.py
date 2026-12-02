@@ -723,6 +723,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._cmd_queue: deque[np.ndarray] = deque([self.q_ready.copy()])
         # Judge
         self._has_lifted = False
+        self._released_once = False
         self._lift_streak = 0
         self._lift_reset_count = 0
         self._lift_milestone_paid = False
@@ -1778,6 +1779,8 @@ class PureRLPickPlace10HzEnv(gym.Env):
         geo["fully_released"] = fully_released
 
         base_ok = self._has_lifted and resting_inside and fully_released
+        released_before = bool(self._released_once)
+        self._released_once |= bool(base_ok)
         self._hold_steps = self._hold_steps + 1 if (base_ok and retreated) else 0
         self._hold_steps_rule = self._hold_steps_rule + 1 if base_ok else 0
         within_time = float(self.data.time) <= EPISODE_TIME_LIMIT_S + 1e-9
@@ -1824,6 +1827,8 @@ class PureRLPickPlace10HzEnv(gym.Env):
                 any_robot_floor_in_step=bool(any_floor),
                 any_monitor_hit_in_step=bool(any_monitor),
                 any_other_obstacle_in_step=bool(any_other),
+                released_once=released_before,
+                robot_cube_contact_in_step=bool(any_robot_cube),
             ),
             config=self.reward_weights,
         )

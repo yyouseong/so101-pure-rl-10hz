@@ -69,6 +69,18 @@ class RewardWeights:
     s0_close_bonus: float = 0.20
     s0_pocket_outer_m: float = 0.040
     s0_pocket_inner_m: float = 0.008
+    # v2.2 split post-lift stages (0 = legacy Stage 2-5 potential, 1 = enabled):
+    #   lift (h_bottom < carry_h) -> carry (horizontal only, soft band above carry_h_hi)
+    #   -> descend (dxy_cube_tgt <= place_r: horizontal + vertical) -> release (open the gripper only)
+    #   -> retreat (move away; touching the cube after the first release is penalised).
+    # Every stage's maximum stays below the next stage's minimum (2.8 < 2.85, 3.8 < 4.0, ...).
+    s_split: float = 0.0
+    carry_h_m: float = 0.050
+    carry_h_hi_m: float = 0.090
+    place_r_m: float = 0.015
+    release_h_m: float = 0.008  # descend potential saturates here: opening at <= 3 mm shoves the cube
+    release_touch_penalty: float = -0.5
+    release_disp_coef: float = 0.05
 
     @classmethod
     def from_config(
@@ -120,6 +132,31 @@ class PotentialInput:
     d_pocket: Optional[float] = None
 
 
+def _split_post_lift_potential(inp: PotentialInput, w: RewardWeights) -> tuple[float, int]:
+    """v2.2 post-lift potential (``has_lifted`` is True). Legacy stage indices are kept:
+    lift/carry -> 2, descend -> 3, release -> 4, retreat -> 5."""
+    h, dxy = float(inp.h_bottom), float(inp.dxy_cube_tgt)
+    H, H_hi, R = float(w.carry_h_m), float(w.carry_h_hi_m), float(w.place_r_m)
+    h_rel = float(w.release_h_m)
+    if inp.resting_inside and inp.fully_released:  # retreat: [6.0, 7.0]
+        phi = 6.0 + 0.40 * _clip01(inp.dxy_eef_cube / 0.090) + 0.60 * _clip01(inp.hold_steps / 21.0)
+        return float(phi), 5
+    if inp.resting_inside:  # release: open the gripper only, [5.0, 5.8]
+        return float(5.0 + 0.80 * _clip01((inp.q_grip - 0.05) / 0.20)), 4
+    if dxy <= R:  # descend: horizontal + vertical, [4.0, 4.85]
+        phi = 4.0 + 0.30 * (1.0 - _clip01(dxy / R)) + 0.55 * (1.0 - _clip01((h - h_rel) / H_hi))
+        return float(phi), 3
+    if h >= H:  # carry: horizontal distance only, soft band above H_hi, [2.85, 3.8]
+        phi = (
+            3.0
+            + 0.55 * (1.0 - _clip01(dxy / 0.20))
+            + 0.25 * float(np.exp(-10.0 * dxy))
+            - 0.15 * _clip01((h - H_hi) / 0.080)
+        )
+        return float(phi), 2
+    return float(2.0 + 0.80 * _clip01(h / H)), 2  # lift: [2.0, 2.8]
+
+
 @dataclass
 class RewardStepInput:
     phi_prev: float
@@ -143,6 +180,9 @@ class RewardStepInput:
     any_robot_floor_in_step: bool = False
     any_monitor_hit_in_step: bool = False
     any_other_obstacle_in_step: bool = False
+    # v2.2: the cube was fully released at least once this episode / robot-cube contact this step.
+    released_once: bool = False
+    robot_cube_contact_in_step: bool = False
 
 
 def _clip01(x: float) -> float:
@@ -156,6 +196,8 @@ def compute_potential(
 
     Stage 0 is bounded in ``[0, 0.95]`` (strictly below Stage 1's floor of 1.0).
     """
+    if inp.has_lifted and weights is not None and weights.s_split > 0.5:
+        return _split_post_lift_potential(inp, weights)
     if inp.has_lifted and inp.resting_inside and inp.fully_released:
         phi = (
             5.0
@@ -292,5 +334,13 @@ def compute_step_reward(
         "smooth_mag": float(r_smooth_mag),
         "terminal": float(r_term),
     }
+    if float(w.s_split) > 0.5:
+        r_release = 0.0
+        if inp.released_once:
+            r_release = float(w.release_touch_penalty) * float(bool(inp.robot_cube_contact_in_step))
+            r_release -= float(w.release_disp_coef) * max(
+                0.0, float(inp.cube_xy_disp_mm) - float(w.push_deadzone_mm)
+            )
+        terms["release_touch"] = float(r_release)
     total = float(sum(terms.values()))
     return total, terms, paid
