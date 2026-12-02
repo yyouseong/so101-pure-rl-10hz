@@ -264,14 +264,20 @@ def test_reward_v22_stage_shape():
     # Post-lift: lift < carry < descend < release < retreat (each max below the next min).
     hs = [0.0, 0.02, 0.049, 0.05, 0.07, 0.09, 0.13, 0.19]
     dxys = [0.0, 0.005, 0.015, 0.016, 0.05, 0.10, 0.20, 0.30]
-    grid = {(h, d): pot(has_lifted=True, both_jaws=True, h_bottom=h, dxy_cube_tgt=d) for h, d in itertools.product(hs, dxys)}
-    lift = [p for (h, d), (p, _) in grid.items() if h < 0.05 and d > 0.015]
-    carry = [p for (h, d), (p, _) in grid.items() if h >= 0.05 and d > 0.015]
-    descend = [p for (h, d), (p, s) in grid.items() if d <= 0.015 and s == 3]
+    pockets = [0.0, 0.004, 0.009, 0.014, 0.05]
+    grid = {
+        (h, d, dp): pot(has_lifted=True, both_jaws=True, h_bottom=h, dxy_cube_tgt=d, d_pocket=dp)
+        for h, d, dp in itertools.product(hs, dxys, pockets)
+    }
+    grasp = [pot(both_jaws=True, h_bottom=h, d_pocket=dp)[0] for h in (0.0, 0.01, 0.03, 0.05) for dp in pockets]
+    lift = [p for (h, d, _), (p, _) in grid.items() if h < 0.05 and d > 0.015]
+    carry = [p for (h, d, _), (p, _) in grid.items() if h >= 0.05 and d > 0.015]
+    descend = [p for (h, d, _), (p, s) in grid.items() if d <= 0.015 and s == 3]
     release = [pot(has_lifted=True, resting_inside=True, q_grip=g, dxy_cube_tgt=0.0) for g in (0.0, 0.1, 0.3, 0.6)]
     retreat = [pot(has_lifted=True, resting_inside=True, fully_released=True, dxy_eef_cube=x, hold_steps=k)[0]
                for x in (0.0, 0.05, 0.1) for k in (0, 10, 21)]
-    assert len(descend) == 3 * len(hs)
+    assert len(descend) == 3 * len(hs) * len(pockets)
+    assert 1.0 <= min(grasp) and max(grasp) < 2.0 <= min(lift)
     assert max(lift) < min(carry) and max(carry) < min(descend)
     assert max(descend) < min(p for p, _ in release) and max(p for p, _ in release) < min(retreat) <= max(retreat) <= 7.0
     assert [s for _, s in release] == [4] * 4
@@ -281,6 +287,11 @@ def test_reward_v22_stage_shape():
     # Descend saturates at the release height (no pull toward opening at the floor).
     assert pot(has_lifted=True, h_bottom=0.008, dxy_cube_tgt=0.0)[0] == pot(has_lifted=True, h_bottom=0.002, dxy_cube_tgt=0.0)[0]
     assert pot(has_lifted=True, h_bottom=0.008, dxy_cube_tgt=0.0)[0] > pot(has_lifted=True, h_bottom=0.05, dxy_cube_tgt=0.0)[0]
+    # Grasp depth (stages 1-4): a deep grasp beats a fingertip grasp by 0.15 at the same state.
+    for kw in (dict(both_jaws=True, h_bottom=0.01), dict(has_lifted=True, h_bottom=0.03),
+               dict(has_lifted=True, h_bottom=0.06), dict(has_lifted=True, h_bottom=0.03, dxy_cube_tgt=0.0)):
+        deep, shallow, mid = (pot(d_pocket=dp, **kw)[0] for dp in (0.003, 0.014, 0.009))
+        assert deep - shallow == pytest.approx(0.15) and shallow < mid < deep, kw
     # Old configs carrying the removed flags still load.
     assert RewardWeights.from_config({"s0_monotone": 1.0, "s_split": 1.0}) == RewardWeights()
 

@@ -11,14 +11,18 @@ back and forth between stages). SAC's own Bellman discount is ``training.gamma``
 Stage potential Phi(s) in [0, 7]; every stage's maximum stays below the next stage's minimum:
 
     0 approach  [0, 0.90]   not grasped: pocket distance, yaw alignment, open far / close near
-    1 grasp     [1, 1.90]   both jaws on the cube: cube bottom height (to 30 mm)
-    2 lift      [2, 2.80]   lifted, bottom < carry_h: height (to carry_h = 50 mm)
-    3 carry     [2.85, 3.8] bottom >= carry_h: horizontal distance to the target only
+    1 grasp     [1, 1.90]   both jaws on the cube: cube bottom height (to 30 mm) + grasp depth
+    2 lift      [2, 2.80]   lifted, bottom < carry_h: height (to carry_h = 50 mm) + grasp depth
+    3 carry     [2.85, 3.8] bottom >= carry_h: horizontal distance to the target only + grasp depth
                             (soft penalty above carry_h_hi = 90 mm)
-    4 descend   [4, 4.85]   within place_r = 15 mm of the target: horizontal + height
+    4 descend   [4, 4.85]   within place_r = 15 mm of the target: horizontal + height + grasp depth
                             (saturates at release_h = 8 mm: opening at <= 3 mm shoves the cube)
     5 release   [5, 5.80]   cube resting inside the target: opening the gripper only
     6 retreat   [6, 7.00]   fully released: moving away + hold steps (21)
+
+Grasp depth (stages 1-4): the cube center should sit at the in-jaw pocket point. A fingertip grasp
+(cube 10-13 mm off the pocket) shoves the cube ~15 mm out of the target when the jaws open; a deep
+grasp shifts it ~7 mm. ``depth = 1`` at d_pocket <= 4 mm and 0 at >= 14 mm, weighted 0.15.
 
 After the first full release, touching or shoving the cube is penalised (``release_touch``).
 The returned stage index keeps the judge/logging meaning used by env and evaluation:
@@ -76,6 +80,10 @@ class RewardWeights:
     release_h_m: float = 0.008
     release_touch_penalty: float = -0.5
     release_disp_coef: float = 0.05
+    # Grasp depth bonus in the grasp/lift/carry/descend stages.
+    grasp_depth_coef: float = 0.15
+    grasp_depth_full_m: float = 0.004
+    grasp_depth_zero_m: float = 0.014
 
     @classmethod
     def from_config(
@@ -158,6 +166,10 @@ def compute_potential(
     """Stage potential Phi(s) in [0, 7] and the judge stage index (see the module docstring)."""
     w = RewardWeights() if weights is None else weights
     h = float(inp.h_bottom)
+    d = float(inp.d3_eef_cube if inp.d_pocket is None else inp.d_pocket)
+    depth = w.grasp_depth_coef * (
+        1.0 - _clip01((d - w.grasp_depth_full_m) / (w.grasp_depth_zero_m - w.grasp_depth_full_m))
+    )
     if inp.has_lifted:
         dxy = float(inp.dxy_cube_tgt)
         if inp.resting_inside and inp.fully_released:  # 6 retreat
@@ -168,23 +180,24 @@ def compute_potential(
         if dxy <= w.place_r_m:  # 4 descend: horizontal + height, saturating at the release height
             phi = (
                 4.0
-                + 0.30 * (1.0 - _clip01(dxy / w.place_r_m))
-                + 0.55 * (1.0 - _clip01((h - w.release_h_m) / w.carry_h_hi_m))
+                + 0.25 * (1.0 - _clip01(dxy / w.place_r_m))
+                + 0.45 * (1.0 - _clip01((h - w.release_h_m) / w.carry_h_hi_m))
+                + depth
             )
             return float(phi), 3
         if h >= w.carry_h_m:  # 3 carry: horizontal distance only, soft band above carry_h_hi
             phi = (
                 3.0
-                + 0.55 * (1.0 - _clip01(dxy / 0.20))
-                + 0.25 * float(np.exp(-10.0 * dxy))
+                + 0.45 * (1.0 - _clip01(dxy / 0.20))
+                + 0.20 * float(np.exp(-10.0 * dxy))
+                + depth
                 - 0.15 * _clip01((h - w.carry_h_hi_m) / 0.080)
             )
             return float(phi), 2
-        return float(2.0 + 0.80 * _clip01(h / w.carry_h_m)), 2  # 2 lift
+        return float(2.0 + 0.65 * _clip01(h / w.carry_h_m) + depth), 2  # 2 lift
     if inp.both_jaws:  # 1 grasp
-        return float(1.0 + 0.90 * _clip01(h / 0.030)), 1
+        return float(1.0 + 0.75 * _clip01(h / 0.030) + depth), 1
     # 0 approach: multi-scale pocket distance (<= 0.50) + yaw (<= 0.20) + grip (<= 0.20).
-    d = float(inp.d3_eef_cube if inp.d_pocket is None else inp.d_pocket)
     dist_term = 0.25 * (1.0 - _clip01(d / 0.22)) + 0.25 * float(np.exp(-12.0 * d))
     yaw_term = 0.20 * 0.5 * (1.0 + float(np.cos(4.0 * (inp.psi_ee - inp.psi_cube))))
     open_frac = _clip01((inp.q_grip - 0.15) / 0.30)

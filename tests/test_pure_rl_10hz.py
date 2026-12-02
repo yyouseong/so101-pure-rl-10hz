@@ -487,7 +487,7 @@ def test_reward_return_ordering_invariant() -> None:
     for q0 in (0.05, 0.15, 0.45):
         for d in (0.005, 0.018, 0.05):
             assert abs(_phi(d_pocket=d, q_grip=q0 - eps) - _phi(d_pocket=d, q_grip=q0 + eps)) < 1e-6
-    stage1_min, s1 = _pot(both_jaws=True, h_bottom=0.0, d3_eef_cube=0.0, q_grip=0.0)
+    stage1_min, s1 = _pot(both_jaws=True, h_bottom=0.0, d3_eef_cube=0.05, q_grip=0.0)  # no depth bonus
     assert s1 == 1 and grid.max() < stage1_min == 1.0
     assert _phi(d3_eef_cube=0.02) == _phi(d3_eef_cube=0.02, d_pocket=0.02)  # legacy fallback
 
