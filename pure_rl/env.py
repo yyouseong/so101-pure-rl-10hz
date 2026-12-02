@@ -17,8 +17,7 @@ from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_worksp
 from .kinematics import SPAWN_X, SPAWN_Y, SceneMonitor
 from .latency import DRConfig
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
-from .pocket import find_grip_reference
-from .reward import PickPlacePotential, compute_step_reward
+from .reward import GraspOutcomePenalties, PickPlacePotential, compute_step_reward
 from .timing import CONTROL_HZ, DT, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -73,7 +72,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.action_interface = ActionInterface(self.model)
         self.mon = SceneMonitor(self.model)
         self._step_contacts = SimStepContacts(self.mon)
-        self.grip_reference_offset = find_grip_reference(self.action_interface, self.mon)
+        # Week11 lecture 3.3 identifies this site on the moving jaw as the observation reference.
+        self._fingertip_site = self.model.site("moving_fingertip").id
         self.act_ids = np.array([self.model.actuator(name).id for name in JOINT_NAMES])
         self.q_ready = READY_QPOS.copy()
         self._timestep = float(self.model.opt.timestep)
@@ -108,10 +108,13 @@ class PureRLPickPlace20HzEnv(gym.Env):
     def _cube_pos(self) -> np.ndarray:
         return self.data.xpos[self.mon.cube_bid].copy()
 
-    def _pocket_point(self) -> np.ndarray:
+    def _moving_fingertip(self) -> np.ndarray:
+        return self.data.site_xpos[self._fingertip_site]
+
+    def _cube_in_gripperframe(self, cube: np.ndarray) -> np.ndarray:
         site = self.action_interface.sid_eef
         rotation = self.data.site_xmat[site].reshape(3, 3)
-        return self.data.site_xpos[site] + rotation @ self.grip_reference_offset
+        return rotation.T @ (cube - self.data.site_xpos[site])
 
     def _remember_cube(self, visible: bool) -> None:
         self.cube_observation.update(visible, self._cube_pos()[:2], self.mon.cube_yaw(self.data))
@@ -191,11 +194,13 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._q_obs = self.get_q_meas()
         snap = self._obs_builder.make_snap(self._q_obs, self._prev_action)
         self._history = [snap, snap.copy()]
+        cube = self._cube_pos()
         self._potential = PickPlacePotential(
-            float(np.linalg.norm(self._cube_pos() - self._pocket_point())),
+            float(np.linalg.norm(cube - self._moving_fingertip())),
             self._step_contacts.board_top,
             self.action_interface.ranges[-1, 1],
         )
+        self._grasp_penalties = GraspOutcomePenalties(cube, self._cube_in_gripperframe(cube))
         self._phi = 0.0
 
         facts = StepFacts(
@@ -254,7 +259,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             cube_pos=self._cube_pos(),
             cube_vel=self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3],
             cube_yaw=self.mon.cube_yaw(self.data),
-            pocket=self._pocket_point(),
+            moving_fingertip=self._moving_fingertip(),
             h_bottom=self.mon.cube_bottom_above_surface(self.data),
             fixed_jaw=facts.fixed_jaw,
             moving_jaw=facts.moving_jaw,
@@ -330,18 +335,23 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._prev_action = a
         obs = self._observation(q_obs_prev, facts)
 
+        cube = self._cube_pos()
         potential = self._potential.observe(
             j,
             both_jaws=facts.both_jaws,
-            cube=self._cube_pos(),
-            pocket=self._pocket_point(),
+            cube=cube,
+            moving_fingertip=self._moving_fingertip(),
             grip=self.data.qpos[interface.qadr[-1]],
             n_visible=self.n_visible,
+        )
+        slip, release_displacement = self._grasp_penalties.observe(
+            j, both_jaws=facts.both_jaws, cube=cube, cube_in_gripperframe=self._cube_in_gripperframe(cube)
         )
         prev_phi = self._phi
         self._phi = potential.value
         reward, terms = compute_step_reward(
-            prev_phi, self._phi, gamma=self.gamma, success=j.success, failed=bool(j.failure_reason)
+            prev_phi, self._phi, gamma=self.gamma, success=j.success, failed=bool(j.failure_reason),
+            slip=slip, release_displacement=release_displacement,
         )
         self._max_stage = max(self._max_stage, potential.stage)
         self._reached_grasp |= facts.both_jaws

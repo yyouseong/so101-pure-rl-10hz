@@ -284,7 +284,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
     try:
         assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (76,)
         assert env.observation_space.dtype == np.float32
-        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v3"
+        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v4"
         # Default actor stays exactly as before.
         assert env66.observation_space.shape == (ACTOR_OBS_SIZE,) and env66.environment_version == ENV_VERSION
         check_env(env, skip_render_check=True)
@@ -296,6 +296,11 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
         assert np.array_equal(obs[:ACTOR_OBS_SIZE], env.get_last_actor_obs())
         assert np.array_equal(obs[:ACTOR_OBS_SIZE], obs66)  # bit-identical to the actor env
         assert np.array_equal(obs66, env66.get_last_actor_obs())
+        cube = env.data.body("object_cube")
+        fingertip = env.data.site("moving_fingertip")
+        d0 = np.linalg.norm(cube.xpos - fingertip.xpos)
+        # The grip vector follows cube position, velocity and the two yaw features.
+        grip_vector_start = ACTOR_OBS_SIZE + 3 + 3 + 2
         rng = np.random.default_rng(11)
         for _ in range(12):
             a = rng.uniform(-1.0, 1.0, size=6).astype(np.float32)
@@ -306,6 +311,13 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
             assert np.array_equal(obs[:ACTOR_OBS_SIZE], env.get_last_actor_obs())
             assert np.array_equal(obs[:ACTOR_OBS_SIZE], obs66)
             assert rew == rew66 and term == term66 and trunc == trunc66
+            cube_to_tip = cube.xpos - fingertip.xpos
+            expected = np.clip(cube_to_tip / env._obs_builder.workspace_span, -1.0, 1.0)
+            np.testing.assert_allclose(obs[grip_vector_start : grip_vector_start + 3], expected)
+            assert info["stage_idx"] == 0
+            assert info["potential_terms"]["approach"] == pytest.approx(
+                np.clip(1.0 - np.linalg.norm(cube_to_tip) / d0, 0.0, 1.0)
+            )
             if term or trunc:
                 break
         # The returned copy cannot alias env state.

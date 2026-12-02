@@ -6,8 +6,12 @@ import pytest
 
 from pure_rl.action import ACTION_SCALE_XYZ_M, DRIVER_MAX_VEL_RAD_S, MAX_JOINT_DELTA_RAD, READY_QPOS
 from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv
+from pure_rl.judge import PickPlaceJudge, StepFacts
 from pure_rl.kinematics import CUBE_HALF, SURFACE_Z, TARGET_XY
-from pure_rl.reward import DISTANCE_WEIGHT, FAILURE_PENALTY, INNER_WIDTH, SUCCESS_BONUS, Potential, compute_step_reward
+from pure_rl.reward import (
+    DISTANCE_WEIGHT, FAILURE_PENALTY, INNER_WIDTH, SUCCESS_BONUS,
+    GraspOutcomePenalties, PickPlacePotential, Potential, compute_step_reward,
+)
 from pure_rl.timing import DT, HOLD_STEPS_REQUIRED
 
 
@@ -20,9 +24,10 @@ def _scripted_episode(outcome: str):
         scratch = mujoco.MjData(env.model)
         results = []
         done = False
+        has_rested_inside = False
 
         def move(goal, steps=100, *, settle=False):
-            nonlocal done
+            nonlocal done, has_rested_inside
             for _ in range(steps):
                 if done:
                     break
@@ -34,7 +39,17 @@ def _scripted_episode(outcome: str):
                 delta = np.clip(goal - q, -rate, rate)
                 xyz = arm.eef_for_joints(q + delta) - arm.eef_for_joints(q)
                 action = np.r_[xyz / ACTION_SCALE_XYZ_M, delta[3:] / MAX_JOINT_DELTA_RAD]
+                cube_before = env._cube_pos()
                 _, reward, terminated, truncated, info = env.step(action)
+                terms = info["reward_terms"]
+                has_rested_inside |= info["resting_inside"]
+                if has_rested_inside:
+                    travel = np.linalg.norm((env._cube_pos() - cube_before)[:2])
+                    assert terms["release_displacement"] == pytest.approx(-DISTANCE_WEIGHT * travel / CUBE_HALF)
+                else:
+                    assert terms["release_displacement"] == 0.0
+                if not (info["has_lifted"] and info["both_jaws"]):
+                    assert terms["slip"] == 0.0
                 results.append((reward, info))
                 done = terminated or truncated
                 assert not info["episode_collision"]
@@ -88,7 +103,9 @@ def _scripted_episode(outcome: str):
             move(waypoint([x, destination[1], destination[2] + lift], pinch), 30, settle=True)
         hover = destination + [0, 0, lift - CUBE_HALF / 5]
         move(waypoint(hover, pinch), 12, settle=True)
+        release_start = len(results)
         move(waypoint(hover, release_open), 28, settle=True)
+        assert any(info["reward_terms"]["release_displacement"] < 0.0 for _, info in results[release_start:])
         move(waypoint(hover + [0, -.018, 0], release_open), 15, settle=True)
         move(waypoint(destination + [0, -.018, lift], release_open), 15, settle=True)
         move(waypoint(destination + [-.08, -.018, lift], release_open), 60)
@@ -112,6 +129,15 @@ def test_scripted_trajectory_potential_and_return() -> None:
 
     gamma = 0.99  # week11 config.yaml training.gamma
     success_return = sum(gamma**i * r for i, (r, _) in enumerate(success))
+    # Replay the same shallow grasp and judge outcomes with a stationary cube after placement.
+    no_shove_return = sum(
+        gamma**i * compute_step_reward(
+            info["phi_prev"], info["phi"], gamma=gamma, success=info["is_success"],
+            failed=bool(info["failure_reason"]), slip=info["reward_terms"]["slip"], release_displacement=0.0,
+        )[0]
+        for i, (_, info) in enumerate(success)
+    )
+    assert success_return < no_shove_return
     for scenario in ("push", "hold"):
         failure = _scripted_episode(scenario)
         assert not any(info["is_success"] for _, info in failure)
@@ -121,6 +147,9 @@ def test_scripted_trajectory_potential_and_return() -> None:
         high = Potential(stage, {"term": 1}).value
         assert 0 <= low == stage <= high == stage + INNER_WIDTH < stage + 1 <= 5
     assert all(0 <= info["phi"] < 5 for _, info in success)
+    for _, info in success:
+        if info["stage_idx"] == 1:
+            assert info["phi"] == 1.0 and info["potential_terms"] == {}
 
     reward, terms = compute_step_reward(1.0, 2.0, gamma=gamma, success=False, failed=True)
     assert terms["failure"] == -FAILURE_PENALTY
@@ -128,8 +157,6 @@ def test_scripted_trajectory_potential_and_return() -> None:
 
 
 def test_placement_while_still_touching_stays_in_release_stage() -> None:
-    from pure_rl.judge import PickPlaceJudge, StepFacts
-    from pure_rl.reward import PickPlacePotential
     from pure_rl.vision import N_VISIBILITY_RAYS
 
     judge = PickPlaceJudge()
@@ -139,15 +166,72 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
         potential = PickPlacePotential(CUBE_HALF, SURFACE_Z, upper)
         placed = potential.place_pose
         judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
-        potential.observe(judge, both_jaws=True, cube=placed, pocket=placed, grip=lower, n_visible=N_VISIBILITY_RAYS)
+        potential.observe(
+            judge, both_jaws=True, cube=placed, moving_fingertip=placed, grip=lower, n_visible=N_VISIBILITY_RAYS,
+        )
 
         for _ in range(HOLD_STEPS_REQUIRED):
             judge.advance(StepFacts(cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
             holding = potential.observe(
-                judge, both_jaws=False, cube=placed, pocket=placed, grip=(lower + upper) / 2,
+                judge, both_jaws=False, cube=placed, moving_fingertip=placed, grip=(lower + upper) / 2,
                 n_visible=N_VISIBILITY_RAYS,
             )
             assert holding.stage == 3 and holding.terms["opening"] == pytest.approx(0.5)
             assert not judge.success
     finally:
         model.close()
+
+
+def test_slip_measures_cube_motion_in_the_gripperframe() -> None:
+    env = PureRLPickPlace20HzEnv()
+    try:
+        env.reset(seed=100)
+        site = env.data.site("gripperframe")
+        held_relative = np.array([-CUBE_HALF, 0.0, CUBE_HALF])
+        held_cube = site.xpos + site.xmat.reshape(3, 3) @ held_relative
+        penalties = GraspOutcomePenalties(env._cube_pos(), env._cube_in_gripperframe(env._cube_pos()))
+        judge = PickPlaceJudge()
+        judge.advance(StepFacts(both_jaws=True, cube_floor=True, robot_cube=True))
+        assert penalties.observe(
+            judge, both_jaws=True, cube=held_cube, cube_in_gripperframe=env._cube_in_gripperframe(held_cube),
+        ) == (0.0, 0.0)
+
+        # Move and rotate the arm while keeping the same gripper-relative cube centre.
+        pan = env.action_interface.qadr[0]
+        env.data.qpos[pan] = env.action_interface.ranges[0, 1]
+        mujoco.mj_kinematics(env.model, env.data)
+        rotated_cube = site.xpos + site.xmat.reshape(3, 3) @ held_relative
+        assert not np.allclose(held_cube, rotated_cube)
+        judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
+        assert penalties.observe(
+            judge, both_jaws=True, cube=rotated_cube, cube_in_gripperframe=env._cube_in_gripperframe(rotated_cube),
+        ) == pytest.approx((0.0, 0.0))
+
+        slipped_cube = rotated_cube + site.xmat.reshape(3, 3) @ [0.0, 0.0, CUBE_HALF]
+        assert penalties.observe(
+            judge, both_jaws=True, cube=slipped_cube, cube_in_gripperframe=env._cube_in_gripperframe(slipped_cube),
+        ) == pytest.approx((-DISTANCE_WEIGHT, 0.0))
+    finally:
+        env.close()
+
+
+def test_displacement_is_charged_from_first_rest_through_loss_of_placement() -> None:
+    judge = PickPlaceJudge()
+    placed = np.r_[TARGET_XY, SURFACE_Z + CUBE_HALF]
+    just_before = placed - [CUBE_HALF, 0.0, 0.0]
+    relative = np.zeros(3)
+    penalties = GraspOutcomePenalties(just_before, relative)
+
+    judge.advance(StepFacts(cube_floor=True, robot_cube=True, margin_mm=0.0))
+    assert judge.resting_inside
+    assert penalties.observe(judge, both_jaws=False, cube=placed, cube_in_gripperframe=relative) == (
+        0.0, pytest.approx(-DISTANCE_WEIGHT),
+    )
+    judge.advance(StepFacts(cube_floor=False, robot_cube=True))
+    assert not judge.resting_inside
+    vertical = placed + [0.0, 0.0, CUBE_HALF]
+    assert penalties.observe(judge, both_jaws=False, cube=vertical, cube_in_gripperframe=relative) == (0.0, 0.0)
+    displaced = vertical + [0.0, CUBE_HALF, 0.0]
+    assert penalties.observe(judge, both_jaws=False, cube=displaced, cube_in_gripperframe=relative) == (
+        0.0, pytest.approx(-DISTANCE_WEIGHT),
+    )

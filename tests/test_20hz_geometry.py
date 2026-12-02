@@ -39,28 +39,6 @@ def test_pose_updates_only_when_the_entire_cube_top_is_visible() -> None:
         env.close()
 
 
-def test_grip_reference_is_free_and_half_a_millimetre_deeper_collides() -> None:
-    from pure_rl.action import READY_QPOS
-    from pure_rl.pocket import SEARCH_RESOLUTION_M, cube_penetrates_robot, place_cube_in_gripper
-
-    env = PureRLPickPlace20HzEnv()
-    try:
-        model, action = env.model, env.action_interface
-        data = mujoco.MjData(model)
-        data.qpos[action.qadr] = READY_QPOS
-        data.qpos[action.qadr[-1]] = action.ranges[-1, 1]
-        mujoco.mj_forward(model, data)
-        offset = env.grip_reference_offset
-        place_cube_in_gripper(model, data, action, env.mon, offset)
-        assert not cube_penetrates_robot(data, action, env.mon.cube_gid)
-        # Two increments of the specified 0.25 mm search grid.
-        deeper = offset - [2 * SEARCH_RESOLUTION_M, 0.0, 0.0]
-        place_cube_in_gripper(model, data, action, env.mon, deeper)
-        assert cube_penetrates_robot(data, action, env.mon.cube_gid)
-    finally:
-        env.close()
-
-
 def test_latency_changes_observations_without_changing_control(monkeypatch) -> None:
     from pure_rl.action import FRAME_SKIP
     from pure_rl.env import DRConfig

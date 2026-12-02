@@ -21,7 +21,8 @@ PRIVILEGED_OBS_SIZE = ACTOR_OBS_SIZE + PRIVILEGED_EXTRA_DIM
 
 OBSERVATION_VERSION = "v3"
 ACTOR_ENV_VERSION = f"pure_rl_6dof_20hz_{OBSERVATION_VERSION}"
-TEACHER_ENV_VERSION = f"pure_rl_6dof_20hz_teacher_{OBSERVATION_VERSION}"
+# The teacher's grip vector changed with the moving_fingertip reference.
+TEACHER_ENV_VERSION = "pure_rl_6dof_20hz_teacher_v4"
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
 _CUBE_XY_HIGH = np.array([CUBE_X[1], CUBE_Y[1]])
@@ -102,7 +103,7 @@ class ObservationBuilder:
         cube_pos: np.ndarray,
         cube_vel: np.ndarray,
         cube_yaw: float,
-        pocket: np.ndarray,
+        moving_fingertip: np.ndarray,
         h_bottom: float,
         fixed_jaw: bool,
         moving_jaw: bool,
@@ -117,7 +118,7 @@ class ObservationBuilder:
             [lin_norm(cube_pos[2], SURFACE_Z, self.eef_high[2])],
             cube_vel / _CUBE_SPEED_SCALE,
             yaw_features(cube_yaw),
-            (cube_pos - pocket) / self.workspace_span,
+            (cube_pos - moving_fingertip) / self.workspace_span,
             [flag(fixed_jaw), flag(moving_jaw), h_bottom / self.workspace_span[2]],
             [flag(lifted), flag(resting_inside), flag(released), flag(all_visible)],
             [hold_steps / HOLD_STEPS_REQUIRED],

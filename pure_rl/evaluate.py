@@ -95,7 +95,7 @@ def load_policy_cpu(
     """Load a standard SB3 SAC policy on CPU and verify ``environment_version``.
 
     ``expected_version`` defaults to ``expected_version_for_env(environment)``. A 76D teacher
-    (``pure_rl_6dof_20hz_teacher_v3``) is therefore always rejected as a 57D deploy policy.
+    is therefore always rejected as a 57D deploy policy.
     """
     from stable_baselines3 import SAC
 
