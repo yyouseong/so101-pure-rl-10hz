@@ -1,4 +1,4 @@
-environment_version: pure_rl_6dof_10hz_obs66_v1
+environment_version: pure_rl_6dof_20hz_obs66_v2
 
 task:
   model_xml: models_pick_place/pick_place_scene.xml
@@ -17,8 +17,6 @@ task:
     q4_rad: 0.0
     grip_rad: 0.50
   control:
-    dt_s: 0.10
-    frame_skip: 50
     action_scale: [0.015, 0.015, 0.015, 0.13962634, 0.200, 0.200]
     max_vel_nominal_rad_s: [1.0, 1.0, 1.0, 1.5, 2.0, 2.0]
     max_tcp_lead_m: 0.030
@@ -29,18 +27,11 @@ task:
     q4_bounds_rad: [-1.80, 1.80]
     grip_bounds_rad: [0.00, 0.65]
   episode:
-    max_steps: 300
-    time_limit_s: 30.0
     lift_height_m: 0.025
     lift_streak_required: 2
     release_grip_rad: 0.25
     release_dist_m: 0.035
     retreat_dxy_m: 0.090
-    hold_steps_required: 21
-    # Training-only horizons (eval_mode ALWAYS uses max_steps = 300 / 30.0 s;
-    # t_norm in the 66D observation is always normalized by time_limit_s = 30.0 s).
-    train_max_steps: 150
-    train_max_steps_phase_c: 180  # horizon in Phase C / empty_grip_prob > 0 (recovery budget)
 
 reward:
   # Progress term: prog_scale * (prog_gamma * Phi' - Phi). prog_gamma = 1.0 -> exact telescoping

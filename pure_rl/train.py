@@ -1,4 +1,4 @@
-"""Train and save the 10 Hz 6-DOF Pick-and-Place pure-RL SAC policy (Week 11 train.py style).
+"""Train and save the 20 Hz 6-DOF Pick-and-Place pure-RL SAC policy (Week 11 train.py style).
 
 Uses 100% standard Stable-Baselines3 ``SAC("MlpPolicy", ...)`` with no demos, no BC warmstart,
 and no custom policy/algorithm subclasses. Every episode starts from the empty-gripper ``ready``
@@ -16,7 +16,7 @@ Training additions (all callbacks only; the saved artifact stays a plain SAC ``.
 - Persistent spawn-context ``EvalWorkerPool`` for ``[VAL]`` (Clean + Std-Stress in parallel).
 - n_envs 48 / gradient_steps 24 / batch 1024 defaults; ``--n-envs`` auto-scales gradient steps
   to ``round(0.75 * n_envs)``.
-- ``--obs-mode privileged``: 91D teacher (``pure_rl_6dof_10hz_obs91_teacher_v1``, never deployable).
+- ``--obs-mode privileged``: 91D teacher (``pure_rl_6dof_20hz_obs91_teacher_v2``, never deployable).
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from stable_baselines3.common.callbacks import BaseCallback
 
 from . import PROJECT_ROOT
 from .curriculum import FIRST_LEVEL, LEVELS, PHASE_B_LEVEL, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
-from .env import RESET_STAGES, DRConfig, PureRLPickPlace10HzEnv, load_config
+from .env import RESET_STAGES, DRConfig, PureRLPickPlace20HzEnv, load_config
 from .evaluate import EvalWorkerPool, evaluate_policy_on_seeds
 from .observation import OBS_MODES, TEACHER_ENV_VERSION, expected_version_for_obs_mode  # noqa: F401
 
@@ -199,9 +199,9 @@ def _make_worker(
     config_path: str | None,
     seed_offset: int,
     obs_mode: str = "actor_66d",
-) -> Callable[[], PureRLPickPlace10HzEnv]:
-    def _init() -> PureRLPickPlace10HzEnv:
-        return PureRLPickPlace10HzEnv(
+) -> Callable[[], PureRLPickPlace20HzEnv]:
+    def _init() -> PureRLPickPlace20HzEnv:
+        return PureRLPickPlace20HzEnv(
             config_path=config_path,
             eval_mode=False,
             seed_offset=seed_offset,
@@ -218,7 +218,7 @@ def main() -> None:
     from stable_baselines3.common.monitor import Monitor
     from stable_baselines3.common.vec_env import SubprocVecEnv, VecMonitor
 
-    parser = argparse.ArgumentParser(description="Train Week-11-style standard SB3 SAC for 10 Hz 6-DOF Pick-and-Place.")
+    parser = argparse.ArgumentParser(description="Train Week-11-style standard SB3 SAC for 20 Hz 6-DOF Pick-and-Place.")
     parser.add_argument("--config", default=None, help="Path to config.yaml (default: pure_rl/config.yaml)")
     parser.add_argument("--run-name", default=None)
     parser.add_argument("--steps", type=int, default=None, help="Timesteps for THIS learn() call")
@@ -426,9 +426,9 @@ def main() -> None:
         "reached_place",
         "reached_release",
     )
-    raw_env: Optional[PureRLPickPlace10HzEnv] = None
+    raw_env: Optional[PureRLPickPlace20HzEnv] = None
     if n_envs == 1:
-        raw_env = PureRLPickPlace10HzEnv(
+        raw_env = PureRLPickPlace20HzEnv(
             config_path=args.config,
             eval_mode=False,
             seed_offset=train_seed_base,
@@ -462,7 +462,7 @@ def main() -> None:
             assert raw_env is not None
             getattr(raw_env, method)(*call_args, **call_kwargs)
 
-    evaluation_environment = PureRLPickPlace10HzEnv(
+    evaluation_environment = PureRLPickPlace20HzEnv(
         config_path=args.config,
         eval_mode=True,
         obs_mode=obs_mode,

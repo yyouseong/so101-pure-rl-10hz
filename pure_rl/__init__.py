@@ -1,4 +1,4 @@
-"""Pure RL 10 Hz 6-DOF Pick-and-Place package (Week 11 standard SB3 SAC architecture)."""
+"""Pure RL 20 Hz 6-DOF Pick-and-Place package (Week 11 standard SB3 SAC architecture)."""
 
 from __future__ import annotations
 

@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""10 Hz pure-RL real-robot controller + offline EGL loopback backend (docs/archive/pure_rl_10hz_design.md §6, Gate 4).
+"""20 Hz pure-RL real-robot controller + offline EGL loopback backend (docs/archive/pure_rl_10hz_design.md §6, Gate 4).
 
 Inference is the Week 11 standard pair only::
 
     model = SAC.load(path, device="cpu")                      # no custom_objects
     action, _ = model.predict(obs_66d, deterministic=True)
 
-Loop (deadline-locked 10 Hz, max 30 s):
+Loop (deadline-locked 20 Hz, max 30 s):
 
   [ready] -> 5-frame median init observation + adaptive area threshold
              ``effective_min_area_px = clip(0.70 * init_det.contour_area_px, 110, 200)``
     1. joint states + watchdog (0.5 s)
     2. vision: ``vision.update_latch(det, tcp_meas[:2], force=(in_ready and area_ok))``
-    3. 66D observation with the *same* ``ObservationBuilder`` as ``PureRLPickPlace10HzEnv``
+    3. 66D observation with the *same* ``ObservationBuilder`` as ``PureRLPickPlace20HzEnv``
     4. ``model.predict(obs_66d, deterministic=True)``
     5. shared ``SafetyShield.step`` (the env's own shield instance -> identical parameters)
-    6. 5-tick (50 Hz) LINEAR interpolation q_cmd_prev -> q_next (min-jerk forbidden)
+    6. 5-tick (100 Hz) LINEAR interpolation q_cmd_prev -> q_next (min-jerk forbidden)
     7. vision termination: released & retreated & cube in target & frame jump < 3 mm,
        ``hold_steps >= 21`` (2.00 s) with 1-frame jitter pause, or 30 s timeout
 
@@ -65,11 +65,13 @@ from .env import (
     RELEASE_GRIP_RAD,
     RETREAT_DXY_M,
     DRConfig,
-    PureRLPickPlace10HzEnv,
+    PureRLPickPlace20HzEnv,
 )
 from .kinematics import SURFACE_Z, SceneMonitor, SO101AnalyticalIK
 from .observation import OBSERVATION_SIZE, WS_HI, WS_LO
-from .shield import DT, MAX_VEL_NOMINAL, CommandState
+from .action import DRIVER_CONTROL_HZ
+from .timing import CONTROL_HZ, DT
+from .shield import MAX_VEL_NOMINAL, CommandState
 
 from real_deploy.homography_calib import (  # noqa: E402
     HSV_COLOR_PRESETS,
@@ -119,8 +121,8 @@ def load_policy_for_deploy(policy_path: str | Path, expected_version: str) -> An
 @dataclass
 class PureRLControllerConfig:
     driver_mode: str = "arm_driver"
-    publish_hz: float = 50.0
-    policy_hz: float = 10.0
+    publish_hz: float = DRIVER_CONTROL_HZ
+    policy_hz: float = CONTROL_HZ
     max_time_s: float = EPISODE_TIME_LIMIT_S
     color: Optional[str] = None
     override_max_vel_rad_s: Optional[tuple[float, ...]] = None
@@ -137,7 +139,7 @@ class PureRLControllerConfig:
         if self.policy_hz <= 0.0 or self.publish_hz <= 0.0:
             raise ValueError("policy_hz / publish_hz must be > 0")
         if abs(1.0 / self.policy_hz - DT) > 1e-9:
-            raise ValueError(f"policy_hz must be {1.0 / DT:.1f} Hz to match the trained 10 Hz MDP (dt={DT})")
+            raise ValueError(f"policy_hz must be {1.0 / DT:.1f} Hz to match the trained 20 Hz MDP (dt={DT})")
         ticks = self.publish_hz / self.policy_hz
         if abs(ticks - round(ticks)) > 1e-9 or round(ticks) < 1:
             raise ValueError("publish_hz must be an integer multiple of policy_hz")
@@ -150,7 +152,7 @@ class PureRLControllerConfig:
         if self.driver_mode == "arm_io" and bool(np.any(eff < MAX_VEL_NOMINAL - 1e-9)):
             raise ValueError(
                 "arm_io is only allowed with max_vel_rad_s >= [1.0, 1.0, 1.0, 1.5, 2.0, 2.0] rad/s "
-                f"(got {eff.tolist()}); the 10 Hz policy was trained for the arm_driver speed profile."
+                f"(got {eff.tolist()}); the 20 Hz policy was trained for the arm_driver speed profile."
             )
 
     @property
@@ -169,7 +171,7 @@ class PureRLControllerConfig:
 
 
 # =============================================================================
-# Zero-loophole judge (same rules as PureRLPickPlace10HzEnv.step, §2.3)
+# Zero-loophole judge (same rules as PureRLPickPlace20HzEnv.step, §2.3)
 # =============================================================================
 class ZeroLoopholeJudge:
     """Per-substep accumulation, push/drag lift reset, 2-step lift streak, 21-step hold."""
@@ -283,7 +285,7 @@ class ZeroLoopholeJudge:
 class PureRLLoopbackBackend:
     """MuJoCo loopback emulating the real ``arm_driver`` + ``/top_cam`` chain.
 
-    * physics/model/spawn: an internal Clean ``PureRLPickPlace10HzEnv`` (nominal scene)
+    * physics/model/spawn: an internal Clean ``PureRLPickPlace20HzEnv`` (nominal scene)
     * driver chain per 2 ms substep: latency queue (``round(latency_ms / 2 ms)``) ->
       ``vel_scale * MAX_VEL_NOMINAL`` rate limiter -> ``data.ctrl``
     * camera: ``MuJoCoStretchedTopCam`` 1280x720 -> 640x480 + lighting +-20 % + noise sigma 8
@@ -307,7 +309,7 @@ class PureRLLoopbackBackend:
         color: str = "green",
         allow_official_seeds: bool = False,
     ) -> None:
-        self.env = PureRLPickPlace10HzEnv(
+        self.env = PureRLPickPlace20HzEnv(
             config_path=config_path,
             dr_config=DRConfig.clean(),
             eval_mode=True,
@@ -431,7 +433,7 @@ class PureRLLoopbackBackend:
     def settle_after_episode(self, max_extra_s: float = 1.0) -> float:
         """Hold the last target (no new commands) so the physics judge observes the hold the
         vision check already confirmed; never exceeds the 30 s limit."""
-        tick = 0.02
+        tick = DT
         extra = 0.0
         while (
             not self.judge.done
@@ -514,7 +516,7 @@ class PureRLEpisodeResult:
 
 
 class PureRLRealController:
-    """Deadline-locked 10 Hz standard-SAC controller (sim loopback / ROS 2 real)."""
+    """Deadline-locked 20 Hz standard-SAC controller (sim loopback / ROS 2 real)."""
 
     def __init__(
         self,
@@ -532,7 +534,7 @@ class PureRLRealController:
 
         # Reference env: borrow its shield / IK / observation builder so the controller uses the
         # exact same parameters as training (config.yaml), not a hand-copied duplicate.
-        self._ref_env = PureRLPickPlace10HzEnv(config_path=config_path, eval_mode=True)
+        self._ref_env = PureRLPickPlace20HzEnv(config_path=config_path, eval_mode=True)
         self.environment_version = self._ref_env.environment_version
         self.ik = self._ref_env.ik
         self.shield = self._ref_env.shield
@@ -562,7 +564,7 @@ class PureRLRealController:
         return np.clip(np.asarray(action, dtype=np.float64).reshape(ACTION_DIM), -1.0, 1.0)
 
     def _publish(self, backend: Any, q: np.ndarray, *, deadline: Optional[float], is_dry: bool) -> None:
-        """One 50 Hz tick. Sim: advances physics by tick_dt. Real: publish now, then sleep to the
+        """One publish tick. Sim: advances physics by tick_dt. Real: publish now, then sleep to the
         absolute tick deadline (no cumulative drift)."""
         if self._is_sim(backend):
             if not is_dry:
@@ -784,7 +786,7 @@ class PureRLRealController:
                 shield_hard_steps += int(res.shield_hard)
                 shield_vel_steps += int(res.shield_vel_scale < 1.0)
 
-                # ---- 6. 5-tick 50 Hz linear interpolation ----
+                # ---- 6. 5-tick 100 Hz linear interpolation ----
                 n_ticks = cfg.ticks_per_step
                 for k in range(1, n_ticks + 1):
                     q_k = q_from + (k / n_ticks) * (q_to - q_from)
@@ -971,7 +973,7 @@ def run_real(args: argparse.Namespace) -> int:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SO-101 10 Hz pure-RL controller (sim loopback / ROS 2 real)")
+    p = argparse.ArgumentParser(description="SO-101 20 Hz pure-RL controller (sim loopback / ROS 2 real)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--sim-loopback", action="store_true", help="offline MuJoCo EGL loopback (default)")
     mode.add_argument("--real", action="store_true", help="live ROS 2 execution on the SO-101")

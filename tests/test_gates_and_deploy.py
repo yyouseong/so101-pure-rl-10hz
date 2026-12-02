@@ -20,7 +20,7 @@ import pure_rl.evaluate as evaluate_mod
 import pure_rl.real_controller as rc_mod
 import pure_rl.visualize as visualize_mod
 from pure_rl import gates as G
-from pure_rl.env import DRConfig, PureRLPickPlace10HzEnv
+from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv
 from pure_rl.evaluate import evaluate_policy_on_seeds, load_policy_cpu
 from pure_rl.observation import OBSERVATION_SIZE
 from pure_rl.real_controller import (
@@ -30,18 +30,19 @@ from pure_rl.real_controller import (
     load_policy_for_deploy,
 )
 from pure_rl.shield import MAX_VEL_NOMINAL
+from pure_rl.timing import DT
 from pure_rl.visualization import EpisodeVideoWriter, SceneRenderer, hud_lines, submission_frame
 from real_deploy.hybrid_vision import VisionDetection
 
 
 @pytest.fixture()
 def env():
-    environment = PureRLPickPlace10HzEnv(eval_mode=True)
+    environment = PureRLPickPlace20HzEnv(eval_mode=True)
     yield environment
     environment.close()
 
 
-def _tiny_sac(environment: PureRLPickPlace10HzEnv, path: Path, version: str | None) -> Path:
+def _tiny_sac(environment: PureRLPickPlace20HzEnv, path: Path, version: str | None) -> Path:
     model = SAC(
         "MlpPolicy",
         environment,
@@ -68,12 +69,12 @@ def test_threshold_counts_match_design() -> None:
     assert G._need(3, G.CLEAN_FRAC) == 3
 
 
-def test_gate0_zero_and_random_pass(env: PureRLPickPlace10HzEnv) -> None:
+def test_gate0_zero_and_random_pass(env: PureRLPickPlace20HzEnv) -> None:
     res = G.gate0_authenticity(env, [100, 101], evaluate_policy_on_seeds)
     assert res.passed is True, res.to_dict()
 
 
-def test_gate1_portability_on_standard_sac(env: PureRLPickPlace10HzEnv, tmp_path: Path) -> None:
+def test_gate1_portability_on_standard_sac(env: PureRLPickPlace20HzEnv, tmp_path: Path) -> None:
     zip_path = _tiny_sac(env, tmp_path / "p", env.environment_version)
     res = G.gate1_portability(zip_path, env)
     by_name = {c.name: c.passed for c in res.criteria}
@@ -84,7 +85,7 @@ def test_gate1_portability_on_standard_sac(env: PureRLPickPlace10HzEnv, tmp_path
     assert by_name["CPU vs GPU max|Δa|"] in (True, None)
 
 
-def test_version_check_is_strict(env: PureRLPickPlace10HzEnv, tmp_path: Path) -> None:
+def test_version_check_is_strict(env: PureRLPickPlace20HzEnv, tmp_path: Path) -> None:
     missing = _tiny_sac(env, tmp_path / "missing", None)
     wrong = _tiny_sac(env, tmp_path / "wrong", "other_env_v0")
     for path in (missing, wrong):
@@ -122,7 +123,7 @@ def test_loopback_controller_short_episode() -> None:
         res = ctrl.run_episode(backend)
         assert res.init_contour_area_px > 0.0, "cube must be detected by the stretched top camera"
         assert 110.0 <= res.effective_min_area_px <= 200.0
-        assert res.n_steps == 10 and not res.success
+        assert res.n_steps == round(1.0 / DT) and not res.success
         assert res.sim_metrics["spawn"][:2] == pytest.approx(spawn[:2])
         assert res.rms_da == 0.0
     finally:
@@ -130,7 +131,7 @@ def test_loopback_controller_short_episode() -> None:
         backend.close()
 
 
-def test_visualization_frames_and_video(env: PureRLPickPlace10HzEnv, tmp_path: Path) -> None:
+def test_visualization_frames_and_video(env: PureRLPickPlace20HzEnv, tmp_path: Path) -> None:
     _, info = env.reset(seed=100)
     renderer = SceneRenderer(env)
     try:
@@ -389,7 +390,7 @@ def dummy_policy(tmp_path: Path) -> Path:
     ],
 )
 def test_evaluate_cli_official_seed_gating(monkeypatch, dummy_policy: Path, argv: list[str]) -> None:
-    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace10HzEnv", _Forbidden)
+    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace20HzEnv", _Forbidden)
     monkeypatch.setattr(evaluate_mod, "load_policy_cpu", _Forbidden)
     monkeypatch.setattr(evaluate_mod, "evaluate_policy_on_seeds", _forbidden_eval)
     monkeypatch.setattr(sys, "argv", ["evaluate", "--policy", str(dummy_policy), *argv])
@@ -416,7 +417,7 @@ def test_evaluate_cli_dev_gates_use_dev_seeds_and_skip_recorder(monkeypatch, dum
         g.add("ok", 1, "1", True)
         return g, {"clean": _summary("clean", len(seeds), n=len(seeds))}, []
 
-    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace10HzEnv", _FakeEnv)
+    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace20HzEnv", _FakeEnv)
     monkeypatch.setattr(evaluate_mod, "load_policy_cpu", lambda _path, _env: object())
     monkeypatch.setattr(evaluate_mod, "SubmissionRecorder", _Forbidden)
     monkeypatch.setattr(G, "gate2_performance", _fake_gate2)
@@ -443,7 +444,7 @@ def test_sim_loopback_cli_refuses_official_seeds(monkeypatch, argv: list[str]) -
 
 
 def test_visualize_cli_refuses_official_seeds(monkeypatch) -> None:
-    monkeypatch.setattr(visualize_mod, "PureRLPickPlace10HzEnv", _Forbidden)
+    monkeypatch.setattr(visualize_mod, "PureRLPickPlace20HzEnv", _Forbidden)
     monkeypatch.setattr(sys, "argv", ["visualize", "--no-gui", "--seed", "3"])
     with pytest.raises(SystemExit) as exc:
         visualize_mod.main()
@@ -451,13 +452,13 @@ def test_visualize_cli_refuses_official_seeds(monkeypatch) -> None:
 
 
 # =============================================================================
-# 1:1 66D observation parity: PureRLPickPlace10HzEnv vs PureRLRealController
+# 1:1 66D observation parity: PureRLPickPlace20HzEnv vs PureRLRealController
 # =============================================================================
 class _EnvLatchVision:
     """Vision stub reporting the env's own latch, so only the observation pipeline is compared
     (camera/pixel error is covered by the Gate 4 loopback, not by this parity test)."""
 
-    def __init__(self, environment: PureRLPickPlace10HzEnv) -> None:
+    def __init__(self, environment: PureRLPickPlace20HzEnv) -> None:
         self.env = environment
         self.latch = SimpleNamespace(min_area_px=0.0)
 
@@ -500,7 +501,7 @@ class _LockstepEnvBackend:
 
     is_simulated = True
 
-    def __init__(self, environment: PureRLPickPlace10HzEnv, policy: _RecordingPolicy, ticks_per_step: int) -> None:
+    def __init__(self, environment: PureRLPickPlace20HzEnv, policy: _RecordingPolicy, ticks_per_step: int) -> None:
         self.env = environment
         self.policy = policy
         self.ticks_per_step = ticks_per_step
@@ -554,12 +555,12 @@ class _LockstepEnvBackend:
 @pytest.mark.parametrize("seed", [101, 117])
 def test_observation_parity_env_vs_real_controller(seed: int) -> None:
     n_steps = 15
-    environment = PureRLPickPlace10HzEnv(eval_mode=True, dr_config=DRConfig.clean())
+    environment = PureRLPickPlace20HzEnv(eval_mode=True, dr_config=DRConfig.clean())
     policy = _RecordingPolicy(n_steps, seed=seed)
     ctrl = PureRLRealController(
         vision=_EnvLatchVision(environment),
         policy_model=policy,
-        config=PureRLControllerConfig(max_time_s=n_steps * 0.1),
+        config=PureRLControllerConfig(max_time_s=n_steps * DT),
     )
     backend = _LockstepEnvBackend(environment, policy, ctrl.config.ticks_per_step)
     try:

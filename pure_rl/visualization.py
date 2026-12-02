@@ -1,4 +1,4 @@
-"""Top / Front / 3/4 camera overlay renderer for the 10 Hz Pick-and-Place env (docs/archive/pure_rl_10hz_design.md §7.1).
+"""Top / Front / 3/4 camera overlay renderer for the 20 Hz Pick-and-Place env (docs/archive/pure_rl_10hz_design.md §7.1).
 
 * ``top_view_bgr``    : top camera + spawn region, 50x50 mm target, GT cube box, latched (observed)
                         cube, TCP marker and HUD lines.
@@ -7,7 +7,7 @@
                         azimuth=140, elevation=-28)``.
 * ``submission_frame``: 3/4 + top dual layout with the mandatory HUD
                         (Trial # / Seed / elapsed time / Hold 0.00~2.00 s).
-* ``EpisodeVideoWriter``: 1.0x (10 fps = one frame per 0.10 s control step) MP4 writer.
+* ``EpisodeVideoWriter``: 1.0x (20 fps = one frame per 0.05 s control step) MP4 writer.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import cv2
 import mujoco
 import numpy as np
 
+from .timing import CONTROL_HZ, DT
 from .kinematics import CUBE_HALF, SPAWN_X, SPAWN_Y, SURFACE_Z, TARGET_HALF, TARGET_XY
 
 FRAME_W = 640
@@ -79,7 +80,7 @@ class CameraProjector:
 
 
 class SceneRenderer:
-    """Offscreen renderer bound to one ``PureRLPickPlace10HzEnv`` (EGL compatible)."""
+    """Offscreen renderer bound to one ``PureRLPickPlace20HzEnv`` (EGL compatible)."""
 
     def __init__(self, environment: Any, width: int = FRAME_W, height: int = FRAME_H) -> None:
         self.env = environment
@@ -160,7 +161,7 @@ def hud_lines(
     title: str = "",
 ) -> list[str]:
     hold_steps = int(info.get("hold_steps", 0))
-    hold_s = max(0, hold_steps - 1) * 0.10
+    hold_s = hold_steps * DT
     elapsed = float(info.get("elapsed_time_s", 0.0))
     head = []
     if title:
@@ -226,9 +227,9 @@ def summary_card(rows: Sequence[dict[str, Any]], size_wh: tuple[int, int], title
 
 
 class EpisodeVideoWriter:
-    """1.0x MP4 writer: one frame per 0.10 s control step at 10 fps (no speed-up, no edits)."""
+    """1.0x MP4 writer: one frame per 0.05 s control step at 20 fps (no speed-up, no edits)."""
 
-    def __init__(self, path: str | Path, fps: float = 10.0) -> None:
+    def __init__(self, path: str | Path, fps: float = CONTROL_HZ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fps = float(fps)

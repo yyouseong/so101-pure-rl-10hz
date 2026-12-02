@@ -38,7 +38,7 @@ dagger() {  # dagger NAME SEED EXTRA...
   launch "$name" "$PY" -m pure_rl.distill --teacher "$TEACHER" --config "$CFG" --run-name "$name" \
     --iterations 12 --episodes-per-iter 200 --epochs-per-iter 40 --batch-size 512 --lr 3e-4 \
     --beta-start 0.9 --beta-end 0.2 --keep-failed-steps 100 --dr-mode polish_mix \
-    --n-envs 24 --eval-workers 8 --net-arch 512,512 --max-steps 200 --max-dataset 600000 \
+    --n-envs 24 --eval-workers 8 --net-arch 512,512 --max-dataset 600000 \
     --collision-weight 4 --seed "$seed" "$@"
 }
 

@@ -1,8 +1,8 @@
-"""PureRLPickPlace10HzEnv: Week-11-aligned 10 Hz 6-DOF Pick-and-Place environment.
+"""PureRLPickPlace20HzEnv: Week-11-aligned 20 Hz 6-DOF Pick-and-Place environment.
 
 - Single 1D observation space: ``Box(-1.0, 1.0, (66,), float32)`` (100% real-sensor only).
 - Action space: ``Box(-1.0, 1.0, (6,), float32)`` -> 6D delta-pose + gripper through
-  ``SafetyShield`` -> 50-substep linear interpolation in MuJoCo.
+  ``SafetyShield`` -> 25-substep stepping in MuJoCo.
 - Zero-loophole success judge (§2.3) + Monotone potential reward (§3.4).
 - Every episode starts from the empty-gripper ``ready`` pose (the only reset stage). Training envs
   receive the gated curriculum's DR level via ``set_curriculum_override``.
@@ -23,6 +23,8 @@ import yaml
 from gymnasium import spaces
 
 from . import DEFAULT_CONFIG_PATH, PROJECT_ROOT
+from .action import DRIVER_CONTROL_HZ, FRAME_SKIP, driver_rate_limit
+from .timing import CONTROL_HZ, DT, EPISODE_TIME_LIMIT_S, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .kinematics import (
     CUBE_CENTER_Z,
     SPAWN_X,
@@ -51,7 +53,6 @@ from .reward import (
 )
 from .shield import (
     ACTION_SCALE,
-    DT,
     GRIP_BOUNDS_RAD,
     MAX_TCP_LEAD_M,
     MAX_VEL_NOMINAL,
@@ -69,9 +70,6 @@ from .shield import (
 )
 
 ACTION_DIM = 6
-FRAME_SKIP = 50
-MAX_STEPS = 300
-EPISODE_TIME_LIMIT_S = 30.0
 OFFICIAL_SEED_RANGE = (0, 10)
 
 # Judge thresholds (§2.3)
@@ -81,8 +79,7 @@ PUSH_RESET_BOTTOM_M = 0.002
 RELEASE_GRIP_RAD = 0.25
 RELEASE_DIST_M = 0.035
 RETREAT_DXY_M = 0.090
-HOLD_STEPS_REQUIRED = 21
-MONITOR_CHECK_SUBSTEPS = (25, 50)
+MONITOR_CHECK_SUBSTEPS = (FRAME_SKIP,)
 
 # Vision latching (§3.3 ③)
 UNLATCH_DXY_M = 0.090
@@ -100,11 +97,6 @@ RIGID_Q5_STOP_RANGE = (0.05, 0.15)
 
 # Every episode starts from the empty-gripper ready pose; ``reset_stage`` only accepts "ready".
 RESET_STAGES = ("ready",)
-
-# Training-only horizons (eval_mode ALWAYS uses MAX_STEPS = 300 / 30.0 s).
-# ``t_norm`` in the 66D observation stays normalized by EPISODE_TIME_LIMIT_S = 30.0 s.
-TRAIN_MAX_STEPS_DEFAULT = 150
-TRAIN_MAX_STEPS_PHASE_C_DEFAULT = 180  # full budget for empty-grip recovery (Phase C)
 
 # Grasp pocket point (reward-only geometry): p_pocket = tcp + POCKET_C * c_axis + POCKET_A * a_axis
 POCKET_C_OFFSET_M = 0.010
@@ -297,10 +289,10 @@ def phase_c_dr_from_config(curriculum_cfg: Optional[Mapping[str, Any]]) -> DRCon
     return DRConfig.phase_c_ext(**phase_c_ext_kwargs_from_config(curriculum_cfg))
 
 
-class PureRLPickPlace10HzEnv(gym.Env):
-    """10 Hz 6-DOF Pick-and-Place Gymnasium environment (Week 11 standard SB3 SAC compatible)."""
+class PureRLPickPlace20HzEnv(gym.Env):
+    """20 Hz 6-DOF Pick-and-Place Gymnasium environment (Week 11 standard SB3 SAC compatible)."""
 
-    metadata = {"render_modes": ["rgb_array"], "render_fps": 10}
+    metadata = {"render_modes": ["rgb_array"], "render_fps": int(CONTROL_HZ)}
 
     def __init__(
         self,
@@ -316,17 +308,13 @@ class PureRLPickPlace10HzEnv(gym.Env):
         fixed_latency_ms: Optional[float] = None,
         fixed_vel_scale: Optional[float] = None,
         obs_mode: str = "actor_66d",
-        override_max_steps: Optional[int] = None,
     ) -> None:
         super().__init__()
         if render_mode not in (None, "rgb_array"):
             raise ValueError("render_mode must be None or 'rgb_array'")
         if obs_mode not in OBS_MODES:
             raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
-        if override_max_steps is not None and int(override_max_steps) <= 0:
-            raise ValueError("override_max_steps must be positive")
         self.obs_mode = str(obs_mode)
-        self.override_max_steps = None if override_max_steps is None else int(override_max_steps)
         self.render_mode = render_mode
         self.config_path = None if config_path is None else str(Path(config_path).resolve())
         self.full_config = load_config(config_path)
@@ -338,7 +326,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
             self.environment_version = TEACHER_ENV_VERSION
         else:
             self.environment_version = str(
-                self.full_config.get("environment_version", "pure_rl_6dof_10hz_obs66_v1")
+                self.full_config.get("environment_version", "pure_rl_6dof_20hz_obs66_v2")
             )
 
         xml_rel = self.config.get("model_xml", "models_pick_place/pick_place_scene.xml")
@@ -358,14 +346,11 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self.fixed_vel_scale = None if fixed_vel_scale is None else float(fixed_vel_scale)
 
         ctrl = self.config["control"]
-        ep = self.config["episode"]
         ready = self.config["ready_pose"]
 
-        self.max_steps = int(ep.get("max_steps", MAX_STEPS))
-        self.train_max_steps = int(ep.get("train_max_steps", TRAIN_MAX_STEPS_DEFAULT))
-        self.train_max_steps_phase_c = int(ep.get("train_max_steps_phase_c", TRAIN_MAX_STEPS_PHASE_C_DEFAULT))
-        self._frame_skip = int(ctrl.get("frame_skip", FRAME_SKIP))
-        self._dt = float(ctrl.get("dt_s", DT))
+        self.max_steps = MAX_STEPS
+        self._frame_skip = FRAME_SKIP
+        self._dt = DT
 
         self.model = mujoco.MjModel.from_xml_path(str(self.model_xml_path))
         self.data = mujoco.MjData(self.model)
@@ -398,7 +383,10 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._q_lo = self.ik.ranges[:, 0].copy()
         self._q_hi = self.ik.ranges[:, 1].copy()
         self._timestep = float(self.model.opt.timestep)
-        assert abs(self._timestep * self._frame_skip - self._dt) < 1e-12
+        self._driver_dt = 1.0 / DRIVER_CONTROL_HZ
+        self._driver_substeps = round(self._driver_dt / self._timestep)
+        assert np.isclose(self._timestep * self._frame_skip, self._dt)
+        assert np.isclose(self._driver_substeps * self._timestep, self._driver_dt)
 
         self._default_cube_friction = self.model.geom_friction[self.mon.cube_gid].copy()
         self._default_cube_mass = float(self.model.body_mass[self.mon.cube_bid])
@@ -472,26 +460,6 @@ class PureRLPickPlace10HzEnv(gym.Env):
             "stage_probs": dict(self._stage_probs),
             "level_id": int(self._curriculum_level_id),
         }
-
-    def _is_phase_c(self) -> bool:
-        phase = str(self._curriculum_phase).lower().replace("_", "")
-        return phase == "phasec" or float(self.dr_config.empty_grip_prob) > 0.0
-
-    def compute_episode_max_steps(self) -> int:
-        """Eval: ALWAYS ``max_steps`` (300 = 30.0 s). Train: ``train_max_steps`` (150), or
-        ``train_max_steps_phase_c`` (180) in Phase C / with empty-grip DR (capped at ``max_steps``).
-
-        An explicit ``override_max_steps`` (e.g. DAgger full-horizon ``ready`` rollouts in
-        ``eval_mode=False``) takes precedence in both modes and is capped at ``max_steps``.
-        """
-        if self.override_max_steps is not None:
-            return int(max(1, min(int(self.override_max_steps), int(self.max_steps))))
-        if self.eval_mode:
-            return int(self.max_steps)
-        steps = int(self.train_max_steps)
-        if self._is_phase_c():
-            steps = max(steps, int(self.train_max_steps_phase_c))
-        return int(max(1, min(steps, self.max_steps)))
 
     # ------------------------------------------------------------------ state init
     def _init_episode_state(self) -> None:
@@ -688,7 +656,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
         if req_stage is not None and req_stage not in RESET_STAGES:
             raise ValueError(f"Unknown reset_stage {req_stage!r}; expected one of {RESET_STAGES}")
         q_cmd_init = self._reset_ready(sx, sy, syaw)
-        self._episode_max_steps = self.compute_episode_max_steps()
+        self._episode_max_steps = self.max_steps
 
         self.data.time = 0.0
         self.cmd_state = self.shield.make_command_state(q_cmd_init)
@@ -905,7 +873,6 @@ class PureRLPickPlace10HzEnv(gym.Env):
         prev_has_lifted = bool(self._has_lifted)
 
         res = self.shield.step(self.cmd_state, a, self.get_q_meas())
-        q_from = self.cmd_state.q_cmd.copy()
         q_to = res.q_next.copy()
         self.cmd_state = res.state
 
@@ -916,22 +883,21 @@ class PureRLPickPlace10HzEnv(gym.Env):
         any_monitor = False
         any_other = False  # robot <-> obstacle other than floor/monitor, tracked per substep
         step_min_clr = 999.0
-        max_step = self._vel_scale * self.shield.max_vel * self._timestep
 
         for k in range(1, self._frame_skip + 1):
-            q_interp = q_from + (k / self._frame_skip) * (q_to - q_from)
             if self._delay_steps <= 0:
-                delayed = q_interp
+                delayed = q_to
             else:
-                self._cmd_queue.append(q_interp.copy())
+                self._cmd_queue.append(q_to.copy())
                 if len(self._cmd_queue) > self._delay_steps:
                     delayed = self._cmd_queue.popleft()
                 else:
                     delayed = self._cmd_queue[0]
-            self._driver_cmd = self._driver_cmd + np.clip(delayed - self._driver_cmd, -max_step, max_step)
-            self.data.ctrl[self.ik.act_ids] = np.clip(
-                self._driver_cmd + self._joint_zero_bias, self._q_lo, self._q_hi
-            )
+            if (k - 1) % self._driver_substeps == 0:
+                self._driver_cmd = driver_rate_limit(self._driver_cmd, delayed, self._driver_dt)
+                self.data.ctrl[self.ik.act_ids] = np.clip(
+                    self._driver_cmd + self._joint_zero_bias, self._q_lo, self._q_hi
+                )
             mujoco.mj_step(self.model, self.data)
 
             c = self.mon.contacts(self.data)

@@ -1,11 +1,11 @@
 """Plan B (Phase 2B): online DAgger distillation of a privileged TEACHER into a 66D STUDENT.
 
 - Teacher (checked by ``load_teacher``): standard SB3 ``SAC`` trained with ``--obs-mode privileged``
-  (``environment_version = "pure_rl_6dof_10hz_obs91_teacher_v1"``, obs ``(91,)``).
+  (``environment_version = "pure_rl_6dof_20hz_obs91_teacher_v2"``, obs ``(91,)``).
   A teacher is NEVER deployable: it only labels actions in simulation.
 - Student: a 100% standard ``SAC("MlpPolicy", env_66d)`` whose ACTOR is regressed onto the teacher's
   deterministic actions on states visited by a beta-mixture of teacher / student (DAgger). The
-  saved student is a plain SAC ``.zip`` with ``environment_version = "pure_rl_6dof_10hz_obs66_v1"``
+  saved student is a plain SAC ``.zip`` with ``environment_version = "pure_rl_6dof_20hz_obs66_v2"``
   that loads with ``SAC.load(..., device="cpu")`` and ``custom_objects=None`` (Gate 1 compatible).
 - Rollouts use training seeds ``>= 30000`` only; validation uses ``DEV_SEEDS`` (100..129).
   Sealed Seed 0..9 are never touched.
@@ -45,7 +45,8 @@ import numpy as np
 import yaml
 
 from . import PROJECT_ROOT
-from .env import DRConfig, PureRLPickPlace10HzEnv, load_config, phase_c_dr_from_config
+from .timing import MAX_STEPS
+from .env import DRConfig, PureRLPickPlace20HzEnv, load_config, phase_c_dr_from_config
 from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
 from .observation import ACTOR_ENV_VERSION, OBSERVATION_SIZE, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION
 from .train import _compute_validation_score
@@ -261,16 +262,15 @@ class DAggerDataset:
 
 
 def _make_rollout_env_fn(
-    config_path: Optional[str], seed_offset: int, max_steps: int
-) -> Callable[[], PureRLPickPlace10HzEnv]:
-    def _init() -> PureRLPickPlace10HzEnv:
-        return PureRLPickPlace10HzEnv(
+    config_path: Optional[str], seed_offset: int
+) -> Callable[[], PureRLPickPlace20HzEnv]:
+    def _init() -> PureRLPickPlace20HzEnv:
+        return PureRLPickPlace20HzEnv(
             config_path=config_path,
             eval_mode=False,
             curriculum_enabled=False,
             seed_offset=seed_offset,
             obs_mode="privileged",
-            override_max_steps=int(max_steps),
         )
 
     return _init
@@ -279,14 +279,13 @@ def _make_rollout_env_fn(
 def make_rollout_vec_env(
     config_path: Optional[str],
     n_envs: int,
-    max_steps: int,
     seed: int,
 ) -> Any:
     """``DummyVecEnv`` for ``n_envs == 1`` else ``SubprocVecEnv`` (``spawn``) of 91D teacher-obs envs."""
     from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
     base = ROLLOUT_SEED_BASE + (int(seed) % 1000) * 1000
-    fns = [_make_rollout_env_fn(config_path, base + rank, max_steps) for rank in range(int(n_envs))]
+    fns = [_make_rollout_env_fn(config_path, base + rank) for rank in range(int(n_envs))]
     if int(n_envs) == 1:
         return DummyVecEnv(fns)
     return SubprocVecEnv(fns, start_method="spawn")
@@ -517,7 +516,7 @@ def train_student_actor(
 def evaluate_student(
     *,
     student: Any,
-    env_66d: PureRLPickPlace10HzEnv,
+    env_66d: PureRLPickPlace20HzEnv,
     seeds: Sequence[int],
     eval_pool: Optional[EvalWorkerPool],
     eval_workers: int,
@@ -565,7 +564,7 @@ def load_teacher(teacher_path: Path | str, device: str) -> Any:
     return teacher
 
 
-def verify_student_zip(path: Path, env_66d: PureRLPickPlace10HzEnv) -> Dict[str, Any]:
+def verify_student_zip(path: Path, env_66d: PureRLPickPlace20HzEnv) -> Dict[str, Any]:
     """Gate-1-style check: ``SAC.load(path, env=env_66d, device="cpu")`` with custom_objects=None."""
     from stable_baselines3 import SAC
 
@@ -609,7 +608,6 @@ def run_distillation(
     device: str = "auto",
     seed: int = 42,
     max_dataset: int = 300_000,
-    max_steps: int = 300,
     output_root: Optional[Path | str] = None,
     verbose: bool = True,
     lift_weight: float = 1.0,
@@ -639,8 +637,8 @@ def run_distillation(
         raise ValueError(f"dr_mode must be one of {DR_MODES}")
     if not (0.0 <= float(beta_start) <= 1.0 and 0.0 <= float(beta_end) <= 1.0):
         raise ValueError("beta_start / beta_end must be in [0, 1]")
-    if int(n_envs) < 1 or int(eval_workers) < 1 or int(max_steps) < 1 or int(max_dataset) < 1:
-        raise ValueError("n_envs, eval_workers, max_steps and max_dataset must be >= 1")
+    if int(n_envs) < 1 or int(eval_workers) < 1 or int(max_dataset) < 1:
+        raise ValueError("n_envs, eval_workers and max_dataset must be >= 1")
     if not (math.isfinite(float(lr)) and float(lr) > 0.0) or int(batch_size) < 1:
         raise ValueError("lr must be positive and batch_size >= 1")
     if not (math.isfinite(float(lr_end)) and float(lr_end) >= 0.0):
@@ -698,7 +696,7 @@ def run_distillation(
         "device": str(device),
         "seed": int(seed),
         "max_dataset": int(max_dataset),
-        "max_steps": int(max_steps),
+        "max_steps": MAX_STEPS,
         "rollout_seed_base": ROLLOUT_SEED_BASE,
         "teacher_environment_version": TEACHER_ENV_VERSION,
         "student_environment_version": ACTOR_ENV_VERSION,
@@ -722,7 +720,7 @@ def run_distillation(
     write_run_config()
 
     # ---------------------------------------------------------------- models / envs
-    env_66d = PureRLPickPlace10HzEnv(config_path=cfg_path, eval_mode=True)
+    env_66d = PureRLPickPlace20HzEnv(config_path=cfg_path, eval_mode=True)
     if env_66d.environment_version != ACTOR_ENV_VERSION:
         env_66d.close()
         raise ValueError(f"66D env version {env_66d.environment_version!r} != {ACTOR_ENV_VERSION!r}")
@@ -749,7 +747,7 @@ def run_distillation(
         student.environment_version = ACTOR_ENV_VERSION
         optimizer = torch.optim.Adam(student.policy.actor.parameters(), lr=float(lr))
 
-        vec_env = make_rollout_vec_env(cfg_path, int(n_envs), int(max_steps), int(seed))
+        vec_env = make_rollout_vec_env(cfg_path, int(n_envs), int(seed))
         vec_env.reset()  # every worker holds a valid episode before env_method resets
         if int(eval_workers) > 1 and len(eval_seeds) > 1:
             eval_pool = EvalWorkerPool(
@@ -799,7 +797,7 @@ def run_distillation(
             f"eps/iter={episodes_per_iter} epochs={epochs_per_iter} dr={dr_mode} n_envs={n_envs} "
             f"eval={len(eval_seeds)} DEV seeds x2 (workers={eval_workers}) | device={student.device} | "
             f"lr={float(lr):g}->{float(lr_end):g} (cosine) keep_failed={int(keep_failed_steps)} "
-            f"max_steps={int(max_steps)}"
+            f"max_steps={MAX_STEPS}"
         )
         for k in range(int(iterations)):
             t0 = time.monotonic()
@@ -980,7 +978,6 @@ def main() -> int:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-dataset", type=int, default=300_000)
-    parser.add_argument("--max-steps", type=int, default=300, help="Rollout episode horizon (<= 300)")
     parser.add_argument(
         "--lift-weight",
         type=float,
@@ -1009,8 +1006,6 @@ def main() -> int:
     teacher_path = Path(args.teacher).expanduser().resolve()
     if not teacher_path.is_file():
         parser.error(f"--teacher file not found: {teacher_path}")
-    if args.max_steps < 1:
-        parser.error("--max-steps must be >= 1")
     if args.keep_failed_steps < 0:
         parser.error("--keep-failed-steps must be >= 0 (0 = keep all)")
     if not (math.isfinite(args.lr_end) and args.lr_end >= 0.0):
@@ -1056,7 +1051,6 @@ def main() -> int:
         device=args.device,
         seed=args.seed,
         max_dataset=args.max_dataset,
-        max_steps=args.max_steps,
         lift_weight=float(args.lift_weight),
         smooth_coef=float(args.smooth_coef),
         collision_weight=float(args.collision_weight),

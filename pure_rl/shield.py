@@ -1,7 +1,7 @@
 """Shared sim/real safety shield for the 10 Hz pure-RL controller (docs/archive/pure_rl_10hz_design.md §3.2, steps 1-6).
 
 Equipment protection only (zero task logic). The same ``SafetyShield.step`` runs inside
-``PureRLPickPlace10HzEnv`` and the real ROS 2 controller so sim and hardware commands match 1:1.
+``PureRLPickPlace20HzEnv`` and the real ROS 2 controller so sim and hardware commands match 1:1.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import numpy as np
 
 from .kinematics import SURFACE_Z, SceneMonitor, SO101AnalyticalIK, wrap_pi
 
-DT = 0.10
+from .timing import DT
 ACTION_SCALE = np.array([0.015, 0.015, 0.015, np.radians(8.0), 0.200, 0.200], dtype=np.float64)
 MAX_VEL_NOMINAL = np.array([1.0, 1.0, 1.0, 1.5, 2.0, 2.0], dtype=np.float64)
 TCP_BOUNDS_LO = np.array([0.15, -0.14, SURFACE_Z + 0.009], dtype=np.float64)

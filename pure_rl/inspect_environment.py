@@ -1,17 +1,18 @@
-"""Inspect the 10 Hz 6-DOF Pick-and-Place task and Gymnasium interface (Week 11 §4 equivalent)."""
+"""Inspect the 20 Hz 6-DOF Pick-and-Place task and Gymnasium interface (Week 11 §4 equivalent)."""
 
 from __future__ import annotations
 
 import numpy as np
 from gymnasium.utils.env_checker import check_env
 
-from .env import RESET_STAGES, PureRLPickPlace10HzEnv
+from .timing import MAX_STEPS
+from .env import RESET_STAGES, PureRLPickPlace20HzEnv
 from .observation import OBSERVATION_SIZE
 from .reward import REWARD_VERSION
 
 
 def main() -> None:
-    environment = PureRLPickPlace10HzEnv(eval_mode=True)
+    environment = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         check_env(environment, skip_render_check=True)
         obs, info = environment.reset(seed=100)
@@ -19,15 +20,8 @@ def main() -> None:
         print("observation:", environment.observation_space)
         print("action:", environment.action_space)
         print("reward version:", REWARD_VERSION, "| weights:", environment.reward_weights.as_dict())
-        print(
-            "episode horizon (eval):",
-            environment._episode_max_steps,
-            "| train:",
-            environment.train_max_steps,
-            "| train phase_c:",
-            environment.train_max_steps_phase_c,
-        )
-        assert environment._episode_max_steps == environment.max_steps == 300
+        print("episode horizon:", environment.max_steps)
+        assert environment._episode_max_steps == MAX_STEPS
         assert obs.shape == (OBSERVATION_SIZE,) and obs.dtype == np.float32
         assert np.all(np.isfinite(obs))
         print("spawn_xy:", np.round(info["spawn_xy"], 4), "yaw_rad:", round(info["spawn_yaw_rad"], 4))
@@ -64,16 +58,16 @@ def main() -> None:
 
     # Training env (DEV seeds only; Seed 0..9 stays sealed): every episode starts from ``ready``.
     assert RESET_STAGES == ("ready",)
-    train_env = PureRLPickPlace10HzEnv(eval_mode=False, seed_offset=25000)
+    train_env = PureRLPickPlace20HzEnv(eval_mode=False, seed_offset=25000)
     try:
         for seed in range(100, 104):
             _, info = train_env.reset(seed=int(seed), options={"reset_stage": "ready"})
             assert info["reset_stage"] == "ready"
-            assert info["episode_max_steps"] == train_env.train_max_steps
+            assert info["episode_max_steps"] == train_env.max_steps
             _, rew, _, _, step_info = train_env.step(np.zeros(6, dtype=np.float32))
             assert step_info["reward_terms"]["milestone"] <= 0.0, "free lift milestone"
             assert abs(sum(step_info["reward_terms"].values()) - rew) < 1e-12
-        print(f"train reset ready: 4/4 DEV seeds (horizon {train_env.train_max_steps}, ZeroAction milestone <= 0 OK)")
+        print(f"train reset ready: 4/4 DEV seeds (horizon {train_env.max_steps}, ZeroAction milestone <= 0 OK)")
     finally:
         train_env.close()
 

@@ -20,13 +20,14 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
-from .env import DRConfig, PureRLPickPlace10HzEnv
+from .timing import DT
+from .env import DRConfig, PureRLPickPlace20HzEnv
 from .evaluate import load_policy_cpu, resolve_policy_path
 from .observation import OBSERVATION_SIZE
 from .visualization import SceneRenderer, hud_lines
 
-TOP_WINDOW = "PureRL 10Hz - Top camera"
-FRONT_WINDOW = "PureRL 10Hz - Front camera"
+TOP_WINDOW = "PureRL 20Hz - Top camera"
+FRONT_WINDOW = "PureRL 20Hz - Front camera"
 DR_MODES = {
     "clean": DRConfig.clean,
     "std_stress": DRConfig.eval_standard_stress,
@@ -41,7 +42,7 @@ def main() -> None:
     parser.add_argument("--model", choices=("best", "final", "converged"), default="best")
     parser.add_argument("--seed", type=int, default=100, help="first DEV seed (>= 100)")
     parser.add_argument("--mode", choices=tuple(DR_MODES), default="clean")
-    parser.add_argument("--delay", type=float, default=0.10, help="seconds per control step (0.10 = 1.0x)")
+    parser.add_argument("--delay", type=float, default=DT, help="seconds per control step (default is real time)")
     parser.add_argument("--no-gui", action="store_true", help="headless: run one episode, no windows")
     parser.add_argument("--save-png", default=None, help="headless: save Top|Front|3/4 snapshot of the last frame")
     parser.add_argument("--max-steps", type=int, default=None, help="headless: stop after N steps")
@@ -54,7 +55,7 @@ def main() -> None:
     import torch
 
     torch.set_num_threads(1)
-    environment = PureRLPickPlace10HzEnv(eval_mode=True, dr_config=DR_MODES[args.mode]())
+    environment = PureRLPickPlace20HzEnv(eval_mode=True, dr_config=DR_MODES[args.mode]())
     model: Any = None
     if args.run is not None or args.policy is not None:
         policy_path = resolve_policy_path(args.run or "latest", args.policy, args.model)
@@ -80,7 +81,7 @@ def main() -> None:
             cv2.destroyAllWindows()
 
 
-def _policy_step(environment: PureRLPickPlace10HzEnv, model: Any, observation: np.ndarray):
+def _policy_step(environment: PureRLPickPlace20HzEnv, model: Any, observation: np.ndarray):
     action, _ = model.predict(observation, deterministic=True)
     observation, reward, terminated, truncated, info = environment.step(action)
     return np.asarray(action, dtype=np.float32), observation, float(reward), bool(terminated or truncated), info

@@ -1,4 +1,4 @@
-"""Evaluate a trained 10 Hz pure-RL SAC policy (Week 11 evaluate.py equivalent + Gate 0..5).
+"""Evaluate a trained 20 Hz pure-RL SAC policy (Week 11 evaluate.py equivalent + Gate 0..5).
 
 Phase 2B: ``EvalWorkerPool`` runs deterministic evaluation episodes in ``spawn``-context worker
 processes (one env + one CPU SAC policy cache per worker). Results are sorted by seed index
@@ -22,7 +22,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import PROJECT_ROOT
-from .env import DRConfig, PureRLPickPlace10HzEnv, load_config
+from .timing import DT
+from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
 from .observation import OBS_MODES, expected_version_for_obs_mode
 
 DEV_SEEDS: list[int] = list(range(100, 130))
@@ -89,13 +90,13 @@ def expected_version_for_env(environment: Any) -> str:
 
 def load_policy_cpu(
     policy_path: Path | str,
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     expected_version: Optional[str] = None,
 ) -> Any:
     """Load a standard SB3 SAC policy on CPU and verify ``environment_version``.
 
     ``expected_version`` defaults to ``expected_version_for_env(environment)``. A 91D teacher
-    (``pure_rl_6dof_10hz_obs91_teacher_v1``) is therefore always rejected as a 66D deploy policy.
+    (``pure_rl_6dof_20hz_obs91_teacher_v2``) is therefore always rejected as a 66D deploy policy.
     """
     from stable_baselines3 import SAC
 
@@ -139,7 +140,7 @@ def _select_action(model: Any, obs: np.ndarray) -> np.ndarray:
 def _run_episode(
     *,
     model: Any,
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     trial_index: int,
     seed: int,
     mode_name: str,
@@ -205,7 +206,7 @@ def _run_episode(
         "robot_floor": bool(info.get("episode_robot_floor", False)),
         "monitor_hit": bool(info.get("episode_monitor_hit", False)),
         "steps": int(steps),
-        "elapsed_time_s": float(info.get("elapsed_time_s", steps * 0.10)),
+        "elapsed_time_s": float(info.get("elapsed_time_s", steps * DT)),
         "margin_mm": float(info.get("margin_mm", -999.0)),
         "yaw_dev_deg": _square_yaw_dev_deg(float(info.get("final_yaw_deg", 45.0))),
         "min_monitor_clear_mm": float(info.get("min_monitor_clear_mm", 999.0)),
@@ -309,7 +310,7 @@ def _eval_worker_init(
     """Worker initializer: 1 BLAS/torch thread + ONE env per worker process."""
     _limit_worker_threads()
     _WORKER_STATE.clear()
-    _WORKER_STATE["env"] = PureRLPickPlace10HzEnv(
+    _WORKER_STATE["env"] = PureRLPickPlace20HzEnv(
         config_path=config_path,
         eval_mode=bool(eval_mode),
         allow_official_seeds=bool(allow_official_seeds),
@@ -342,7 +343,7 @@ def _worker_model(policy_path: Optional[str]) -> Any:
 
 def _eval_single_seed(task: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """Run ONE deterministic episode in a worker; returns ``(seed_index, row)``."""
-    env: PureRLPickPlace10HzEnv = _WORKER_STATE["env"]
+    env: PureRLPickPlace20HzEnv = _WORKER_STATE["env"]
     model = _worker_model(task.get("policy_path"))
     env.set_dr_config(DRConfig.from_any(task["dr_config"]))
     row = _run_episode(
@@ -418,7 +419,7 @@ class EvalWorkerPool:
 def evaluate_policy_on_seeds(
     *,
     model: Any,
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     seeds: Sequence[int],
     mode_name: str,
     dr_config: DRConfig,
@@ -583,7 +584,7 @@ def write_evaluation(
 class SubmissionRecorder:
     """1.0x MP4 of every evaluated episode (3/4 + top view, Trial/Seed/time/Hold HUD) + summary card."""
 
-    def __init__(self, environment: PureRLPickPlace10HzEnv, path: str | Path, title: str) -> None:
+    def __init__(self, environment: PureRLPickPlace20HzEnv, path: str | Path, title: str) -> None:
         from .visualization import EpisodeVideoWriter, SceneRenderer
 
         self.renderer = SceneRenderer(environment)
@@ -620,7 +621,7 @@ def main() -> int:
 
     from . import gates as G
 
-    parser = argparse.ArgumentParser(description="Evaluate a Week-11-style pure-RL 10 Hz SAC policy.")
+    parser = argparse.ArgumentParser(description="Evaluate a Week-11-style pure-RL 20 Hz SAC policy.")
     parser.add_argument("--run", default="latest")
     parser.add_argument("--policy", default=None)
     parser.add_argument("--model", choices=("best", "final", "converged"), default="best")
@@ -682,7 +683,7 @@ def main() -> int:
     env_kwargs: Dict[str, Any] = {"eval_mode": True, "allow_official_seeds": bool(args.official_seeds)}
     if args.obs_mode != "actor_66d":
         env_kwargs["obs_mode"] = args.obs_mode
-    environment = PureRLPickPlace10HzEnv(**env_kwargs)
+    environment = PureRLPickPlace20HzEnv(**env_kwargs)
     recorder: Optional[SubmissionRecorder] = None
     pool: Optional[EvalWorkerPool] = None
     gate_results: List[Any] = []

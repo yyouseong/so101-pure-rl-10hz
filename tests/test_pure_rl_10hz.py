@@ -19,7 +19,7 @@ from pure_rl import gates as G
 from pure_rl.curriculum import FIRST_LEVEL, LEVELS, PHASE_B_LEVEL, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
 from pure_rl.env import (
     DRConfig,
-    PureRLPickPlace10HzEnv,
+    PureRLPickPlace20HzEnv,
     RESET_STAGES,
     load_config,
 )
@@ -32,9 +32,10 @@ from pure_rl.reward import (
     compute_potential,
     compute_step_reward,
 )
+from pure_rl.timing import DT, MAX_STEPS
 from pure_rl.train import resolve_gradient_steps
 
-ENV_VERSION = "pure_rl_6dof_10hz_obs66_v1"
+ENV_VERSION = "pure_rl_6dof_20hz_obs66_v2"
 TERM_KEYS = [
     "prog",
     "milestone",
@@ -52,7 +53,7 @@ TERM_KEYS = [
 
 
 def test_check_env_and_1d_obs_space() -> None:
-    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    env = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         check_env(env, skip_render_check=True)
         assert env.observation_space.shape == (OBSERVATION_SIZE,)
@@ -69,7 +70,7 @@ def test_check_env_and_1d_obs_space() -> None:
 
 
 def test_official_seeds_sealed() -> None:
-    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    env = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         for s in range(10):
             with pytest.raises(ValueError):
@@ -79,7 +80,7 @@ def test_official_seeds_sealed() -> None:
 
 
 def test_zero_action_invariant_and_zero_success() -> None:
-    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    env = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         obs, _ = env.reset(seed=105)
         q0 = env.cmd_state.q_cmd.copy()
@@ -94,7 +95,7 @@ def test_zero_action_invariant_and_zero_success() -> None:
 
 
 def test_shield_resync_and_monitor_clearance() -> None:
-    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    env = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         env.reset(seed=102)
         rng = np.random.default_rng(7)
@@ -161,7 +162,7 @@ def test_reward_potential_monotonicity_and_sum_invariant() -> None:
 
 def test_ready_only_reset_and_anti_free_milestone() -> None:
     assert RESET_STAGES == ("ready",)
-    env = PureRLPickPlace10HzEnv(eval_mode=False, curriculum_enabled=True, seed_offset=25000)
+    env = PureRLPickPlace20HzEnv(eval_mode=False, curriculum_enabled=True, seed_offset=25000)
     try:
         for k in range(4):
             obs, info = env.reset(seed=200 + k, options={"reset_stage": "ready"})
@@ -180,7 +181,7 @@ def test_ready_only_reset_and_anti_free_milestone() -> None:
 
 
 def test_standard_sb3_sac_save_and_cpu_load(tmp_path: Path) -> None:
-    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    env = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         assert env.environment_version == ENV_VERSION
         training = load_config()["training"]
@@ -482,56 +483,21 @@ def test_reward_return_ordering_invariant() -> None:
 # =============================================================================
 # Phase 2: training-only horizons (eval always 300 steps / 30.0 s)
 # =============================================================================
-def test_train_vs_eval_horizons() -> None:
-    train = PureRLPickPlace10HzEnv(
-        eval_mode=False, curriculum_enabled=True, seed_offset=26000, dr_config=DRConfig.clean()
-    )
-    ev = PureRLPickPlace10HzEnv(eval_mode=True)
+@pytest.mark.parametrize("eval_mode", [True, False])
+def test_episode_horizon_is_thirty_physical_seconds(eval_mode: bool) -> None:
+    env = PureRLPickPlace20HzEnv(eval_mode=eval_mode, dr_config=DRConfig.clean())
     try:
-        assert train.max_steps == ev.max_steps == 300
-        assert train.train_max_steps == 150 and train.train_max_steps_phase_c == 180
-        assert train.compute_episode_max_steps() == 150
-        assert ev.compute_episode_max_steps() == 300
-
-        # Train vs eval: identical 66D observations (t_norm / 30.0 s) and truncation at the train horizon.
-        obs_t, info_t = train.reset(seed=101, options={"reset_stage": "ready"})
-        obs_e, info_e = ev.reset(seed=101, options={"reset_stage": "ready"})
-        assert info_t["reset_stage"] == info_e["reset_stage"] == "ready"
-        assert train._episode_max_steps == info_t["episode_max_steps"] == 150
-        assert ev._episode_max_steps == info_e["episode_max_steps"] == 300
-        np.testing.assert_allclose(obs_t, obs_e, rtol=0.0, atol=1e-6)
-        zero = np.zeros(6, dtype=np.float32)
-        for t in range(1, 151):
-            obs_t, rew_t, term_t, trunc_t, step_info = train.step(zero)
-            obs_e, _, term_e, trunc_e, _ = ev.step(zero)
-            np.testing.assert_allclose(obs_t, obs_e, rtol=0.0, atol=1e-6)
-            assert abs(float(obs_t[39]) - (2.0 * (0.1 * t / 30.0) - 1.0)) < 1e-5  # t_norm by 30.0 s
-            assert list(step_info["reward_terms"]) == TERM_KEYS
-            assert abs(sum(step_info["reward_terms"].values()) - rew_t) < 1e-12
-            assert "any_other_obstacle" in step_info
-            assert not term_t and not term_e and not trunc_e
-            assert trunc_t is (t == 150)
-        assert abs(float(obs_t[39])) < 1e-5  # 15.0 s of 30.0 s -> t_norm == 0
-
-        # Phase C (by phase name) -> the train horizon expands to 180.
-        train.set_curriculum_override("phase_c", {"ready": 1.0}, None, 1.0)
-        assert train.compute_episode_max_steps() == 180
-        _, info = train.reset(seed=230, options={"reset_stage": "ready"})
-        assert train._episode_max_steps == info["episode_max_steps"] == 180
-        # Back to phase_a: 150; empty_grip_prob > 0 alone also expands it to 180.
-        train.set_curriculum_override("phase_a", {"ready": 1.0}, None, 0.0)
-        assert train.compute_episode_max_steps() == 150
-        train.set_dr_config(DRConfig.phase_c_ext())
-        assert train.compute_episode_max_steps() == 180
-        _, info = train.reset(seed=231, options={"reset_stage": "ready"})
-        assert train._episode_max_steps == 180
-        # Eval with Phase C DR: still the full 300-step / 30.0 s horizon.
-        ev.set_dr_config(DRConfig.phase_c_ext())
-        _, info = ev.reset(seed=232)
-        assert ev._episode_max_steps == info["episode_max_steps"] == 300
+        _, info = env.reset(seed=101)
+        assert info["episode_max_steps"] == MAX_STEPS == 600
+        for step in range(1, MAX_STEPS + 1):
+            obs, reward, terminated, truncated, info = env.step(np.zeros(6))
+            assert env.data.time == pytest.approx(step * DT)
+            assert not terminated
+            assert truncated is (step == MAX_STEPS)
+        assert env.data.time == pytest.approx(30.0)
+        assert obs[39] == pytest.approx(1.0)
     finally:
-        train.close()
-        ev.close()
+        env.close()
 
 
 # =============================================================================
@@ -548,8 +514,8 @@ def test_gated_curriculum_progression_and_override() -> None:
     cfg = load_config()["curriculum"]
 
     # ---- env override API (picklable plain values)
-    env = PureRLPickPlace10HzEnv(eval_mode=False, curriculum_enabled=True, seed_offset=27000)
-    ev = PureRLPickPlace10HzEnv(eval_mode=True)
+    env = PureRLPickPlace20HzEnv(eval_mode=False, curriculum_enabled=True, seed_offset=27000)
+    ev = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         dr_half = DRConfig.scaled_train(0.5)
         state = env.set_curriculum_override("phase_b", {"ready": 2.0}, dr_half.to_dict(), 0.5, level_id=51)
@@ -667,7 +633,7 @@ def test_train_gradient_steps_and_delta_interval_triggers() -> None:
 # Phase 2B: parallel [VAL] / gate evaluation is bit-identical to the sequential path
 # =============================================================================
 def test_parallel_eval_bit_identical(tmp_path: Path) -> None:
-    env = PureRLPickPlace10HzEnv(eval_mode=True)
+    env = PureRLPickPlace20HzEnv(eval_mode=True)
     n_threads = torch.get_num_threads()
     torch.set_num_threads(1)  # same BLAS threading as the 1-thread workers
     try:
@@ -734,13 +700,13 @@ def test_parallel_eval_bit_identical(tmp_path: Path) -> None:
 # =============================================================================
 def test_privileged_obs_91d_and_version_isolation(tmp_path: Path, monkeypatch) -> None:
     with pytest.raises(ValueError):
-        PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="bogus")
-    env = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged")
-    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+        PureRLPickPlace20HzEnv(eval_mode=True, obs_mode="bogus")
+    env = PureRLPickPlace20HzEnv(eval_mode=True, obs_mode="privileged")
+    env66 = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (91,)
         assert env.observation_space.dtype == np.float32
-        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_10hz_obs91_teacher_v1"
+        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_obs91_teacher_v2"
         # Default actor_66d stays exactly as before.
         assert env66.observation_space.shape == (66,) and env66.environment_version == ENV_VERSION
         check_env(env, skip_render_check=True)
@@ -804,7 +770,7 @@ def test_privileged_obs_91d_and_version_isolation(tmp_path: Path, monkeypatch) -
 
     dummy = tmp_path / "policy_best.zip"
     dummy.write_bytes(b"")
-    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace10HzEnv", _Forbidden)
+    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace20HzEnv", _Forbidden)
     monkeypatch.setattr(evaluate_mod, "load_policy_cpu", _Forbidden)
     monkeypatch.setattr(evaluate_mod, "evaluate_policy_on_seeds", _forbidden_eval)
     for extra in (["--official-seeds"], ["--gates", "2"], ["--gates", "0,1"], ["--official-seeds", "--gates", "5"]):
@@ -824,7 +790,7 @@ def test_dagger_distill_smoke_gate1_compatible(tmp_path: Path) -> None:
     assert dagger_beta(7, 8, 0.8, 0.0) == pytest.approx(0.0)
     assert dagger_beta(0, 1, 0.8, 0.0) == pytest.approx(0.8)
 
-    tenv = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged")
+    tenv = PureRLPickPlace20HzEnv(eval_mode=True, obs_mode="privileged")
     try:
         teacher = SAC(
             "MlpPolicy",
@@ -851,7 +817,6 @@ def test_dagger_distill_smoke_gate1_compatible(tmp_path: Path) -> None:
         eval_episodes=2,
         n_envs=1,
         eval_workers=1,
-        max_steps=15,
         net_arch=[32, 32],
         device="cpu",
         seed=7,
@@ -862,11 +827,11 @@ def test_dagger_distill_smoke_gate1_compatible(tmp_path: Path) -> None:
     out = tmp_path / "dagger_smoke"
     for name in ("policy_best.zip", "policy_final.zip", "distill_history.csv", "metrics.json", "run_config.yaml"):
         assert (out / name).is_file(), name
-    assert 0 < metrics["dataset_size"] <= 2 * 15
+    assert 0 < metrics["dataset_size"] <= 2 * MAX_STEPS
     assert metrics["environment_version"] == ENV_VERSION and metrics["best_iteration"] == 0
     assert len((out / "distill_history.csv").read_text(encoding="utf-8").strip().splitlines()) == 2
 
-    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    env66 = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         for name in ("policy_best.zip", "policy_final.zip"):
             student = SAC.load(str(out / name), env=env66, device="cpu", custom_objects=None)
@@ -1155,8 +1120,8 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
     assert cosine_lr(0, 1, 3e-4, 3e-5) == 3e-4  # single iteration -> lr
 
     # ---- (4) actor loss == 0.5 MSE + 0.5 SmoothL1(beta=0.1) + log_std anchor (-2.2).
-    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
-    tenv = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged")
+    env66 = PureRLPickPlace20HzEnv(eval_mode=True)
+    tenv = PureRLPickPlace20HzEnv(eval_mode=True, obs_mode="privileged")
     try:
         student = SAC(
             "MlpPolicy",
@@ -1224,7 +1189,6 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
             eval_episodes=1,
             n_envs=1,
             eval_workers=1,
-            max_steps=15,
             net_arch=[32, 32],
             device="cpu",
             seed=11,
@@ -1247,7 +1211,7 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
         for r in rows:
             float(r["clean_rms_da"]), float(r["stress_rms_da"])  # parseable floats
             kept, dropped, steps = int(r["steps_kept"]), int(r["steps_dropped"]), int(r["rollout_steps"])
-            assert kept + dropped == steps and 0 < steps <= 2 * 15
+            assert kept + dropped == steps and 0 < steps <= 2 * MAX_STEPS
             # 15 steps < the 21-step hold requirement: every rollout episode fails -> <= 5 kept each.
             assert float(r["rollout_success_rate"]) == 0.0
             assert 0 < kept <= 5 * int(r["episodes"])
@@ -1256,7 +1220,7 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
         assert metrics["dataset_size"] == metrics["steps_kept_total"] and 0 < metrics["dataset_size"] <= 3 * 2 * 5
         run_cfg = yaml.safe_load((out / "run_config.yaml").read_text(encoding="utf-8"))["distillation"]
         assert run_cfg["keep_failed_steps"] == 5 and run_cfg["dr_mode"] == "polish_mix"
-        assert run_cfg["lr_end"] == pytest.approx(3e-5) and run_cfg["max_steps"] == 15
+        assert run_cfg["lr_end"] == pytest.approx(3e-5) and run_cfg["max_steps"] == MAX_STEPS
         assert run_cfg["phase_c_dr"]["vel_scale_range"] == [0.60, 1.00]
         assert run_cfg["phase_c_dr"]["joint_zero_bias_deg"] == 1.0
         assert run_cfg["phase_c_dr"]["empty_grip_prob"] == 0.30
@@ -1298,8 +1262,8 @@ def test_entropy_floor_callback_max_ent_coef_clamp(tmp_path: Path) -> None:
     assert EntropyFloorCallback(min_ent_coef=0.008, min_ent_coef_final=0.003).max_ent_coef is None
     assert EntropyFloorCallback(min_ent_coef=0.008, min_ent_coef_final=0.003, max_ent_coef=0.05).max_ent_coef == 0.05
 
-    env = PureRLPickPlace10HzEnv(eval_mode=True)
-    vec = DummyVecEnv([lambda: PureRLPickPlace10HzEnv(eval_mode=True), lambda: PureRLPickPlace10HzEnv(eval_mode=True)])
+    env = PureRLPickPlace20HzEnv(eval_mode=True)
+    vec = DummyVecEnv([lambda: PureRLPickPlace20HzEnv(eval_mode=True), lambda: PureRLPickPlace20HzEnv(eval_mode=True)])
     try:
         model = SAC(
             "MlpPolicy",
@@ -1398,10 +1362,10 @@ def test_teacher_check_and_dagger_512_gate1(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             expected_version_for_obs_mode(bad)
         with pytest.raises(ValueError):
-            PureRLPickPlace10HzEnv(eval_mode=True, obs_mode=bad)
+            PureRLPickPlace20HzEnv(eval_mode=True, obs_mode=bad)
 
     # ---- (1) tiny 91D SAC("MlpPolicy") teacher (training seed >= 20000, never Seed 0..9).
-    env91 = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged")
+    env91 = PureRLPickPlace20HzEnv(eval_mode=True, obs_mode="privileged")
     try:
         teacher = SAC(
             "MlpPolicy",
@@ -1440,7 +1404,6 @@ def test_teacher_check_and_dagger_512_gate1(tmp_path: Path) -> None:
         iterations=1,
         episodes_per_iter=2,
         epochs_per_iter=2,
-        max_steps=15,
         eval_episodes=2,
         n_envs=1,
         eval_workers=1,
@@ -1456,7 +1419,7 @@ def test_teacher_check_and_dagger_512_gate1(tmp_path: Path) -> None:
         assert (out / name).is_file(), name
     assert metrics["environment_version"] == ENV_VERSION
     assert metrics["teacher_environment_version"] == TEACHER_ENV_VERSION
-    assert 0 < metrics["dataset_size"] <= 2 * 15
+    assert 0 < metrics["dataset_size"] <= 2 * MAX_STEPS
     assert not any(k.startswith("critic_") for k in metrics)
     mjson = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
     run_cfg = yaml.safe_load((out / "run_config.yaml").read_text(encoding="utf-8"))["distillation"]
@@ -1464,12 +1427,12 @@ def test_teacher_check_and_dagger_512_gate1(tmp_path: Path) -> None:
         assert blob["teacher_environment_version"] == TEACHER_ENV_VERSION
     assert run_cfg["net_arch"] == [512, 512] and run_cfg["dr_mode"] == "polish_mix"
 
-    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    env66 = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         for name in ("policy_best.zip", "policy_final.zip"):
             student = SAC.load(str(out / name), env=env66, device="cpu", custom_objects=None)
             assert type(student) is SAC and type(student.policy).__module__.startswith("stable_baselines3.")
-            assert student.environment_version == "pure_rl_6dof_10hz_obs66_v1"
+            assert student.environment_version == "pure_rl_6dof_20hz_obs66_v2"
             assert student.observation_space.shape == (OBSERVATION_SIZE,)
             assert student.policy_kwargs["net_arch"] == [512, 512]
             assert student.policy.net_arch == [512, 512]

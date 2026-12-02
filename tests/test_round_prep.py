@@ -13,7 +13,7 @@ import torch
 from stable_baselines3 import SAC
 
 from pure_rl.distill import DAggerDataset, dagger_selection_score, train_student_actor
-from pure_rl.env import PureRLPickPlace10HzEnv
+from pure_rl.env import PureRLPickPlace20HzEnv
 from pure_rl.evaluate import FAILURE_CATEGORIES, classify_failure, write_evaluation
 from pure_rl.observation import PRIVILEGED_OBS_SIZE
 from pure_rl.train import _compute_validation_score
@@ -85,7 +85,7 @@ def test_dagger_dataset_weights_and_next_links() -> None:
 
 
 def test_train_student_actor_weighted_and_smooth() -> None:
-    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    env66 = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         def fresh() -> SAC:
             return SAC("MlpPolicy", env66, buffer_size=1000, policy_kwargs={"net_arch": [32, 32]}, device="cpu",

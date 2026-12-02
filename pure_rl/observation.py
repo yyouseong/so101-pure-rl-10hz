@@ -12,17 +12,17 @@ import numpy as np
 from gymnasium import spaces
 
 from .kinematics import SURFACE_Z, TARGET_XY, SO101AnalyticalIK
-from .shield import DT, GRIP_BOUNDS_RAD, MAX_TCP_LEAD_M, MAX_VEL_NOMINAL, PITCH_BOUNDS_RAD
+from .timing import DT, EPISODE_TIME_LIMIT_S, HOLD_STEPS_REQUIRED
+from .shield import GRIP_BOUNDS_RAD, MAX_TCP_LEAD_M, MAX_VEL_NOMINAL, PITCH_BOUNDS_RAD
 
 ACTOR_FRAME_DIM = 40
 HISTORY_SNAP_DIM = 13
 OBSERVATION_SIZE = 66  # 40D current frame + 2 * 13D history
-EPISODE_TIME_LIMIT_S = 30.0
 
 # Plan B (Phase 2B): privileged 91D TEACHER observation = 66D actor obs + 25D simulator-only state.
 # The teacher is NEVER deployable (strict version isolation); only the 66D DAgger student is.
-ACTOR_ENV_VERSION = "pure_rl_6dof_10hz_obs66_v1"
-TEACHER_ENV_VERSION = "pure_rl_6dof_10hz_obs91_teacher_v1"
+ACTOR_ENV_VERSION = "pure_rl_6dof_20hz_obs66_v2"
+TEACHER_ENV_VERSION = "pure_rl_6dof_20hz_obs91_teacher_v2"
 PRIVILEGED_EXTRA_DIM = 25
 PRIVILEGED_OBS_SIZE = OBSERVATION_SIZE + PRIVILEGED_EXTRA_DIM  # 91
 
@@ -201,7 +201,7 @@ def build_privileged_extra_25d(
             _flag(has_lifted),
             _flag(resting_inside),
             _flag(fully_released),
-            2.0 * float(np.clip(float(hold_steps) / 21.0, 0.0, 1.0)) - 1.0,
+            2.0 * float(np.clip(float(hold_steps) / HOLD_STEPS_REQUIRED, 0.0, 1.0)) - 1.0,
         ],
         [                                                               # 23:25 (89:91)
             float(lin_norm(float(friction_scale), 0.5, 1.5)),

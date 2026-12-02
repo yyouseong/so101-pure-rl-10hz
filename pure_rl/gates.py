@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 
 import numpy as np
 
-from .env import DRConfig, PureRLPickPlace10HzEnv
+from .env import DRConfig, PureRLPickPlace20HzEnv
 from .observation import OBSERVATION_SIZE
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -101,14 +101,14 @@ def _parallel_kwargs(
 
 # ============================================================================= Gate 0
 def gate0_authenticity(
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     seeds: Sequence[int],
     evaluate: EvalFn,
     *,
     eval_workers: int = 1,
     eval_pool: Optional["EvalWorkerPool"] = None,
 ) -> GateResult:
-    """ZeroAction & RandomAction must both score 0 %; ZeroAction keeps q_cmd fixed for 300 steps.
+    """ZeroAction & RandomAction must both score 0 %; ZeroAction keeps q_cmd fixed for the episode.
 
     ZeroAction (``model=None``) may run in parallel workers; RandomAction uses ONE shared RNG
     stream across seeds and therefore always runs sequentially (custom callable fallback).
@@ -144,7 +144,7 @@ def gate0_authenticity(
             zero_success += int(bool(info.get("is_success", False)))
     n = len(seeds)
     g.add("ZeroAction success", _rate(zero_success, n), "0/N", zero_success == 0)
-    g.add("ZeroAction max|dq_cmd| (300 steps)", f"{max_dq:.2e}", "< 1e-9", max_dq < 1e-9)
+    g.add("ZeroAction max|dq_cmd|", f"{max_dq:.2e}", "< 1e-9", max_dq < 1e-9)
 
     def _random_policy_factory() -> Callable[[np.ndarray], np.ndarray]:
         rng = np.random.default_rng(20251202)
@@ -163,7 +163,7 @@ def gate0_authenticity(
 
 
 # ============================================================================= Gate 1
-def gate1_portability(policy_path: Path, environment: PureRLPickPlace10HzEnv, seed: int = 100) -> GateResult:
+def gate1_portability(policy_path: Path, environment: PureRLPickPlace20HzEnv, seed: int = 100) -> GateResult:
     """Standard ``SAC.load(..., device="cpu")`` without custom_objects + version + determinism + CPU/GPU."""
     import torch
     from stable_baselines3 import SAC
@@ -215,7 +215,7 @@ def gate1_portability(policy_path: Path, environment: PureRLPickPlace10HzEnv, se
 # ============================================================================= Gate 2
 def gate2_performance(
     model: Any,
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     seeds: Sequence[int],
     evaluate: EvalFn,
     *,
@@ -249,7 +249,7 @@ def gate2_performance(
 # ============================================================================= Gate 3
 def gate3_recovery(
     model: Any,
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     evaluate: EvalFn,
     *,
     eval_workers: int = 1,
@@ -283,7 +283,7 @@ def gate3_recovery(
 # ============================================================================= Gate 4
 def gate4_loopback(
     policy_model: Any,
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     seeds: Sequence[int],
     evaluate: EvalFn,
     clean_summary: Optional[dict[str, Any]] = None,
@@ -419,7 +419,7 @@ def _default_evaluate() -> EvalFn:
 
 
 def run_gate0(
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     seeds: Sequence[int],
     evaluate: Optional[EvalFn] = None,
     *,
@@ -433,7 +433,7 @@ def run_gate0(
 
 def run_gate2(
     model: Any,
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     seeds: Sequence[int],
     evaluate: Optional[EvalFn] = None,
     *,
@@ -454,7 +454,7 @@ def run_gate2(
 
 def run_gate3(
     model: Any,
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     evaluate: Optional[EvalFn] = None,
     *,
     eval_workers: int = 1,
@@ -473,7 +473,7 @@ def run_gate3(
 
 def run_gate4(
     model: Any,
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     seeds: Sequence[int],
     evaluate: Optional[EvalFn] = None,
     clean_summary: Optional[dict[str, Any]] = None,
@@ -501,7 +501,7 @@ def run_gates(
     *,
     model: Any,
     policy_path: Path | str,
-    environment: PureRLPickPlace10HzEnv,
+    environment: PureRLPickPlace20HzEnv,
     seeds: Sequence[int],
     evaluate: Optional[EvalFn] = None,
     eval_workers: int = 1,
