@@ -72,8 +72,8 @@ reward:
   shield_hard_penalty: 0.05
   shield_vel_coef: 0.03
   time_penalty: -0.02
-  smooth_diff_coef: 0.035       # POLISH (default 0.005): smoother deployable actions
-  smooth_mag_coef: 0.003        # POLISH (default 0.001)
+  smooth_diff_coef: 0.10        # POLISH (default 0.005): strongly smoother deployable actions
+  smooth_mag_coef: 0.005        # POLISH (default 0.001)
   success_bonus: 20.0
   out_of_ws_penalty: -3.0
 
@@ -144,7 +144,7 @@ curriculum:
   phase_c_latency_ms_range: [0.0, 100.0]    # default [0.0, 100.0]
   phase_c_vel_scale_range: [0.60, 1.00]     # default [0.70, 1.00]
   phase_c_zero_bias_deg: 1.0                # default 0.75
-  phase_c_empty_grip_prob: 0.25             # default 0.15
+  phase_c_empty_grip_prob: 0.30             # default 0.15 (Gate 3 recovery coverage)
   phase_c_rigid_q5_aug_prob: 0.50           # default 0.50
 
 training:

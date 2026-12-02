@@ -1164,8 +1164,8 @@ def test_config_polish_dr_and_resume_overrides(tmp_path: Path) -> None:
 
     assert set(polish["reward"]) == set(base["reward"])
     assert changed("reward") == {
-        "smooth_diff_coef": 0.035,
-        "smooth_mag_coef": 0.003,
+        "smooth_diff_coef": 0.10,
+        "smooth_mag_coef": 0.005,
         "floor_collision_penalty": -0.50,
         "quality_margin_coef": 0.30,
     }
@@ -1179,7 +1179,7 @@ def test_config_polish_dr_and_resume_overrides(tmp_path: Path) -> None:
         "phase_c_latency_ms_range": [0.0, 100.0],
         "phase_c_vel_scale_range": [0.60, 1.00],
         "phase_c_zero_bias_deg": 1.0,
-        "phase_c_empty_grip_prob": 0.25,
+        "phase_c_empty_grip_prob": 0.30,
     }
     assert float(polish["curriculum"]["phase_c_rigid_q5_aug_prob"]) == 0.50
     assert set(polish["training"]) == set(base["training"]) | {"max_ent_coef"}
@@ -1212,7 +1212,7 @@ def test_config_polish_dr_and_resume_overrides(tmp_path: Path) -> None:
     assert dr.enabled
     assert dr.vel_scale_range == (0.60, 1.00)
     assert dr.joint_zero_bias_deg == 1.0
-    assert dr.empty_grip_prob == 0.25
+    assert dr.empty_grip_prob == 0.30
     assert dr.rigid_q5_aug_prob == 0.50
     assert dr.xy_bias_max_m == 0.0075
     assert dr.xy_jitter_std_m == 0.0015
@@ -1249,8 +1249,8 @@ def test_config_polish_dr_and_resume_overrides(tmp_path: Path) -> None:
     # ---- (3) reward weights + return-ordering invariant under config_polish.yaml.
     wp = RewardWeights.from_config(polish["reward"])
     assert (wp.smooth_diff_coef, wp.smooth_mag_coef, wp.floor_collision_penalty, wp.quality_margin_coef) == (
-        0.035,
-        0.003,
+        0.10,
+        0.005,
         -0.50,
         0.30,
     )
@@ -1263,8 +1263,8 @@ def test_config_polish_dr_and_resume_overrides(tmp_path: Path) -> None:
     rsi = _rsi(0.5, 0.5)
     rsi.action = np.ones(6)
     _, terms_s, _ = compute_step_reward(rsi, wp)
-    assert terms_s["smooth_diff"] == pytest.approx(-0.035 * 6.0)
-    assert terms_s["smooth_mag"] == pytest.approx(-0.003 * 6.0)
+    assert terms_s["smooth_diff"] == pytest.approx(-0.10 * 6.0)
+    assert terms_s["smooth_mag"] == pytest.approx(-0.005 * 6.0)
     _, terms_f, _ = compute_step_reward(_rsi(0.5, 0.5, floor=True), wp)
     assert terms_f["collision"] == pytest.approx(-0.50)
 
@@ -1463,11 +1463,13 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
     import yaml
 
     from pure_rl.distill import (
+        DR_MIX_PROBS,
         DR_MODES,
         ROLLOUT_SEED_BASE,
         STD_ANCHOR_COEF,
         STD_ANCHOR_LOG_STD,
         DAggerDataset,
+        clean_empty_grip_dr,
         collect_dagger_episodes,
         cosine_lr,
         phase_c_dr_for_config,
@@ -1483,14 +1485,29 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
     polish_dr = phase_c_dr_for_config(POLISH_CONFIG_PATH)
     assert polish_dr.vel_scale_range == (0.60, 1.00)
     assert polish_dr.joint_zero_bias_deg == 1.0
-    assert polish_dr.empty_grip_prob == 0.25
+    assert polish_dr.empty_grip_prob == 0.30
     assert polish_dr.xy_bias_max_m == 0.0075 and polish_dr.friction_scale_range == (0.60, 1.40)
     assert phase_c_dr_for_config(None) == DRConfig.phase_c_ext()  # default config.yaml -> stock Phase C
 
-    n = 3000
-    for mode, (p_clean, p_std) in (("polish_mix", (0.30, 0.30)), ("train_mix", (0.40, 0.40))):
+    # Clean-EmptyGrip: nominal physics / sensing, empty-grip perturbation armed on every episode.
+    ceg = clean_empty_grip_dr()
+    assert ceg == DRConfig(enabled=True, empty_grip_prob=1.0) and ceg is not clean_empty_grip_dr()
+    assert ceg.enabled and ceg.empty_grip_prob == 1.0
+    assert (ceg.xy_bias_max_m, ceg.xy_jitter_std_m, ceg.yaw_bias_max_deg, ceg.joint_zero_bias_deg) == (0.0,) * 4
+    assert ceg.friction_scale_range == ceg.mass_scale_range == ceg.vel_scale_range == (1.0, 1.0)
+    assert ceg.latency_ms_range == (0.0, 0.0) and ceg.rigid_q5_aug_prob == 0.0
+
+    expected_mix = {
+        "polish_mix": {"clean": 0.25, "phase_b_std": 0.25, "phase_c_ext": 0.35, "clean_empty_grip": 0.15},
+        "train_mix": {"clean": 0.40, "phase_b_std": 0.40, "phase_c_ext": 0.20, "clean_empty_grip": 0.0},
+    }
+    for mode, fracs in expected_mix.items():
+        assert {k: v for k, v in DR_MIX_PROBS[mode]} == {k: v for k, v in fracs.items() if v > 0.0}
+        assert sum(fracs.values()) == pytest.approx(1.0)
+    n = 4000
+    for mode, fracs in expected_mix.items():
         rng = np.random.default_rng(123)
-        counts = {"clean": 0, "phase_b_std": 0, "phase_c_ext": 0}
+        counts = {k: 0 for k in fracs}
         for _ in range(n):
             name, dr = sample_dr_config(rng, mode, polish_dr)
             counts[name] += 1
@@ -1498,14 +1515,17 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
                 assert dr == polish_dr and dr is not polish_dr  # fresh copy, no aliasing
                 assert dr.vel_scale_range == (0.60, 1.00)
                 assert dr.joint_zero_bias_deg == 1.0
-                assert dr.empty_grip_prob == 0.25
+                assert dr.empty_grip_prob == 0.30
             elif name == "phase_b_std":
                 assert dr == DRConfig.phase_b_std()
+            elif name == "clean_empty_grip":
+                assert dr == DRConfig(enabled=True, empty_grip_prob=1.0)
             else:
-                assert not dr.enabled
-        assert abs(counts["clean"] / n - p_clean) < 0.04, (mode, counts)
-        assert abs(counts["phase_b_std"] / n - p_std) < 0.04, (mode, counts)
-        assert abs(counts["phase_c_ext"] / n - (1.0 - p_clean - p_std)) < 0.04, (mode, counts)
+                assert name == "clean" and not dr.enabled
+        for k, p in fracs.items():
+            assert abs(counts[k] / n - p) < 0.03, (mode, k, counts)
+        if fracs["clean_empty_grip"] == 0.0:
+            assert counts["clean_empty_grip"] == 0  # train_mix unchanged (no Clean-EmptyGrip)
     rng = np.random.default_rng(0)
     name, dr = sample_dr_config(rng, "phase_c", polish_dr)
     assert name == "phase_c_ext" and dr == polish_dr
@@ -1546,7 +1566,7 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
         assert all(isinstance(d, DRConfig) for d in fake.dr_configs) and len(fake.dr_configs) == 4
         for d in fake.dr_configs:
             if d.empty_grip_prob > 0.0:
-                assert d == polish_dr
+                assert d == polish_dr or d == DRConfig(enabled=True, empty_grip_prob=1.0)
     with pytest.raises(ValueError):  # sealed Seed 0..9 / non-rollout seeds refused
         collect_dagger_episodes(
             vec_env=_FakeDAggerVecEnv(1, 0, [3], [False]),
@@ -1672,7 +1692,9 @@ def test_dagger_v2_polish_mix_keep_failed_and_cosine_lr(tmp_path: Path) -> None:
         assert run_cfg["lr_end"] == pytest.approx(3e-5) and run_cfg["max_steps"] == 15
         assert run_cfg["phase_c_dr"]["vel_scale_range"] == [0.60, 1.00]
         assert run_cfg["phase_c_dr"]["joint_zero_bias_deg"] == 1.0
-        assert run_cfg["phase_c_dr"]["empty_grip_prob"] == 0.25
+        assert run_cfg["phase_c_dr"]["empty_grip_prob"] == 0.30
+        assert run_cfg["teacher_obs_mode"] == "privileged" and run_cfg["teacher_obs_dim"] == 91
+        assert metrics["teacher_obs_mode"] == "privileged" and metrics["teacher_obs_dim"] == 91
 
         # The 66D Student stays a plain SB3 SAC zip: SAC.load(..., env=env_66d, device="cpu").
         for name in ("policy_best.zip", "policy_final.zip"):
@@ -1831,7 +1853,8 @@ def test_dagger_joint_actor_and_critic_distill_gate1_compatible(tmp_path: Path) 
 
         # ---- direct distill_student_critic on a loaded policy_best.zip: actor bit-identical,
         #      critic trained, critic_target synced, gamma copied from the teacher.
-        teacher2 = distill_mod.load_teacher(teacher_zip, "cpu")
+        teacher2, t2_mode, t2_dim = distill_mod.load_teacher(teacher_zip, "cpu")
+        assert (t2_mode, t2_dim) == ("privileged", PRIVILEGED_OBS_SIZE)
         teacher2.gamma = 0.985
         best2 = SAC.load(str(out / "policy_best.zip"), env=env66, device="cpu")
         actor_before = _joint_sd_clone(best2.policy.actor)
@@ -2550,3 +2573,257 @@ def test_actor_anchor_callback_and_gamma_override(tmp_path: Path) -> None:
         for v in vecs:
             v.close()
         env.close()
+
+
+# =============================================================================
+# Vision-Honest 76D teacher (obs_mode="privileged_honest") + auto-detect DAgger -> [512, 512] student
+# =============================================================================
+def test_honest_teacher_76d_and_dagger_512_gate1(tmp_path: Path) -> None:
+    import inspect
+    import json
+    from types import SimpleNamespace
+
+    import yaml
+
+    # Import distill BEFORE any monkeypatching of pure_rl.evaluate (it binds evaluate's functions).
+    from pure_rl.distill import (
+        DAggerDataset,
+        detect_teacher_obs_mode,
+        load_teacher,
+        make_rollout_vec_env,
+        run_distillation,
+    )
+    from pure_rl.observation import (
+        HONEST_EXTRA_DIM,
+        HONEST_OBS_SIZE,
+        HONEST_TEACHER_ENV_VERSION,
+        OBS_MODES,
+        TEACHER_ENV_VERSIONS,
+        build_honest_extra_10d,
+        expected_version_for_obs_mode,
+    )
+
+    # ---- (0) constants, obs_mode -> version mapping, and the 10D builder (no GT xy / yaw / margin).
+    assert OBS_MODES == ("actor_66d", "privileged", "privileged_honest")
+    assert (HONEST_EXTRA_DIM, HONEST_OBS_SIZE) == (10, 76)
+    assert HONEST_TEACHER_ENV_VERSION == "pure_rl_6dof_10hz_obs76_honest_v1"
+    assert TEACHER_ENV_VERSIONS == (TEACHER_ENV_VERSION, HONEST_TEACHER_ENV_VERSION)
+    assert expected_version_for_obs_mode("actor_66d") == ENV_VERSION
+    assert expected_version_for_obs_mode("privileged") == TEACHER_ENV_VERSION
+    assert expected_version_for_obs_mode("privileged_honest") == HONEST_TEACHER_ENV_VERSION
+    with pytest.raises(ValueError):
+        expected_version_for_obs_mode("bogus")
+    params = set(inspect.signature(build_honest_extra_10d).parameters)
+    assert not params & {"cube_pos", "psi_cube", "p_pocket", "margin_mm", "friction_scale", "latency_ms"}
+    kw: dict[str, Any] = dict(
+        contact_fixed_jaw=True,
+        contact_moving_jaw=False,
+        contact_cube_floor=True,
+        contact_robot_floor=False,
+        h_bottom=0.05,
+        cube_vel=np.array([3.0, -3.0, 0.25]),
+        has_lifted=True,
+        resting_inside=False,
+        fully_released=True,
+        hold_steps=42,
+    )
+    extra = build_honest_extra_10d(**kw)
+    assert extra.shape == (10,) and extra.dtype == np.float32
+    np.testing.assert_allclose(extra, [1, -1, 1, -1, 0.0, 0.5, 1, -1, 1, 1], atol=1e-6)
+    # Only the vertical velocity enters (horizontal cube velocity carries no information).
+    assert np.array_equal(extra, build_honest_extra_10d(**{**kw, "cube_vel": np.array([-0.4, 0.7, 0.25])}))
+    wild = build_honest_extra_10d(**{**kw, "h_bottom": 1.0, "cube_vel": np.array([0.0, 0.0, -10.0]), "hold_steps": -5})
+    assert np.all(wild >= -1.0) and np.all(wild <= 1.0)
+    assert (float(wild[4]), float(wild[5]), float(wild[9])) == (1.0, -1.0, -1.0)
+
+    # ---- (1) 76D env: [obs_66d, extra_10d], obs[:66] bit-identical to the 66D actor obs.
+    env_h = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged_honest")
+    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    env91 = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged")
+    try:
+        assert env_h.observation_space.shape == (76,) and env_h.observation_space.dtype == np.float32
+        assert float(env_h.observation_space.low.min()) == -1.0 and float(env_h.observation_space.high.max()) == 1.0
+        assert env_h.environment_version == "pure_rl_6dof_10hz_obs76_honest_v1"
+        # actor_66d (66D) and privileged (91D) stay exactly as before.
+        assert env66.observation_space.shape == (66,) and env66.environment_version == ENV_VERSION
+        assert env91.observation_space.shape == (91,) and env91.environment_version == TEACHER_ENV_VERSION
+        check_env(env_h, skip_render_check=True)
+
+        obs, _ = env_h.reset(seed=101)
+        obs66, _ = env66.reset(seed=101)
+        obs91, _ = env91.reset(seed=101)
+        assert obs.shape == (76,) and obs.dtype == np.float32
+        assert np.all(obs >= -1.0) and np.all(obs <= 1.0)
+        assert np.array_equal(obs[:66], env_h.get_last_actor_obs_66d())
+        assert np.array_equal(obs[:66], obs66) and np.array_equal(obs[:66], obs91[:66])
+        assert float(obs[72]) == -1.0 and float(obs[75]) == -1.0  # ready reset: not lifted, hold 0
+        rng = np.random.default_rng(20960)
+        for _ in range(12):
+            a = rng.uniform(-1.0, 1.0, size=6).astype(np.float32)
+            obs, rew, term, trunc, info = env_h.step(a)
+            obs66, rew66, term66, trunc66, _ = env66.step(a)
+            assert obs.shape == (76,) and obs.dtype == np.float32
+            assert np.all(np.isfinite(obs)) and np.all(obs >= -1.0) and np.all(obs <= 1.0)
+            assert np.array_equal(obs[:66], env_h.get_last_actor_obs_66d())
+            assert np.array_equal(obs[:66], obs66)
+            assert rew == rew66 and term == term66 and trunc == trunc66
+            assert float(obs[72]) == (1.0 if info["has_lifted"] else -1.0)
+            assert float(obs[73]) == (1.0 if info["resting_inside"] else -1.0)
+            assert float(obs[74]) == (1.0 if info["fully_released"] else -1.0)
+            assert float(obs[75]) == pytest.approx(2.0 * min(info["hold_steps"] / 21.0, 1.0) - 1.0)
+            if term or trunc:
+                break
+
+        # ---- (2) tiny 76D SAC("MlpPolicy") teacher (training seed >= 20000, never Seed 0..9).
+        teacher = SAC(
+            "MlpPolicy",
+            env_h,
+            learning_starts=10,
+            batch_size=16,
+            buffer_size=200,
+            gamma=0.99,
+            policy_kwargs={"net_arch": [32, 32], "n_critics": 3},
+            device="cpu",
+            seed=20961,
+            verbose=0,
+        )
+        teacher.environment_version = env_h.environment_version
+        teacher.save(str(tmp_path / "honest_teacher"))
+        t_zip = tmp_path / "honest_teacher.zip"
+        assert load_policy_cpu(t_zip, env_h).environment_version == HONEST_TEACHER_ENV_VERSION  # DEV-only
+        with pytest.raises(ValueError):
+            load_policy_cpu(t_zip, env_h, expected_version=ENV_VERSION)
+        with pytest.raises(ValueError):
+            load_policy_cpu(t_zip, env66, expected_version=ENV_VERSION)
+        with pytest.raises(ValueError):
+            load_policy_cpu(t_zip, env66)
+        assert G.gate1_portability(t_zip, env66).passed is False
+
+        # ---- (3) teacher auto-detection (76D honest / 91D privileged; everything else refused).
+        t_loaded, t_mode, t_dim = load_teacher(t_zip, "cpu")
+        assert (t_mode, t_dim) == ("privileged_honest", 76) and type(t_loaded) is SAC
+        box = lambda n: SimpleNamespace(shape=(n,))  # noqa: E731
+        assert detect_teacher_obs_mode(
+            SimpleNamespace(environment_version=TEACHER_ENV_VERSION, observation_space=box(91), action_space=box(6))
+        ) == ("privileged", 91)
+        for ver, dim in (
+            (HONEST_TEACHER_ENV_VERSION, 91),  # version / shape mismatch
+            (TEACHER_ENV_VERSION, 76),
+            (ENV_VERSION, 66),  # a 66D student / deploy policy
+            (None, 76),
+        ):
+            with pytest.raises(ValueError):
+                detect_teacher_obs_mode(
+                    SimpleNamespace(environment_version=ver, observation_space=box(dim), action_space=box(6))
+                )
+        with pytest.raises(ValueError):
+            make_rollout_vec_env(None, 1, 5, 20962, obs_mode="actor_66d")
+
+        ds = DAggerDataset(capacity=8, obs_dim=76)
+        assert ds.obs_priv.shape == (8, 76) and ds.obs is ds.obs_priv and ds.obs_91d is ds.obs_priv
+        o76 = rng.uniform(-1.0, 1.0, (3, 76)).astype(np.float32)
+        ds.add_batch(o76, np.zeros((3, 6), dtype=np.float32))
+        assert ds.size == 3 and np.array_equal(ds.obs_66d[:3], o76[:, :66]) and np.shares_memory(ds.obs_66d, ds.obs_priv)
+        with pytest.raises(ValueError):
+            ds.add_batch(rng.uniform(-1.0, 1.0, (2, 91)).astype(np.float32), np.zeros((2, 6), dtype=np.float32))
+    finally:
+        env_h.close()
+        env66.close()
+        env91.close()
+
+    # ---- (4) run_distillation auto-detects the 76D teacher -> [512, 512] 66D student.
+    common: dict[str, Any] = dict(
+        config_path=POLISH_CONFIG_PATH,
+        dr_mode="polish_mix",
+        net_arch=[512, 512],
+        iterations=1,
+        episodes_per_iter=2,
+        epochs_per_iter=2,
+        critic_epochs=0,
+        max_steps=15,
+        eval_episodes=2,
+        n_envs=1,
+        eval_workers=1,
+        batch_size=64,
+        device="cpu",
+        seed=20963,
+        output_root=tmp_path,
+        verbose=False,
+    )
+    metrics = run_distillation(teacher_path=t_zip, run_name="dagger_honest_512", **common)
+    out = tmp_path / "dagger_honest_512"
+    for name in ("policy_best.zip", "policy_final.zip", "distill_history.csv", "metrics.json", "run_config.yaml"):
+        assert (out / name).is_file(), name
+    assert metrics["environment_version"] == ENV_VERSION
+    assert metrics["teacher_obs_mode"] == "privileged_honest" and metrics["teacher_obs_dim"] == 76
+    assert metrics["teacher_environment_version"] == HONEST_TEACHER_ENV_VERSION
+    assert 0 < metrics["dataset_size"] <= 2 * 15
+    assert metrics["critic_applied_to"] == [] and metrics["critic_distill_loss"] is None
+    mjson = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
+    run_cfg = yaml.safe_load((out / "run_config.yaml").read_text(encoding="utf-8"))["distillation"]
+    for blob in (mjson, run_cfg):
+        assert blob["teacher_obs_mode"] == "privileged_honest" and blob["teacher_obs_dim"] == 76
+        assert blob["teacher_environment_version"] == HONEST_TEACHER_ENV_VERSION
+    assert run_cfg["net_arch"] == [512, 512] and run_cfg["dr_mode"] == "polish_mix"
+
+    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    try:
+        for name in ("policy_best.zip", "policy_final.zip"):
+            student = SAC.load(str(out / name), env=env66, device="cpu", custom_objects=None)
+            assert type(student) is SAC and type(student.policy).__module__.startswith("stable_baselines3.")
+            assert student.environment_version == "pure_rl_6dof_10hz_obs66_v1"
+            assert student.observation_space.shape == (OBSERVATION_SIZE,)
+            assert student.policy_kwargs["net_arch"] == [512, 512]
+            assert student.policy.net_arch == [512, 512]
+            actor_widths = [m.out_features for m in student.policy.actor.latent_pi if isinstance(m, torch.nn.Linear)]
+            assert actor_widths == [512, 512]
+            first = next(m for m in student.policy.actor.latent_pi if isinstance(m, torch.nn.Linear))
+            assert first.in_features == OBSERVATION_SIZE
+            obs, _ = env66.reset(seed=108)
+            for _ in range(3):
+                a, _ = student.predict(obs, deterministic=True)
+                assert a.shape == (6,) and np.all(np.isfinite(a)) and np.all(np.abs(a) <= 1.0)
+                obs, _, term, trunc, _ = env66.step(a)
+                if term or trunc:
+                    break
+            load_policy_cpu(out / name, env66, expected_version=ENV_VERSION)  # version-checked deploy loader
+        g1 = G.gate1_portability(out / "policy_final.zip", env66)
+        assert g1.passed is not False, g1.to_dict()
+        assert all(c.passed is not False for c in g1.criteria)
+        assert g1.criteria[0].passed is True and g1.criteria[1].passed is True  # load + environment_version
+    finally:
+        env66.close()
+
+    # A 66D student is refused as a teacher, before any output is written.
+    with pytest.raises(ValueError):
+        load_teacher(out / "policy_final.zip", "cpu")
+    with pytest.raises(ValueError):
+        run_distillation(teacher_path=out / "policy_final.zip", run_name="dagger_honest_bad", **common)
+    assert not (tmp_path / "dagger_honest_bad").exists()
+
+    # ---- (5) evaluate.py CLI: ANY teacher obs_mode is refused with --official-seeds / --gates (exit 2),
+    #          before any env / model is created.
+    class _Forbidden:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            raise AssertionError("must not be constructed on a refused command line")
+
+    def _forbidden_eval(**_kw: Any):
+        raise AssertionError("no evaluation may run on a refused command line")
+
+    dummy = tmp_path / "policy_best.zip"
+    dummy.write_bytes(b"")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(evaluate_mod, "PureRLPickPlace10HzEnv", _Forbidden)
+        mp.setattr(evaluate_mod, "load_policy_cpu", _Forbidden)
+        mp.setattr(evaluate_mod, "evaluate_policy_on_seeds", _forbidden_eval)
+        for mode in ("privileged_honest", "privileged"):
+            for extra_args in (
+                ["--official-seeds"],
+                ["--gates", "2"],
+                ["--gates", "0,1"],
+                ["--official-seeds", "--gates", "5"],
+            ):
+                mp.setattr(sys, "argv", ["evaluate", "--policy", str(dummy), "--obs-mode", mode, *extra_args])
+                with pytest.raises(SystemExit) as exc:
+                    evaluate_mod.main()
+                assert exc.value.code == 2, (mode, extra_args)

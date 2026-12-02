@@ -38,6 +38,8 @@ from .kinematics import (
     yaw_mod_90,
 )
 from .observation import (
+    HONEST_OBS_SIZE,
+    HONEST_TEACHER_ENV_VERSION,
     OBS_MODES,
     OBSERVATION_SIZE,
     PRIVILEGED_OBS_SIZE,
@@ -45,6 +47,7 @@ from .observation import (
     WS_HI,
     WS_LO,
     ObservationBuilder,
+    build_honest_extra_10d,
     build_privileged_extra_25d,
 )
 from .reward import (
@@ -445,6 +448,9 @@ class PureRLPickPlace10HzEnv(gym.Env):
         if self.obs_mode == "privileged":
             # Strict version isolation: a 91D teacher can never be loaded as the 66D deploy policy.
             self.environment_version = TEACHER_ENV_VERSION
+        elif self.obs_mode == "privileged_honest":
+            # Vision-Honest 76D teacher: equally isolated from the 66D deploy version.
+            self.environment_version = HONEST_TEACHER_ENV_VERSION
         else:
             self.environment_version = str(
                 self.full_config.get("environment_version", "pure_rl_6dof_10hz_obs66_v1")
@@ -529,6 +535,10 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._obs_builder = ObservationBuilder(self.ik, dt=self._dt)
         if self.obs_mode == "privileged":
             self.observation_space = spaces.Box(-1.0, 1.0, shape=(PRIVILEGED_OBS_SIZE,), dtype=np.float32)
+        elif self.obs_mode == "privileged_honest":
+            self.observation_space = spaces.Box(
+                low=-1.0, high=1.0, shape=(HONEST_OBS_SIZE,), dtype=np.float32
+            )
         else:
             self.observation_space = self._obs_builder.space
         self._last_actor_obs_66d = np.zeros(OBSERVATION_SIZE, dtype=np.float32)
@@ -1338,8 +1348,14 @@ class PureRLPickPlace10HzEnv(gym.Env):
         resting_inside: bool,
         fully_released: bool,
     ) -> np.ndarray:
-        """``actor_66d``: returns ``obs_66d`` unchanged. ``privileged``: ``[obs_66d, extra_25d]`` (91D)."""
+        """``actor_66d``: returns ``obs_66d`` unchanged. ``privileged``: ``[obs_66d, extra_25d]`` (91D).
+        ``privileged_honest``: ``[obs_66d, extra_10d]`` (76D, no GT cube xy / yaw / margin)."""
         self._last_actor_obs_66d = np.asarray(obs_66d, dtype=np.float32).copy()
+        if self.obs_mode == "privileged_honest":
+            extra10 = self._honest_extra_10d(contacts, resting_inside, fully_released)
+            obs_76d = np.concatenate([self._last_actor_obs_66d, extra10]).astype(np.float32)
+            assert obs_76d.shape == (HONEST_OBS_SIZE,)
+            return obs_76d
         if self.obs_mode != "privileged":
             return obs_66d
         extra = self._privileged_extra_25d(contacts, resting_inside, fully_released)
@@ -1369,6 +1385,24 @@ class PureRLPickPlace10HzEnv(gym.Env):
             hold_steps=int(self._hold_steps),
             friction_scale=float(self._friction_scale),
             latency_ms=float(self._latency_ms),
+        )
+
+    def _honest_extra_10d(
+        self, contacts: dict[str, bool], resting_inside: bool, fully_released: bool
+    ) -> np.ndarray:
+        """Vision-Honest 10D extra (contacts, h_bottom, cube v_z, judge phase flags; no GT xy/yaw/margin)."""
+        cube_vel = self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3].copy()
+        return build_honest_extra_10d(
+            contact_fixed_jaw=bool(contacts.get("fixed", False)),
+            contact_moving_jaw=bool(contacts.get("moving", False)),
+            contact_cube_floor=bool(contacts.get("cube_floor", False)),
+            contact_robot_floor=bool(contacts.get("robot_floor", False)),
+            h_bottom=float(self.mon.cube_bottom_above_surface(self.data)),
+            cube_vel=cube_vel,
+            has_lifted=bool(self._has_lifted),
+            resting_inside=bool(resting_inside),
+            fully_released=bool(fully_released),
+            hold_steps=int(self._hold_steps),
         )
 
     def _pocket_point(self) -> np.ndarray:

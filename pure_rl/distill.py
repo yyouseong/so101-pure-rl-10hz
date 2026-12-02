@@ -1,8 +1,13 @@
-"""Plan B (Phase 2B): online DAgger distillation of a privileged 91D TEACHER into a 66D STUDENT.
+"""Plan B (Phase 2B): online DAgger distillation of a privileged TEACHER into a 66D STUDENT.
 
-- Teacher: standard SB3 ``SAC`` trained with ``--obs-mode privileged``
-  (``environment_version = "pure_rl_6dof_10hz_obs91_teacher_v1"``, obs ``(91,)``). It is NEVER
-  deployable: it only labels actions in simulation.
+- Teacher (auto-detected by ``load_teacher`` from ``environment_version`` + obs shape):
+  * standard SB3 ``SAC`` trained with ``--obs-mode privileged``
+    (``environment_version = "pure_rl_6dof_10hz_obs91_teacher_v1"``, obs ``(91,)``), or
+  * the Vision-Honest teacher trained with ``--obs-mode privileged_honest``
+    (``environment_version = "pure_rl_6dof_10hz_obs76_honest_v1"``, obs ``(76,)``: 66D actor obs +
+    contacts / cube height / v_z / judge phase flags, NO GT cube xy / yaw / target margin).
+  Rollout envs, the DAgger dataset and the critic distillation follow the detected teacher obs mode.
+  A teacher is NEVER deployable: it only labels actions in simulation.
 - Student: a 100% standard ``SAC("MlpPolicy", env_66d)`` whose ACTOR is regressed onto the teacher's
   deterministic actions on states visited by a beta-mixture of teacher / student (DAgger). The
   saved student is a plain SAC ``.zip`` with ``environment_version = "pure_rl_6dof_10hz_obs66_v1"``
@@ -12,17 +17,18 @@
 
 DAgger v2 (Stage B-3):
 - Phase C DR follows ``--config`` (``curriculum.phase_c_*`` via ``phase_c_dr_from_config``);
-  ``--dr-mode polish_mix`` = 30% Clean / 30% Std (Phase B Train DR) / 40% Phase C (config).
+  ``--dr-mode polish_mix`` = 25% Clean / 25% Std (Phase B Train DR) / 35% Phase C (config) /
+  15% Clean-EmptyGrip (nominal DR + empty-grip perturbation on every episode: Gate 3 recovery data).
 - ``--keep-failed-steps K``: failed episodes contribute only their FIRST K labelled steps
   (successful episodes are kept in full; ``K = 0`` keeps everything) -> no failure-outlier flooding.
 - Cosine-annealed distillation lr (``--lr`` -> ``--lr-end``) and an outlier-robust
   ``0.5 * MSE + 0.5 * SmoothL1(beta=0.1)`` actor loss with a ``log_std -> -2.2`` anchor.
 
 Joint Actor + Critic distillation:
-- ``DAggerDataset`` stores the FULL privileged ``obs_91d`` (the actor input is the bit-identical
-  prefix ``obs_91d[:, :66]``; no duplicate 66D storage).
+- ``DAggerDataset`` stores the FULL teacher ``obs_priv`` (91D or 76D; the actor input is the
+  bit-identical prefix ``obs_priv[:, :66]``; no duplicate 66D storage).
 - After the DAgger actor loop, ``distill_student_critic`` regresses ONLY ``student.policy.critic``
-  (all ``n_critics`` heads) onto the teacher's 91D critic on 3 action distributions per state
+  (all ``n_critics`` heads) onto the teacher's critic on 3 action distributions per state
   (teacher action / ``clip(a + 0.25 N)`` / ``U(-1, 1)``), syncs ``critic_target`` and copies the
   teacher's ``gamma``. The distilled critic is written into BOTH ``policy_final.zip`` and
   ``policy_best.zip`` (the latter keeps its winning actor weights bit-identically), so an SAC
@@ -56,6 +62,8 @@ from .env import DRConfig, PureRLPickPlace10HzEnv, load_config, phase_c_dr_from_
 from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
 from .observation import (
     ACTOR_ENV_VERSION,
+    HONEST_OBS_SIZE,
+    HONEST_TEACHER_ENV_VERSION,
     OBSERVATION_SIZE,
     PRIVILEGED_OBS_SIZE,
     TEACHER_ENV_VERSION,
@@ -63,11 +71,25 @@ from .observation import (
 from .train import _compute_validation_score
 
 DR_MODES = ("clean", "train_mix", "phase_c", "polish_mix")
-# (p_clean, p_std) of the mixed modes; the remainder is Phase C DR (from --config).
-DR_MIX_PROBS: Dict[str, Tuple[float, float]] = {
-    "train_mix": (0.40, 0.40),  # 40% Clean / 40% Std / 20% Phase C
-    "polish_mix": (0.30, 0.30),  # 30% Clean / 30% Std / 40% Phase C (polish)
+# Ordered per-episode DR mixtures of the mixed modes (sampled by cumulative probability, in order):
+# - "clean": DRConfig.clean() (nominal), "phase_b_std": Phase B Train DR,
+# - "phase_c_ext": Phase C DR (from --config), "clean_empty_grip": nominal + empty-grip perturbation
+#   on every episode (Gate 3 autonomous unlatch + re-grasp trajectories from the teacher).
+DR_MIX_PROBS: Dict[str, Tuple[Tuple[str, float], ...]] = {
+    # 40% Clean / 40% Std / 20% Phase C
+    "train_mix": (("clean", 0.40), ("phase_b_std", 0.40), ("phase_c_ext", 0.20)),
+    # 25% Clean / 25% Std / 35% Phase C (polish) / 15% Clean-EmptyGrip
+    "polish_mix": (("clean", 0.25), ("phase_b_std", 0.25), ("phase_c_ext", 0.35), ("clean_empty_grip", 0.15)),
 }
+
+# Teacher auto-detection: environment_version -> (obs_mode, obs_dim). Anything else (including a 66D
+# student / deploy policy) is refused as a teacher.
+TEACHER_SPECS: Dict[str, Tuple[str, int]] = {
+    TEACHER_ENV_VERSION: ("privileged", PRIVILEGED_OBS_SIZE),  # 91D privileged teacher
+    HONEST_TEACHER_ENV_VERSION: ("privileged_honest", HONEST_OBS_SIZE),  # 76D Vision-Honest teacher
+}
+TEACHER_OBS_DIMS = tuple(sorted({dim for _, dim in TEACHER_SPECS.values()}))  # (76, 91)
+TEACHER_OBS_MODE_TO_VERSION: Dict[str, str] = {mode: ver for ver, (mode, _) in TEACHER_SPECS.items()}
 ROLLOUT_SEED_BASE = 30000
 ACTION_DIM = 6
 STD_ANCHOR_LOG_STD = -2.2  # std ~= 0.11
@@ -75,7 +97,7 @@ STD_ANCHOR_COEF = 0.01
 SMOOTH_L1_BETA = 0.1
 KEEP_FAILED_STEPS_DEFAULT = 80
 LR_END_DEFAULT = 3e-5
-OBS_SIZE = OBSERVATION_SIZE  # 66D actor obs == obs_91d[:, :OBS_SIZE] (bit-identical prefix)
+OBS_SIZE = OBSERVATION_SIZE  # 66D actor obs == obs_priv[:, :OBS_SIZE] (bit-identical prefix, 76D or 91D)
 
 # Critic distillation (runs once after the DAgger actor loop).
 CRITIC_EPOCHS_DEFAULT = 40
@@ -126,7 +148,9 @@ def sample_dr_config(
     - ``clean``: nominal;
     - ``phase_c``: 100% Phase C DR;
     - ``train_mix``: 40% Clean / 40% Std (Phase B Train DR) / 20% Phase C;
-    - ``polish_mix``: 30% Clean / 30% Std (Phase B Train DR) / 40% Phase C.
+    - ``polish_mix``: 25% Clean / 25% Std (Phase B Train DR) / 35% Phase C /
+      15% Clean-EmptyGrip (``clean_empty_grip_dr()``: nominal physics, empty-grip perturbation armed
+      on every episode -> abundant Gate 3 unlatch + re-grasp teacher trajectories).
 
     ``phase_c_dr`` is the ``--config`` Phase C DR (``phase_c_dr_for_config``); ``None`` -> the stock
     ``DRConfig.phase_c_ext()``. A fresh copy is returned every call (no aliasing between envs).
@@ -138,13 +162,26 @@ def sample_dr_config(
     phase_c = phase_c_dr if phase_c_dr is not None else DRConfig.phase_c_ext()
     if dr_mode == "phase_c":
         return "phase_c_ext", dataclasses.replace(phase_c)
-    p_clean, p_std = DR_MIX_PROBS[dr_mode]
+    makers: Dict[str, Callable[[], DRConfig]] = {
+        "clean": DRConfig.clean,
+        "phase_b_std": DRConfig.phase_b_std,
+        "phase_c_ext": lambda: dataclasses.replace(phase_c),
+        "clean_empty_grip": clean_empty_grip_dr,
+    }
+    mix = DR_MIX_PROBS[dr_mode]
     u = float(rng.random())
-    if u < p_clean:
-        return "clean", DRConfig.clean()
-    if u < p_clean + p_std:
-        return "phase_b_std", DRConfig.phase_b_std()
-    return "phase_c_ext", dataclasses.replace(phase_c)
+    cum = 0.0
+    for name, p in mix:
+        cum += float(p)
+        if u < cum:
+            return name, makers[name]()
+    name = mix[-1][0]  # u in [cum, 1) only through float rounding of the fractions
+    return name, makers[name]()
+
+
+def clean_empty_grip_dr() -> DRConfig:
+    """Clean-EmptyGrip: nominal physics / sensing, empty-grip perturbation armed on every episode."""
+    return DRConfig(enabled=True, empty_grip_prob=1.0)
 
 
 def parse_net_arch(text: str | Sequence[int]) -> list[int]:
@@ -158,13 +195,14 @@ def parse_net_arch(text: str | Sequence[int]) -> list[int]:
 
 
 class DAggerDataset:
-    """Ring buffer of ``(obs_91d, target_action)`` pairs capped at ``capacity``.
+    """Ring buffer of ``(obs_priv, target_action)`` pairs capped at ``capacity``.
 
-    ``obs_91d`` (``(capacity, 91)`` float32) is the FULL privileged observation; the student's 66D
-    actor input is its bit-identical prefix ``obs_91d[:, :OBS_SIZE]`` (exposed as the zero-copy view
-    ``obs_66d``), so nothing is stored twice. ``target_actions`` (``(capacity, 6)`` float32) are the
-    teacher's actions in the policy's scaled ``[-1, 1]`` space. ``obs`` / ``act`` are aliases of
-    ``obs_91d`` / ``target_actions`` (same arrays).
+    ``obs_priv`` (``(capacity, obs_dim)`` float32) is the FULL teacher observation -- ``obs_dim = 91``
+    (privileged teacher, default) or ``76`` (Vision-Honest teacher); the student's 66D actor input is
+    its bit-identical prefix ``obs_priv[:, :OBS_SIZE]`` (exposed as the zero-copy view ``obs_66d``), so
+    nothing is stored twice. ``target_actions`` (``(capacity, 6)`` float32) are the teacher's actions in
+    the policy's scaled ``[-1, 1]`` space. ``obs`` / ``obs_91d`` (legacy name, holds ``obs_dim`` columns)
+    / ``act`` are zero-copy aliases of ``obs_priv`` / ``target_actions`` (same arrays).
     """
 
     def __init__(self, capacity: int, obs_dim: int = PRIVILEGED_OBS_SIZE, act_dim: int = ACTION_DIM) -> None:
@@ -177,7 +215,7 @@ class DAggerDataset:
         self.capacity = int(capacity)
         self.obs_dim = int(obs_dim)
         self.act_dim = int(act_dim)
-        self.obs_91d = np.zeros((self.capacity, self.obs_dim), dtype=np.float32)
+        self.obs_priv = np.zeros((self.capacity, self.obs_dim), dtype=np.float32)
         self.target_actions = np.zeros((self.capacity, self.act_dim), dtype=np.float32)
         self.ptr = 0
         self.size = 0
@@ -186,7 +224,12 @@ class DAggerDataset:
     # Zero-copy aliases (legacy names).
     @property
     def obs(self) -> np.ndarray:
-        return self.obs_91d
+        return self.obs_priv
+
+    @property
+    def obs_91d(self) -> np.ndarray:
+        """Legacy alias of ``obs_priv`` (``obs_dim`` columns: 91 or 76)."""
+        return self.obs_priv
 
     @property
     def act(self) -> np.ndarray:
@@ -194,8 +237,8 @@ class DAggerDataset:
 
     @property
     def obs_66d(self) -> np.ndarray:
-        """View (no copy) of the 66D actor observations: ``obs_91d[:, :OBS_SIZE]``."""
-        return self.obs_91d[:, :OBS_SIZE]
+        """View (no copy) of the 66D actor observations: ``obs_priv[:, :OBS_SIZE]``."""
+        return self.obs_priv[:, :OBS_SIZE]
 
     def add_batch(self, obs: np.ndarray, act: np.ndarray) -> None:
         obs = np.asarray(obs, dtype=np.float32)
@@ -218,14 +261,14 @@ class DAggerDataset:
             obs, act = obs[-self.capacity :], act[-self.capacity :]
             n = self.capacity
         idx = (self.ptr + np.arange(n)) % self.capacity
-        self.obs_91d[idx] = obs
+        self.obs_priv[idx] = obs
         self.target_actions[idx] = act
         self.ptr = int((self.ptr + n) % self.capacity)
         self.size = int(min(self.capacity, self.size + n))
 
 
 def _make_rollout_env_fn(
-    config_path: Optional[str], seed_offset: int, max_steps: int
+    config_path: Optional[str], seed_offset: int, max_steps: int, obs_mode: str = "privileged"
 ) -> Callable[[], PureRLPickPlace10HzEnv]:
     def _init() -> PureRLPickPlace10HzEnv:
         return PureRLPickPlace10HzEnv(
@@ -233,19 +276,26 @@ def _make_rollout_env_fn(
             eval_mode=False,
             curriculum_enabled=False,
             seed_offset=seed_offset,
-            obs_mode="privileged",
+            obs_mode=obs_mode,
             override_max_steps=int(max_steps),
         )
 
     return _init
 
 
-def make_rollout_vec_env(config_path: Optional[str], n_envs: int, max_steps: int, seed: int) -> Any:
-    """``DummyVecEnv`` for ``n_envs == 1`` else ``SubprocVecEnv`` (``spawn``) of privileged 91D envs."""
+def make_rollout_vec_env(
+    config_path: Optional[str], n_envs: int, max_steps: int, seed: int, obs_mode: str = "privileged"
+) -> Any:
+    """``DummyVecEnv`` for ``n_envs == 1`` else ``SubprocVecEnv`` (``spawn``) of TEACHER-obs envs.
+
+    ``obs_mode``: ``"privileged"`` (91D) or ``"privileged_honest"`` (76D) -- the auto-detected teacher's.
+    """
     from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
+    if obs_mode not in TEACHER_OBS_MODE_TO_VERSION:
+        raise ValueError(f"rollout obs_mode must be a teacher mode {tuple(TEACHER_OBS_MODE_TO_VERSION)}, got {obs_mode!r}")
     base = ROLLOUT_SEED_BASE + (int(seed) % 1000) * 1000
-    fns = [_make_rollout_env_fn(config_path, base + rank, max_steps) for rank in range(int(n_envs))]
+    fns = [_make_rollout_env_fn(config_path, base + rank, max_steps, obs_mode) for rank in range(int(n_envs))]
     if int(n_envs) == 1:
         return DummyVecEnv(fns)
     return SubprocVecEnv(fns, start_method="spawn")
@@ -267,10 +317,12 @@ def collect_dagger_episodes(
 ) -> Dict[str, Any]:
     """Collect ``n_episodes`` full ``ready`` episodes; label every visited state with the teacher.
 
-    Each step: ``a_teacher = teacher(obs_91d)``, ``a_student = student(obs_91d[:, :66])``; the executed
+    Each step: ``a_teacher = teacher(obs_priv)``, ``a_student = student(obs_priv[:, :66])``; the executed
     action is ``a_teacher`` with probability ``beta`` (per env, per step), else ``a_student``.
+    ``obs_priv`` is the teacher observation of width ``dataset.obs_dim`` (91D privileged or 76D
+    Vision-Honest); every reset / step observation is validated against it.
 
-    Labelled ``(obs_91d, target_action)`` pairs (full privileged obs; the actor input is its
+    Labelled ``(obs_priv, target_action)`` pairs (full teacher obs; the actor input is its
     ``[:66]`` prefix) are buffered PER ENV / PER EPISODE and only written to
     ``dataset`` when that episode finishes: a successful episode (``info["is_success"]``) contributes
     ALL of its steps; a failed one contributes all steps if ``keep_failed_steps <= 0`` else only its
@@ -279,11 +331,12 @@ def collect_dagger_episodes(
     """
     if int(seed_start) < ROLLOUT_SEED_BASE:
         raise ValueError(f"DAgger rollout seeds must be >= {ROLLOUT_SEED_BASE} (Seed 0..9 sealed)")
-    if int(dataset.obs_dim) != PRIVILEGED_OBS_SIZE:
-        raise ValueError(f"DAgger dataset must store the full {PRIVILEGED_OBS_SIZE}D obs, got {dataset.obs_dim}")
+    obs_dim = int(dataset.obs_dim)
+    if obs_dim not in TEACHER_OBS_DIMS:
+        raise ValueError(f"DAgger dataset must store a full teacher obs {TEACHER_OBS_DIMS}, got {obs_dim}")
     keep_failed = int(keep_failed_steps)
     n_envs = int(vec_env.num_envs)
-    obs = np.zeros((n_envs, PRIVILEGED_OBS_SIZE), dtype=np.float32)
+    obs = np.zeros((n_envs, obs_dim), dtype=np.float32)
     ep_obs: list[list[np.ndarray]] = [[] for _ in range(n_envs)]
     ep_act: list[list[np.ndarray]] = [[] for _ in range(n_envs)]
     next_seed = int(seed_start)
@@ -307,7 +360,10 @@ def collect_dagger_episodes(
                 "reset", seed=int(next_seed), options={"reset_stage": "ready"}, indices=[i]
             )[0]
             next_seed += 1
-            obs[i] = np.asarray(o, dtype=np.float32)
+            o_arr = np.asarray(o, dtype=np.float32)
+            if o_arr.shape != (obs_dim,):
+                raise ValueError(f"rollout env obs shape {o_arr.shape} != dataset obs_dim ({obs_dim},)")
+            obs[i] = o_arr
             ep_obs[i] = []
             ep_act[i] = []
             active[i] = True
@@ -322,7 +378,7 @@ def collect_dagger_episodes(
             # Targets in the policy's scaled [-1, 1] space (identity for Box(-1, 1, (6,))).
             targets = np.asarray(student.policy.scale_action(a_teacher), dtype=np.float32).reshape(n_envs, -1)
             for i in np.flatnonzero(active):
-                ep_obs[i].append(np.array(obs[i], dtype=np.float32, copy=True))  # full obs_91d
+                ep_obs[i].append(np.array(obs[i], dtype=np.float32, copy=True))  # full obs_priv
                 ep_act[i].append(np.array(targets[i], dtype=np.float32, copy=True))
             steps += int(active.sum())
             teacher_steps += int((use_teacher & active).sum())
@@ -343,7 +399,10 @@ def collect_dagger_episodes(
                     episode_successes.append(success)
                     ep_obs[i] = []
                     ep_act[i] = []
-            obs = np.asarray(new_obs, dtype=np.float32).reshape(n_envs, PRIVILEGED_OBS_SIZE)
+            new_obs_arr = np.asarray(new_obs, dtype=np.float32)
+            if new_obs_arr.shape != (n_envs, obs_dim):
+                raise ValueError(f"rollout env obs shape {new_obs_arr.shape} != ({n_envs}, {obs_dim})")
+            obs = new_obs_arr
     return {
         "episodes": int(episodes_done),
         "steps": int(steps),
@@ -452,8 +511,10 @@ def distill_student_critic(
     lr_end: float = CRITIC_LR_END_DEFAULT,
     seed: int = 42,
 ) -> Dict[str, float]:
-    """Regress ONLY ``student.policy.critic`` (66D obs) onto the 91D teacher critic.
+    """Regress ONLY ``student.policy.critic`` (66D obs) onto the teacher critic (91D or 76D).
 
+    Works identically on a 91D privileged or a 76D Vision-Honest ``dataset.obs_priv`` (``obs91`` below
+    stands for whichever teacher obs; ``dataset.obs_dim`` must match the teacher's observation width).
     Per minibatch ``(obs91_t, a_t)`` the critic sees ``3B`` pairs (teacher action / Gaussian-perturbed
     teacher action / uniform random action) and minimises
     ``SmoothL1(cat(Q_student(obs91[:, :66], a)), cat(Q_teacher(obs91, a)), beta=1.0)`` with Adam,
@@ -478,8 +539,13 @@ def distill_student_critic(
         raise ValueError("critic lr_end must be a finite float >= 0")
     if int(dataset.size) <= 0:
         raise ValueError("critic distillation needs a non-empty dataset")
-    if int(dataset.obs_dim) != PRIVILEGED_OBS_SIZE:
-        raise ValueError(f"critic distillation needs {PRIVILEGED_OBS_SIZE}D obs, dataset has {dataset.obs_dim}")
+    if int(dataset.obs_dim) not in TEACHER_OBS_DIMS:
+        raise ValueError(f"critic distillation needs a teacher obs {TEACHER_OBS_DIMS}, dataset has {dataset.obs_dim}")
+    teacher_space = getattr(teacher, "observation_space", None)
+    if teacher_space is not None and tuple(teacher_space.shape) != (int(dataset.obs_dim),):
+        raise ValueError(
+            f"teacher observation shape {tuple(teacher_space.shape)} != dataset obs_dim ({int(dataset.obs_dim)},)"
+        )
 
     critic = student.policy.critic
     critic_params = list(critic.parameters())
@@ -491,7 +557,7 @@ def distill_student_critic(
     device = student.device
     n = int(dataset.size)
     bs = max(1, int(batch_size))
-    obs_all = torch.as_tensor(dataset.obs_91d[:n], device=device)
+    obs_all = torch.as_tensor(dataset.obs_priv[:n], device=device)
     act_all = torch.as_tensor(dataset.target_actions[:n], device=device)
 
     gen = torch.Generator(device="cpu")
@@ -617,19 +683,41 @@ def evaluate_student(
     return clean, stress
 
 
-def load_teacher(teacher_path: Path | str, device: str) -> Any:
-    """Plain ``SAC.load`` (custom_objects=None) + strict 91D teacher version/shape check."""
+def detect_teacher_obs_mode(teacher: Any) -> Tuple[str, int]:
+    """``(teacher_obs_mode, teacher_obs_dim)`` from a loaded teacher's version + observation shape.
+
+    - ``pure_rl_6dof_10hz_obs91_teacher_v1`` with obs ``(91,)`` -> ``("privileged", 91)``;
+    - ``pure_rl_6dof_10hz_obs76_honest_v1`` with obs ``(76,)`` -> ``("privileged_honest", 76)``.
+
+    Any other version (including the 66D student / deploy version) or a version/shape mismatch raises
+    ``ValueError``; the action space must be ``(6,)``.
+    """
+    ver = getattr(teacher, "environment_version", None)
+    if ver not in TEACHER_SPECS:
+        raise ValueError(
+            f"Teacher environment_version={ver!r} is not a teacher version {tuple(TEACHER_SPECS)}"
+        )
+    obs_mode, obs_dim = TEACHER_SPECS[str(ver)]
+    obs_shape = tuple(teacher.observation_space.shape)
+    if obs_shape != (obs_dim,):
+        raise ValueError(f"Teacher ({ver}) observation shape {obs_shape} != ({obs_dim},)")
+    if tuple(teacher.action_space.shape) != (ACTION_DIM,):
+        raise ValueError(f"Teacher action shape {tuple(teacher.action_space.shape)} != ({ACTION_DIM},)")
+    return obs_mode, int(obs_dim)
+
+
+def load_teacher(teacher_path: Path | str, device: str) -> Tuple[Any, str, int]:
+    """Plain ``SAC.load`` (custom_objects=None) + strict teacher version/shape auto-detection.
+
+    Returns ``(teacher, teacher_obs_mode, teacher_obs_dim)``: ``("privileged", 91)`` for the 91D
+    privileged teacher or ``("privileged_honest", 76)`` for the 76D Vision-Honest teacher
+    (``detect_teacher_obs_mode``). Anything else -- e.g. a 66D student -- raises ``ValueError``.
+    """
     from stable_baselines3 import SAC
 
     teacher = SAC.load(str(Path(teacher_path).resolve()), device=device)
-    ver = getattr(teacher, "environment_version", None)
-    if ver != TEACHER_ENV_VERSION:
-        raise ValueError(f"Teacher environment_version={ver!r} != {TEACHER_ENV_VERSION!r}")
-    if tuple(teacher.observation_space.shape) != (PRIVILEGED_OBS_SIZE,):
-        raise ValueError(f"Teacher observation shape {tuple(teacher.observation_space.shape)} != (91,)")
-    if tuple(teacher.action_space.shape) != (ACTION_DIM,):
-        raise ValueError(f"Teacher action shape {tuple(teacher.action_space.shape)} != (6,)")
-    return teacher
+    teacher_obs_mode, teacher_obs_dim = detect_teacher_obs_mode(teacher)
+    return teacher, teacher_obs_mode, teacher_obs_dim
 
 
 def verify_student_zip(path: Path, env_66d: PureRLPickPlace10HzEnv) -> Dict[str, Any]:
@@ -683,7 +771,8 @@ def run_distillation(
     output_root: Optional[Path | str] = None,
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """Online DAgger: 91D teacher -> standard 66D SB3 SAC student. Returns the metrics dict.
+    """Online DAgger: teacher (auto-detected 91D privileged or 76D Vision-Honest) -> standard 66D SB3
+    SAC student. Returns the metrics dict (incl. ``teacher_obs_mode`` / ``teacher_obs_dim``).
 
     ``critic_epochs > 0``: after the actor loop the student critic is distilled from the teacher
     critic (``distill_student_critic``) and written into BOTH ``policy_final.zip`` and
@@ -732,8 +821,9 @@ def run_distillation(
     out_dir = root / str(run_name)
     if out_dir.exists():
         raise FileExistsError(f"Run already exists: {out_dir}")
-    # Strict teacher isolation check BEFORE anything is written.
-    teacher = load_teacher(teacher_path, device)
+    # Strict teacher isolation check + obs auto-detection BEFORE anything is written.
+    teacher, teacher_obs_mode, teacher_obs_dim = load_teacher(teacher_path, device)
+    teacher_version = TEACHER_OBS_MODE_TO_VERSION[teacher_obs_mode]
     out_dir.mkdir(parents=True)
 
     settings = {
@@ -763,7 +853,9 @@ def run_distillation(
         "max_dataset": int(max_dataset),
         "max_steps": int(max_steps),
         "rollout_seed_base": ROLLOUT_SEED_BASE,
-        "teacher_environment_version": TEACHER_ENV_VERSION,
+        "teacher_environment_version": teacher_version,
+        "teacher_obs_mode": teacher_obs_mode,
+        "teacher_obs_dim": int(teacher_obs_dim),
         "student_environment_version": ACTOR_ENV_VERSION,
         "loss": (
             f"0.5 * mse(tanh(mean), a_teacher) + 0.5 * smooth_l1(tanh(mean), a_teacher, beta={SMOOTH_L1_BETA}) "
@@ -774,7 +866,8 @@ def run_distillation(
         "critic_lr_end": float(critic_lr_end),
         "critic_batch_size": int(batch_size),
         "critic_loss": (
-            f"smooth_l1(cat(Q_student(obs91[:, :{OBS_SIZE}], a)), cat(Q_teacher(obs91, a)), "
+            f"smooth_l1(cat(Q_student(obs{int(teacher_obs_dim)}[:, :{OBS_SIZE}], a)), "
+            f"cat(Q_teacher(obs{int(teacher_obs_dim)}, a)), "
             f"beta={CRITIC_HUBER_BETA}); a in {{a_teacher, clip(a_teacher + {CRITIC_NOISE_STD} N, -1, 1), "
             f"U(-1, 1)}}; cosine lr critic_lr -> critic_lr_end over critic_epochs; clip_grad_norm "
             f"{CRITIC_GRAD_CLIP}; min-over-heads target if n_critics differ"
@@ -817,7 +910,7 @@ def run_distillation(
         student.environment_version = ACTOR_ENV_VERSION
         optimizer = torch.optim.Adam(student.policy.actor.parameters(), lr=float(lr))
 
-        vec_env = make_rollout_vec_env(cfg_path, int(n_envs), int(max_steps), int(seed))
+        vec_env = make_rollout_vec_env(cfg_path, int(n_envs), int(max_steps), int(seed), obs_mode=teacher_obs_mode)
         vec_env.reset()  # every worker holds a valid episode before env_method resets
         if int(eval_workers) > 1 and len(eval_seeds) > 1:
             eval_pool = EvalWorkerPool(
@@ -828,7 +921,7 @@ def run_distillation(
                 obs_mode="actor_66d",
             )
 
-        dataset = DAggerDataset(int(max_dataset))
+        dataset = DAggerDataset(capacity=int(max_dataset), obs_dim=int(teacher_obs_dim))
         rng = np.random.default_rng([int(seed), 0xDA66])
         next_seed = ROLLOUT_SEED_BASE + (int(seed) % 1000) * 100_000
         csv_path = out_dir / "distill_history.csv"
@@ -862,7 +955,8 @@ def run_distillation(
             csv.writer(stream).writerow(columns)
 
         log(
-            f"DAgger: teacher={Path(teacher_path).name} -> 66D student {arch} | iters={iterations} "
+            f"DAgger: teacher={Path(teacher_path).name} ({teacher_obs_mode}, {int(teacher_obs_dim)}D) "
+            f"-> 66D student {arch} | iters={iterations} "
             f"eps/iter={episodes_per_iter} epochs={epochs_per_iter} dr={dr_mode} n_envs={n_envs} "
             f"eval={len(eval_seeds)} DEV seeds x2 (workers={eval_workers}) | device={student.device} | "
             f"lr={float(lr):g}->{float(lr_end):g} (cosine) keep_failed={int(keep_failed_steps)} "
@@ -1011,7 +1105,9 @@ def run_distillation(
             "run_name": str(run_name),
             "environment_version": ACTOR_ENV_VERSION,
             "teacher": str(Path(teacher_path).resolve()),
-            "teacher_environment_version": TEACHER_ENV_VERSION,
+            "teacher_environment_version": teacher_version,
+            "teacher_obs_mode": teacher_obs_mode,
+            "teacher_obs_dim": int(teacher_obs_dim),
             "iterations": int(iterations),
             "dataset_size": int(dataset.size),
             "dataset_total_added": int(dataset.total_added),
@@ -1057,9 +1153,14 @@ def run_distillation(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Online DAgger: privileged 91D SAC teacher -> standard 66D SB3 SAC student (Plan B)."
+        description="Online DAgger: privileged 91D / Vision-Honest 76D SAC teacher -> standard 66D SB3 SAC "
+        "student (Plan B)."
     )
-    parser.add_argument("--teacher", required=True, help="91D teacher .zip (obs91_teacher_v1)")
+    parser.add_argument(
+        "--teacher",
+        required=True,
+        help="Teacher .zip, auto-detected: obs91_teacher_v1 (91D) or obs76_honest_v1 (76D)",
+    )
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--config", default=None, help="Path to config.yaml (default: pure_rl/config.yaml)")
     parser.add_argument("--iterations", type=int, default=8)
@@ -1084,7 +1185,8 @@ def main() -> int:
         choices=DR_MODES,
         default="train_mix",
         help="clean | train_mix (40/40/20 Clean/Std/PhaseC) | phase_c (100%% PhaseC) | "
-        "polish_mix (30/30/40); Phase C DR comes from --config curriculum.phase_c_*",
+        "polish_mix (25/25/35/15 Clean/Std/PhaseC/Clean-EmptyGrip); Phase C DR comes from --config "
+        "curriculum.phase_c_*",
     )
     parser.add_argument("--n-envs", type=int, default=16)
     parser.add_argument("--eval-workers", type=int, default=15)

@@ -22,7 +22,7 @@ import numpy as np
 
 from . import PROJECT_ROOT
 from .env import DRConfig, PureRLPickPlace10HzEnv, load_config
-from .observation import OBS_MODES
+from .observation import OBS_MODES, expected_version_for_obs_mode
 
 DEV_SEEDS: list[int] = list(range(100, 130))
 OFFICIAL_SEEDS: list[int] = list(range(0, 10))
@@ -70,6 +70,22 @@ def resolve_policy_path(
     return path
 
 
+def expected_version_for_env(environment: Any) -> str:
+    """``environment_version`` a policy must carry to run on ``environment`` (per its ``obs_mode``).
+
+    ``actor_66d`` -> the env's (config-driven) deploy version; ``privileged`` / ``privileged_honest``
+    -> the fixed teacher versions from ``expected_version_for_obs_mode`` (cross-checked against the env).
+    """
+    obs_mode = str(getattr(environment, "obs_mode", "actor_66d"))
+    env_ver = getattr(environment, "environment_version", None)
+    if obs_mode == "actor_66d":
+        return str(env_ver) if env_ver is not None else expected_version_for_obs_mode(obs_mode)
+    want = expected_version_for_obs_mode(obs_mode)
+    if env_ver is not None and str(env_ver) != want:
+        raise ValueError(f"environment obs_mode={obs_mode!r} has environment_version={env_ver!r} != {want!r}")
+    return want
+
+
 def load_policy_cpu(
     policy_path: Path | str,
     environment: PureRLPickPlace10HzEnv,
@@ -77,11 +93,13 @@ def load_policy_cpu(
 ) -> Any:
     """Load a standard SB3 SAC policy on CPU and verify ``environment_version``.
 
-    ``expected_version`` defaults to ``environment.environment_version``. A 91D teacher
-    (``pure_rl_6dof_10hz_obs91_teacher_v1``) is therefore always rejected as a 66D deploy policy.
+    ``expected_version`` defaults to ``expected_version_for_env(environment)``. A 91D teacher
+    (``pure_rl_6dof_10hz_obs91_teacher_v1``) or a 76D Vision-Honest teacher
+    (``pure_rl_6dof_10hz_obs76_honest_v1``) is therefore always rejected as a 66D deploy policy.
     """
     from stable_baselines3 import SAC
 
+    want = expected_version_for_env(environment) if expected_version is None else str(expected_version)
     path = Path(policy_path).resolve()
     try:
         model = SAC.load(str(path), env=environment, device="cpu")
@@ -102,7 +120,6 @@ def load_policy_cpu(
                 f"Could not load {path} for this environment ({type(exc).__name__}: {exc}; "
                 f"fallback {type(exc2).__name__}: {exc2})"
             ) from exc
-    want = environment.environment_version if expected_version is None else str(expected_version)
     saved_ver = getattr(model, "environment_version", None)
     if saved_ver != want:
         raise ValueError(f"Policy environment_version={saved_ver!r} != {want!r}; retrain required.")
@@ -281,7 +298,8 @@ def _worker_model(policy_path: Optional[str]) -> Any:
     key = policy_cache_key(policy_path)
     if _WORKER_STATE.get("model_key") != key:
         _WORKER_STATE["model"] = None
-        _WORKER_STATE["model"] = load_policy_cpu(key[0], _WORKER_STATE["env"])
+        env = _WORKER_STATE["env"]
+        _WORKER_STATE["model"] = load_policy_cpu(key[0], env, expected_version=expected_version_for_env(env))
         _WORKER_STATE["model_key"] = key
         _WORKER_STATE["loads"] = int(_WORKER_STATE.get("loads", 0)) + 1
     return _WORKER_STATE["model"]
@@ -561,13 +579,17 @@ def main() -> int:
         "--obs-mode",
         choices=OBS_MODES,
         default="actor_66d",
-        help="actor_66d (deployable) or privileged (91D teacher; DEV-seed standalone eval only)",
+        help="actor_66d (deployable), privileged (91D teacher) or privileged_honest (76D Vision-Honest "
+        "teacher); teachers: DEV-seed standalone eval only",
     )
     args = parser.parse_args()
 
-    # Teacher isolation: a privileged 91D teacher never touches Gate 0..5 or the sealed seeds.
-    if args.obs_mode == "privileged" and (args.official_seeds or args.gates):
-        parser.error("--obs-mode privileged is a teacher-only DEV evaluation: --official-seeds/--gates are forbidden")
+    # Teacher isolation: ANY teacher obs_mode (91D privileged / 76D privileged_honest) never touches
+    # Gate 0..5 or the sealed seeds. Checked before any env / model is created.
+    if args.obs_mode != "actor_66d" and (args.official_seeds or args.gates is not None):
+        parser.error(
+            f"--obs-mode {args.obs_mode} is a teacher-only DEV evaluation: --official-seeds/--gates are forbidden"
+        )
     if args.eval_workers is not None and args.eval_workers <= 0:
         parser.error("--eval-workers must be positive")
 
@@ -606,6 +628,7 @@ def main() -> int:
     pool: Optional[EvalWorkerPool] = None
     gate_results: List[Any] = []
     try:
+        # expected_version defaults to expected_version_for_env(environment) inside load_policy_cpu.
         model = load_policy_cpu(policy_path, environment)
         summaries: Dict[str, Dict[str, Any]] = {}
         all_rows: List[Dict[str, Any]] = []
@@ -698,6 +721,8 @@ def main() -> int:
             out_subdir = "evaluation_official"
         elif args.obs_mode == "privileged":
             out_subdir = "evaluation_teacher"
+        elif args.obs_mode == "privileged_honest":
+            out_subdir = "evaluation_teacher_honest"
         else:
             out_subdir = "evaluation_final"
         write_evaluation(

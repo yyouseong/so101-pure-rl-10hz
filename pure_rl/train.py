@@ -23,6 +23,8 @@ Phase 2B additions (still ZERO custom SAC / policy subclasses):
   policy's own stochastic transitions, ``learning_starts = 0``) and ``--actor-freeze-steps``
   (``ActorFreezeCallback``: critic-only updates for the first F timesteps).
 - ``--obs-mode privileged``: 91D teacher (``pure_rl_6dof_10hz_obs91_teacher_v1``, never deployable).
+- ``--obs-mode privileged_honest``: 76D Vision-Honest teacher (``pure_rl_6dof_10hz_obs76_honest_v1``,
+  never deployable; no GT cube xy / yaw / target margin).
 
 Stage B-3 polish: ``--config pure_rl/config_polish.yaml`` + ``--resume``; ``apply_resume_overrides``
 re-applies this run's lr / batch / gradient steps / buffer size to the loaded plain ``SAC`` object.
@@ -76,7 +78,7 @@ from .env import (
     load_config,
 )
 from .evaluate import EvalWorkerPool, evaluate_policy_on_seeds
-from .observation import OBS_MODES, TEACHER_ENV_VERSION
+from .observation import OBS_MODES, TEACHER_ENV_VERSION, expected_version_for_obs_mode  # noqa: F401
 
 
 def _format_seconds(seconds: float) -> str:
@@ -938,7 +940,8 @@ def main() -> None:
         "--obs-mode",
         choices=OBS_MODES,
         default="actor_66d",
-        help="actor_66d (deployable 66D) or privileged (91D teacher for DAgger; never deployable)",
+        help="actor_66d (deployable 66D), privileged (91D teacher) or privileged_honest (76D Vision-Honest "
+        "teacher: no GT cube xy / yaw / margin). Teachers are DAgger-only and never deployable.",
     )
     parser.add_argument(
         "--warmup-policy-steps",
@@ -1092,10 +1095,11 @@ def main() -> None:
     training = config["training"]
     curriculum_cfg = config.get("curriculum", {})
     obs_mode = str(args.obs_mode)
-    if obs_mode == "privileged":
-        env_version = TEACHER_ENV_VERSION
+    if obs_mode == "actor_66d":
+        env_version = str(config.get("environment_version", expected_version_for_obs_mode(obs_mode)))
     else:
-        env_version = str(config.get("environment_version", "pure_rl_6dof_10hz_obs66_v1"))
+        # privileged -> obs91 teacher, privileged_honest -> obs76 honest teacher (never deployable).
+        env_version = expected_version_for_obs_mode(obs_mode)
 
     total_steps = int(args.steps or training["total_timesteps"])
     seed = int(training["seed"] if args.seed is None else args.seed)
