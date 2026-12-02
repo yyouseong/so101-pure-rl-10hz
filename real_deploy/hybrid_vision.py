@@ -1,11 +1,13 @@
-"""Hybrid Top-Camera Cube Vision (YOLO ROI + HSV/MORPH_OPEN/minAreaRect) + Median + Latching.
+"""Estimate cube pose from the top camera while retaining the last valid observation.
 
 Supports 3 configurable modes:
-  - hybrid   : YOLO bbox (+padding) ROI -> HSV + MORPH_OPEN(3x3 ellipse) + largest contour
+  - hybrid   : YOLO bbox ROI -> HSV + MORPH_OPEN(3x3 ellipse) + largest contour
                -> metric-world minAreaRect via homography -> (x, y, yaw_mod_90_rad).
   - hsv_only : Homography-projected workspace polygon ROI -> same HSV + MORPH_OPEN + contour pipeline.
   - sim_mock : MuJoCo top_view EGL renderer (1280x720 16:9 -> 640x480 4:3 stretch)
                feeding into the exact same detector for offline loopback verification.
+
+Real camera modes require the week7 YOLO detected flag before estimating a pose.
 """
 
 from __future__ import annotations
@@ -16,8 +18,9 @@ from typing import Any, Optional, Sequence
 import cv2
 import numpy as np
 
-from pure_rl.vision import CubeObservation
+from pure_rl.judge import target_contains_bottom
 from pure_rl.kinematics import CUBE_HALF, CUBE_X, CUBE_Y, SPAWN_X, SPAWN_Y, TARGET_HALF, TARGET_XY, yaw_mod_90
+from pure_rl.vision import CubeObservation
 from .homography_calib import HSV_COLOR_PRESETS, HomographyCalibrator, build_hsv_mask
 
 
@@ -137,7 +140,6 @@ class HybridCubeVision:
         mode: str = "hybrid",
         color_name: str = "green",
         hsv_ranges: Optional[Sequence[dict[str, Sequence[int]]]] = None,
-        roi_pad_px: int = 14,
         multiframe_n: int = 5,
         fallback_to_hsv: bool = True,
         workspace_x_m: tuple[float, float] = CUBE_X,
@@ -150,7 +152,6 @@ class HybridCubeVision:
         self.mode = mode
         self.color_name = color_name
         self.hsv_ranges = list(hsv_ranges) if hsv_ranges is not None else list(HSV_COLOR_PRESETS[color_name])
-        self.roi_pad_px = int(roi_pad_px)
         self.multiframe_n = int(multiframe_n)
         self.fallback_to_hsv = bool(fallback_to_hsv)
         self.workspace_x_m = (float(workspace_x_m[0]), float(workspace_x_m[1]))
@@ -190,7 +191,7 @@ class HybridCubeVision:
         mask = build_hsv_mask(frame_bgr, self.hsv_ranges)
         if roi_mask is not None:
             mask = cv2.bitwise_and(mask, roi_mask)
-        # Gate 6 validated: MORPH_OPEN(3x3 ellipse) + largest contour removes noisy speckles
+        # Remove isolated pixels before fitting the contour.
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._morph_kernel)
 
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -235,26 +236,30 @@ class HybridCubeVision:
         yolo_detected: bool = False,
         yolo_conf: float = 0.0,
     ) -> VisionDetection:
-        """Detect cube (x, y, yaw_mod_90) in a 640x480 BGR frame."""
+        """Fit a cube pose on a valid real-camera detection or a simulated frame."""
+        if self.mode != "sim_mock" and not yolo_detected:
+            return VisionDetection(detected=False, mode_used="yolo_not_detected")
         h, w = frame_bgr.shape[:2]
 
-        if self.mode == "hybrid" and yolo_detected and yolo_bbox is not None and len(yolo_bbox) == 4:
-            x1 = max(0, int(np.floor(float(yolo_bbox[0]))) - self.roi_pad_px)
-            y1 = max(0, int(np.floor(float(yolo_bbox[1]))) - self.roi_pad_px)
-            x2 = min(w, int(np.ceil(float(yolo_bbox[2]))) + self.roi_pad_px)
-            y2 = min(h, int(np.ceil(float(yolo_bbox[3]))) + self.roi_pad_px)
-            if x2 > x1 + 4 and y2 > y1 + 4:
+        if self.mode == "hybrid" and yolo_bbox is not None and len(yolo_bbox) == 4 and np.isfinite(yolo_bbox).all():
+            x1 = max(0, int(np.floor(yolo_bbox[0])))
+            y1 = max(0, int(np.floor(yolo_bbox[1])))
+            x2 = min(w, int(np.ceil(yolo_bbox[2])))
+            y2 = min(h, int(np.ceil(yolo_bbox[3])))
+            if x2 > x1 and y2 > y1:
                 roi_mask = np.zeros((h, w), dtype=np.uint8)
                 roi_mask[y1:y2, x1:x2] = 255
                 det = self._segment_and_fit(
                     frame_bgr,
                     roi_mask,
                     mode_label="hybrid",
-                    confidence=yolo_conf if yolo_conf > 0 else 1.0,
+                    confidence=yolo_conf,
                     roi_bbox=(x1, y1, x2, y2),
                 )
                 if det.detected or not self.fallback_to_hsv:
                     return det
+        if self.mode == "hybrid" and not self.fallback_to_hsv:
+            return VisionDetection(detected=False, mode_used="hybrid")
 
         # hsv_only / sim_mock / hybrid fallback
         ws_mask = self._get_workspace_mask((h, w))
@@ -327,7 +332,7 @@ class HybridCubeVision:
         mx = TARGET_HALF - np.abs(pts[:, 0] - TARGET_XY[0])
         my = TARGET_HALF - np.abs(pts[:, 1] - TARGET_XY[1])
         margin_mm = float(min(np.min(mx), np.min(my)) * 1000.0)
-        return bool(margin_mm >= 0.0), margin_mm, det
+        return target_contains_bottom(margin_mm), margin_mm, det
 
     def draw_debug_overlay(
         self,

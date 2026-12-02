@@ -477,7 +477,7 @@ class _LockstepEnvBackend:
         return np.zeros((480, 640, 3), dtype=np.uint8)
 
     def get_yolo_detection(self):
-        return False, None, 0.0
+        return self.env.cube_observation.all_visible, None, 0.0
 
     def publish_debug_image(self, _frame: np.ndarray) -> None:
         pass

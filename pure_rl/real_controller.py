@@ -29,7 +29,7 @@ from .env import (
 )
 from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_workspace, within_time
 from .kinematics import CUBE_HALF
-from .latency import JOINT_STATE_PERIOD_S, VISION_PERIOD_S
+from .latency import JOINT_STATE_PERIOD_S
 from .observation import ACTOR_OBS_SIZE
 from .action import DRIVER_CONTROL_HZ, DRIVER_MAX_VEL_RAD_S, ActionInterface, driver_rate_limit
 from .vision import cube_top_visible
@@ -42,7 +42,6 @@ from real_deploy.homography_calib import (  # noqa: E402
 )
 from real_deploy.hybrid_vision import (  # noqa: E402
     HybridCubeVision,
-    MultiFramePoseFilter,
     MuJoCoStretchedTopCam,
     VisionDetection,
 )
@@ -86,7 +85,6 @@ class PureRLControllerConfig:
     max_time_s: float = EPISODE_TIME_LIMIT_S
     color: Optional[str] = None
     override_max_vel_rad_s: Optional[tuple[float, ...]] = None
-    multiframe_n: int = 5
     comm_timeout_s: float = 0.5
     dry_run: bool = False
     move_to_ready_first: bool = True
@@ -285,7 +283,7 @@ class PureRLLoopbackBackend:
         return cube_top_visible(self.model, self._vision_data)[0]
 
     def get_yolo_detection(self) -> tuple[bool, Optional[list[float]], float]:
-        return False, None, 0.0
+        return self.cube_visibility(), None, 0.0
 
     def publish_debug_image(self, frame_bgr: np.ndarray) -> None:
         self.last_debug_image = frame_bgr
@@ -386,6 +384,7 @@ class PureRLRealController:
         self._ref_env = PureRLPickPlace20HzEnv(config_path=config_path, eval_mode=True)
         self.environment_version = self._ref_env.environment_version
         self.ik = self._ref_env.action_interface
+        self._model_qpos = self._ref_env.model.qpos0.copy()
         self.obs_builder = self._ref_env._obs_builder
         self.q_ready = self._ref_env.q_ready.copy()
         self._lo = self.ik.ranges[:, 0].copy()
@@ -449,25 +448,9 @@ class PureRLRealController:
         if frame is None:
             return VisionDetection(detected=False, mode_used="no_frame")
         ydet, bbox, yconf = backend.get_yolo_detection()
-        if self._is_sim(backend):
-            if hasattr(backend, "cube_visibility") and not backend.cube_visibility():
-                return VisionDetection(detected=False, mode_used="occluded")
-        elif not ydet:
+        if not ydet:
             return VisionDetection(detected=False, mode_used="yolo_not_detected")
         return self.vision.detect(frame, yolo_bbox=bbox, yolo_detected=ydet, yolo_conf=yconf)
-
-    def _init_observation(self, backend: Any, q_hold: np.ndarray, *, is_dry: bool) -> VisionDetection:
-        """5-frame median at the unoccluded ready pose (holding the command between frames)."""
-        n = max(1, int(self.config.multiframe_n))
-        flt = MultiFramePoseFilter(window_size=n)
-        t_start = time.monotonic()
-        for i in range(n):
-            backend.check_watchdog()
-            frame = backend.get_camera_frame()
-            flt.push(self._detect(backend, frame))
-            if i + 1 < n and not self._is_sim(backend):
-                self._publish(backend, q_hold, deadline=t_start + (i + 1) * VISION_PERIOD_S, is_dry=is_dry)
-        return flt.aggregate()
 
     # ------------------------------------------------------------------ episode
     def run_episode(self, backend: Any, *, dry_run: Optional[bool] = None) -> PureRLEpisodeResult:
@@ -511,11 +494,7 @@ class PureRLRealController:
                 far_from_ready = False
             q_target = q_init.copy() if far_from_ready and is_dry else self.q_ready.copy()
 
-            # ---- initial observation ----
             self.vision.reset_observation()
-            init_det = self._init_observation(backend, q_target, is_dry=is_dry)
-            init_area = float(init_det.contour_area_px)
-            observation = self.vision.update_observation(init_det)
             if hasattr(backend, "reset_clock"):
                 backend.reset_clock()
                 judge = getattr(backend, "judge", judge)
@@ -543,9 +522,9 @@ class PureRLRealController:
 
                 frame = backend.get_camera_frame()
                 det = self._detect(backend, frame)
-                if t:
-                    observation = self.vision.update_observation(det)
-                lat_xy, lat_yaw, all_visible = observation
+                if t == 0:
+                    init_area = det.contour_area_px
+                lat_xy, lat_yaw, all_visible = self.vision.update_observation(det)
 
                 if not is_sim and frame is not None:
                     if all_visible:
@@ -575,9 +554,9 @@ class PureRLRealController:
                 snap_t = self.obs_builder.make_snap(q_obs, prev_action)
                 hist = [snap_t, hist[0]]
 
-                qpos = self._ref_env.data.qpos
-                qpos[self.ik.qadr] = q_meas
-                res = self.ik.compute_target(qpos, a, q_meas, tcp_meas, q_target)
+                # Rebuild robot geometry from measured joints for IK and obstacle queries.
+                self._model_qpos[self.ik.qadr] = q_meas
+                res = self.ik.compute_target(self._model_qpos, a, q_meas, tcp_meas, q_target)
                 q_target = res.q_target
                 self._check_target(q_target)
                 collision_rejected_steps += int(res.collision_rejected)
@@ -703,6 +682,7 @@ def run_real(args: argparse.Namespace) -> int:
 
     cfg_path = Path(args.config)
     cfg_raw = (yaml.safe_load(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}) or {}
+    control = cfg_raw.get("control") or {}
     override = tuple(float(v) for v in args.max_vel) if args.max_vel else None
     if override is None:
         prof = ((cfg_raw.get("driver") or {}).get("profiles") or {}).get(args.driver) or {}
@@ -711,6 +691,8 @@ def run_real(args: argparse.Namespace) -> int:
     try:
         cfg = PureRLControllerConfig(
             driver_mode=args.driver,
+            policy_hz=float(control.get("policy_hz", CONTROL_HZ)),
+            publish_hz=float(control.get("publish_hz", DRIVER_CONTROL_HZ)),
             color=args.color or None,
             override_max_vel_rad_s=override,
             comm_timeout_s=float((cfg_raw.get("safety") or {}).get("comm_timeout_s", 0.5)),
@@ -721,14 +703,13 @@ def run_real(args: argparse.Namespace) -> int:
         return 2
     vcfg = cfg_raw.get("vision", {}) or {}
     color, hsv = _load_hsv(cfg_raw, args.color or None)
-    homography = HomographyCalibrator.load_yaml(args.homography)
+    homography_path = args.homography or vcfg.get("homography_path", DEFAULT_HOMOGRAPHY_YAML)
+    homography = HomographyCalibrator.load_yaml(PROJECT_ROOT / homography_path)
     vision = HybridCubeVision(
         homography=homography,
         mode=str(args.vision_mode or vcfg.get("mode", "hybrid")),
         color_name=color,
         hsv_ranges=hsv,
-        roi_pad_px=int(vcfg.get("roi_pad_px", 14)),
-        multiframe_n=int(vcfg.get("multiframe_n", 5)),
         fallback_to_hsv=bool(vcfg.get("fallback_to_hsv", True)),
     )
     ctrl = PureRLRealController(
@@ -787,7 +768,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-episodes", type=int, default=1)
     p.add_argument("--max-vel", type=float, nargs=6, default=None, help="override driver max_vel_rad_s (6 values)")
     p.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_YAML))
-    p.add_argument("--homography", type=str, default=str(DEFAULT_HOMOGRAPHY_YAML))
+    p.add_argument("--homography", type=Path, default=None, help="Override the configured camera homography")
     p.add_argument("--vision-mode", choices=("", "hybrid", "hsv_only"), default="")
     return p
 

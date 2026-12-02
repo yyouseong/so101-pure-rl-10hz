@@ -1,4 +1,4 @@
-# SO-101 20 Hz pure-RL real deployment settings (design doc §6, pure_rl/real_controller.py)
+# SO-101 20 Hz pure-RL real deployment settings (redesign plan B1, B3 and B6)
 # Policy: standard SB3 SAC("MlpPolicy") actor observations (outputs/<run>/policy_best.zip)
 
 driver:
@@ -7,15 +7,17 @@ driver:
     arm_driver:
       max_vel_rad_s: [1.0, 1.0, 1.0, 1.5, 2.0, 2.0]
 
+control:
+  policy_hz: 20                 # Week 11, 25 MuJoCo substeps × 2 ms = 50 ms
+  publish_hz: 100               # Week 6 arm_driver control cadence
+
 safety:
   comm_timeout_s: 0.5            # /joint_states 워치독 (s)
 
 vision:
-  mode: "hybrid"                 # hybrid (YOLO ROI + HSV) | hsv_only
-  fallback_to_hsv: true
+  mode: "hybrid"                 # Both hybrid and hsv_only require Week 7 YOLO detected=true
+  fallback_to_hsv: true         # Use the workspace contour when a detected cube has no usable YOLO ROI
   top_cam_topic: "/top_cam"
   yolo_class_name: "cube1"       # Week 7 /vision/<class>/{detected,bbox,confidence}
   homography_path: "real_deploy/config/homography.yaml"
   color: "green"                 # 당일 조 배정 색상: green | blue | red | yellow | orange (--color로 덮어쓰기)
-  roi_pad_px: 14
-  multiframe_n: 5

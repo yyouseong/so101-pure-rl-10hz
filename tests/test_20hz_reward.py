@@ -8,18 +8,20 @@ from pure_rl.action import ACTION_SCALE_XYZ_M, DRIVER_MAX_VEL_RAD_S, MAX_JOINT_D
 from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv
 from pure_rl.judge import PickPlaceJudge, StepFacts
 from pure_rl.kinematics import CUBE_HALF, SURFACE_Z, TARGET_XY
+from pure_rl.real_controller import PureRLLoopbackBackend, PureRLRealController
 from pure_rl.reward import (
     DISTANCE_WEIGHT, FAILURE_PENALTY, INNER_WIDTH, SUCCESS_BONUS,
     GraspOutcomePenalties, PickPlacePotential, Potential, compute_step_reward,
 )
 from pure_rl.timing import DT, HOLD_STEPS_REQUIRED
 
+SCRIPTED_SEED = 955  # Nearly axis-aligned cube near X = 0.28 m, found by simulator search.
 
-def _scripted_episode(outcome: str):
+
+def _scripted_episode(outcome: str, actions: list[np.ndarray] | None = None):
     env = PureRLPickPlace20HzEnv(dr_config=DRConfig.clean(), obs_mode="privileged")
     try:
-        # Simulator search found this seed gives a nearly axis-aligned cube near X = 0.28 m.
-        env.reset(seed=955)
+        env.reset(seed=SCRIPTED_SEED)
         arm = env.action_interface
         scratch = mujoco.MjData(env.model)
         results = []
@@ -39,6 +41,8 @@ def _scripted_episode(outcome: str):
                 delta = np.clip(goal - q, -rate, rate)
                 xyz = arm.eef_for_joints(q + delta) - arm.eef_for_joints(q)
                 action = np.r_[xyz / ACTION_SCALE_XYZ_M, delta[3:] / MAX_JOINT_DELTA_RAD]
+                if actions is not None:
+                    actions.append(action)
                 cube_before = env._cube_pos()
                 _, reward, terminated, truncated, info = env.step(action)
                 terms = info["reward_terms"]
@@ -115,8 +119,14 @@ def _scripted_episode(outcome: str):
         env.close()
 
 
-def test_scripted_trajectory_potential_and_return() -> None:
-    success = _scripted_episode("success")
+@pytest.fixture(scope="module")
+def successful_trajectory():
+    actions = []
+    return _scripted_episode("success", actions), actions
+
+
+def test_scripted_trajectory_potential_and_return(successful_trajectory) -> None:
+    success, _ = successful_trajectory
     assert success[-1][1]["reward_terms"]["success"] == SUCCESS_BONUS
     assert success[-1][1]["hold_steps"] == HOLD_STEPS_REQUIRED
     assert success[-1][1]["is_success"]
@@ -154,6 +164,30 @@ def test_scripted_trajectory_potential_and_return() -> None:
     reward, terms = compute_step_reward(1.0, 2.0, gamma=gamma, success=False, failed=True)
     assert terms["failure"] == -FAILURE_PENALTY
     assert reward == pytest.approx(DISTANCE_WEIGHT * (gamma * 2 - 1) - FAILURE_PENALTY)
+
+
+def test_latency_loopback_replays_successful_physics_trajectory(successful_trajectory) -> None:
+    steps, actions = successful_trajectory
+    actions_remaining = iter(actions)
+
+    class ReplayPolicy:
+        def predict(self, observation, deterministic=True):
+            return next(actions_remaining), None
+
+    backend = PureRLLoopbackBackend(dr_config=DRConfig.latency())
+    ctrl = PureRLRealController(vision=backend.vision, policy_model=ReplayPolicy())
+    try:
+        backend.reset(SCRIPTED_SEED)
+        result = ctrl.run_episode(backend)
+        assert result.success, result.sim_metrics
+        assert result.n_steps == len(steps)
+        assert result.hold_steps == HOLD_STEPS_REQUIRED
+        assert result.elapsed_time_s == pytest.approx(result.n_steps * DT)
+        assert not result.sim_metrics["abnormal_collision"]
+        assert result.sim_metrics["vision_latency_s"] > 0
+    finally:
+        ctrl.close()
+        backend.close()
 
 
 def test_placement_while_still_touching_stays_in_release_stage() -> None:
