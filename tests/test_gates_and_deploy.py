@@ -325,10 +325,12 @@ def dummy_policy(tmp_path: Path) -> Path:
 @pytest.mark.parametrize(
     "argv",
     [
+        ["--official-seeds"],
+        ["--official-seeds", "--record-mp4", "final.mp4", "--episodes", "3"],
         ["--gates", "5"],
         ["--gates", "2,5"],
-        ["--official-seeds", "--gates", "0,5"],
-        ["--official-seeds", "--gates", "2"],
+        ["--official-seeds", "--record-mp4", "final.mp4", "--gates", "0,5"],
+        ["--official-seeds", "--record-mp4", "final.mp4", "--gates", "2"],
         ["--gates", "6"],
     ],
 )

@@ -23,7 +23,4 @@ training:
   validation_interval: 100000  # Redesign plan E4, DEV validation cadence
 
 evaluation:
-  dev_seeds: [100, 130]
-  official_seeds: [0, 10]
-  default_mode: clean
-  eval_workers: 30            # standalone eval / Gate 0,2,3 workers (EGL loopback stays sequential)
+  eval_workers: 30  # Standalone evaluation worker limit

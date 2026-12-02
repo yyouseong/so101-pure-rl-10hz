@@ -84,7 +84,7 @@ case "${1:-}" in
     ;;
   gates)
     shift
-    exec "$PY" -m pure_rl.evaluate --gates 0,1,2,3,4 "$@"
+    exec "$PY" -m pure_rl.evaluate --gates 0,1,2,4 "$@"
     ;;
   *)
     printf 'Usage: %s {teacher|distill|gates} [options]\n' "$0" >&2

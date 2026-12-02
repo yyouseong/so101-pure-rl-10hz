@@ -23,15 +23,13 @@ import numpy as np
 
 from . import PROJECT_ROOT
 from .judge import target_contains_bottom
-from .timing import DT
-from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
+from .action import ACTION_DIM
+from .timing import DT, MAX_STEPS
+from .env import DRConfig, OFFICIAL_SEED_RANGE, PureRLPickPlace20HzEnv, load_config
 from .observation import OBS_MODES, expected_version_for_obs_mode
 
 DEV_SEEDS: list[int] = list(range(100, 130))  # Redesign plan E4, DEV seeds 100–129
-OFFICIAL_SEEDS: list[int] = list(range(0, 10))
-GATE3_SEEDS: list[int] = [100, 103, 106, 109, 112, 115, 118, 121, 124]
-
-# Gate 3 descent-perturbation trigger (mirrors env EMPTY_GRIP_* constants).
+OFFICIAL_SEEDS: list[int] = list(range(*OFFICIAL_SEED_RANGE))  # TERM_PROJECT.pdf submission video
 
 
 def _square_yaw_dev_deg(yaw_deg: float) -> float:
@@ -129,7 +127,7 @@ def load_policy_cpu(
 # ============================================================================ episode core
 def _select_action(model: Any, obs: np.ndarray) -> np.ndarray:
     if model is None:
-        return np.zeros(6, dtype=np.float32)
+        return np.zeros(ACTION_DIM, dtype=np.float32)
     if callable(model) and not hasattr(model, "predict"):
         return np.asarray(model(obs), dtype=np.float32)
     action, _ = model.predict(obs, deterministic=True)
@@ -161,7 +159,7 @@ def _run_episode(
     inj_rng = np.random.default_rng([int(seed), 303])
     terminated = truncated = False
     steps = 0
-    while not (terminated or truncated):
+    while steps < MAX_STEPS and not (terminated or truncated):
         action = _select_action(model, obs)
         if prev_a is not None:
             sq_diffs.append(float(np.sum((action - prev_a) ** 2)))
@@ -184,7 +182,7 @@ def _run_episode(
                 injected = environment.inject_cube_displacement(float(cube_displacement_m), rng=inj_rng)
 
     n_d = len(sq_diffs)
-    rms_da = math.sqrt(sum(sq_diffs) / (6 * n_d)) if n_d > 0 else 0.0
+    rms_da = math.sqrt(sum(sq_diffs) / (ACTION_DIM * n_d)) if n_d > 0 else 0.0
     col = bool(
         info.get("episode_collision", False)
         or info.get("episode_robot_floor", False)
@@ -446,6 +444,8 @@ def evaluate_policy_on_seeds(
     """
     environment.set_dr_config(dr_config)
     seeds = [int(s) for s in seeds]
+    if not seeds:
+        raise ValueError("Evaluation requires at least one seed")
     is_custom_callable = model is not None and callable(model) and not hasattr(model, "predict")
     sequential = (
         step_callback is not None
@@ -521,11 +521,13 @@ def print_summary(summaries: Dict[str, Dict[str, Any]]) -> None:
         ("mean_yaw_dev_deg", lambda v: f"yaw={v:4.1f}°"),
         ("mean_max_stage", lambda v: f"stage={v:.2f}"),
         ("lift_rate", lambda v: f"lift={100.0 * v:4.1f}%"),
+        ("mean_grasp_depth_m", lambda v: f"grasp_depth={1000.0 * v:.2f}mm"),
+        ("mean_release_displacement_m", lambda v: f"release_displacement={1000.0 * v:.2f}mm"),
         ("mean_rms_da", lambda v: f"rms_da={v:.3f}"),
     )
     for mode, s in summaries.items():
         parts = [f"success={100.0 * s['success_rate']:5.1f}% ({s['successes']}/{s['episodes']})"]
-        parts += [f(s[k]) for k, f in fmt if k in s]
+        parts += [f(s[k]) for k, f in fmt if s.get(k) is not None]
         print(f"{mode:14s}: " + ", ".join(parts))
 
 
@@ -626,7 +628,7 @@ def main() -> int:
     parser.add_argument("--model", choices=("best", "final", "converged"), default="best")
     parser.add_argument("--mode", choices=("clean", "latency", "all"), default="all")
     parser.add_argument("--episodes", type=int, default=None, help="First N seeds of DEV_SEEDS")
-    parser.add_argument("--official-seeds", action="store_true", help="Unlock sealed Seed 0..9 (final eval only)")
+    parser.add_argument("--official-seeds", action="store_true", help="Use seeds 0–9 for the final --record-mp4 video")
     parser.add_argument("--gates", default=None, help="Comma-separated gates to run, e.g. 0,1,2,3,4 (5 needs --official-seeds)")
     parser.add_argument("--record-mp4", default=None, help="Record evaluated episodes to this MP4 (1.0x, HUD)")
     parser.add_argument(
@@ -651,6 +653,10 @@ def main() -> int:
         )
     if args.eval_workers is not None and args.eval_workers <= 0:
         parser.error("--eval-workers must be positive")
+    if args.episodes is not None and not 1 <= args.episodes <= len(DEV_SEEDS):
+        parser.error(f"--episodes must be between 1 and {len(DEV_SEEDS)}")
+    if args.official_seeds and (not args.record_mp4 or args.episodes is not None):
+        parser.error("--official-seeds requires --record-mp4 and always records all ten episodes")
 
     gate_set: set[int] = set()
     if args.gates:
@@ -670,14 +676,7 @@ def main() -> int:
     policy_path = resolve_policy_path(args.run, args.policy, args.model)
     run_directory = policy_path.parent if args.policy else resolve_run_directory(args.run)
 
-    if args.official_seeds:
-        seeds = list(OFFICIAL_SEEDS)
-    else:
-        lo, hi = cfg["evaluation"]["dev_seeds"]
-        seeds = list(range(int(lo), int(hi)))
-        if args.episodes is not None:
-            seeds = seeds[: int(args.episodes)]
-        assert all(s >= 100 for s in seeds), "Official Seed 0..9 require --official-seeds"
+    seeds = OFFICIAL_SEEDS if args.official_seeds else DEV_SEEDS[:args.episodes]
 
     env_kwargs: Dict[str, Any] = {"eval_mode": True, "allow_official_seeds": bool(args.official_seeds)}
     if args.obs_mode != "actor":

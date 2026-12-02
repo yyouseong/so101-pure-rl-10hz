@@ -1,4 +1,4 @@
-"""Acceptance gates 0..5 (docs/archive/pure_rl_10hz_design.md §7.2) with explicit PASS / FAIL judgement.
+"""Development gates, the cube-displacement diagnostic, and final video judgement.
 
 Every gate returns a ``GateResult`` holding the measured values next to their thresholds so the
 report shows *why* a gate passed or failed. ``passed=None`` marks a criterion that could not be
@@ -74,7 +74,7 @@ def _rate(k: int, n: int) -> str:
 
 
 def _need(n: int, frac: float) -> int:
-    """Minimum count satisfying ``k / n >= frac`` (e.g. 29/30 for 96.7 %)."""
+    """Minimum success count satisfying the required fraction."""
     return int(np.ceil(frac * n - 1e-9))
 
 
@@ -225,7 +225,7 @@ def gate2_performance(
         n = int(s["episodes"])
         k = int(s["successes"])
         need = _need(n, PASS_FRAC)
-        g.add(f"{mode} success", _rate(k, n), f">= {need}/{n} (80%)", k >= need)
+        g.add(f"{mode} success", _rate(k, n), f">= {need}/{n} ({PASS_FRAC:.0%})", k >= need)
         g.add(f"{mode} collision", f"{100.0 * s['collision_rate']:.1f}%", "0%", s["collision_rate"] == 0.0)
     return g, summaries, rows
 
@@ -305,7 +305,7 @@ def gate4_loopback(
     collisions = sum(r["collision"] for r in rows)
     rms = [r["rms_da"] for r in rows]
     need = _need(n, PASS_FRAC)
-    g.add("loopback success", _rate(successes, n), f">= {need}/{n} (80%)", successes >= need)
+    g.add("loopback success", _rate(successes, n), f">= {need}/{n} ({PASS_FRAC:.0%})", successes >= need)
     g.add("loopback collision", _rate(collisions, n), "0%", collisions == 0)
     summary = {
         "mode": mode,
@@ -330,7 +330,7 @@ def gate5_official(summary: dict[str, Any], rows: Sequence[dict[str, Any]]) -> G
     k_rule = sum(bool(r["is_success_rule"]) for r in rows)
     over_time = sum(1 for r in rows if r["is_success"] and not within_time(r["elapsed_time_s"]))
     col = sum(1 for r in rows if r["collision"])
-    g.add("success (is_success)", _rate(k, n), ">= 8/10 (target 10/10)", k >= _need(n, PASS_FRAC))
+    g.add("success (is_success)", _rate(k, n), f">= {_need(n, PASS_FRAC)}/{n}", k >= _need(n, PASS_FRAC))
     g.add("success (is_success_rule)", _rate(k_rule, n), "reported", True)
     g.add("all within 30 s", f"{over_time} over", "0", over_time == 0)
     g.add("collision", _rate(col, n), "0/10", col == 0)
