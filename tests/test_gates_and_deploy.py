@@ -122,7 +122,6 @@ def test_loopback_controller_short_episode() -> None:
         spawn = backend.reset(100)
         res = ctrl.run_episode(backend)
         assert res.init_contour_area_px > 0.0, "cube must be detected by the stretched top camera"
-        assert 110.0 <= res.effective_min_area_px <= 200.0
         assert res.n_steps == round(1.0 / DT) and not res.success
         assert res.sim_metrics["spawn"][:2] == pytest.approx(spawn[:2])
         assert res.rms_da == 0.0
@@ -460,20 +459,19 @@ class _EnvLatchVision:
 
     def __init__(self, environment: PureRLPickPlace20HzEnv) -> None:
         self.env = environment
-        self.latch = SimpleNamespace(min_area_px=0.0)
 
-    def reset_latch(self) -> None:
+    def reset_observation(self) -> None:
         pass
 
     def _det(self) -> VisionDetection:
         xy = self.env._latched_xy
-        return VisionDetection(detected=True, x_m=float(xy[0]), y_m=float(xy[1]), contour_area_px=400.0)
+        return VisionDetection(detected=True, x_m=float(xy[0]), y_m=float(xy[1]), yaw_mod_90_rad=self.env._latched_yaw, contour_area_px=400.0)
 
     def detect(self, _frame: np.ndarray, **_kw: Any) -> VisionDetection:
         return self._det()
 
-    def update_latch(self, _det: VisionDetection, _tcp_xy: np.ndarray, *, force: bool = False):
-        return self.env._latched_xy.copy(), float(self.env._latched_yaw), bool(self.env._is_latched)
+    def update_observation(self, _det: VisionDetection):
+        return self.env._latched_xy.copy(), float(self.env._latched_yaw), self.env.all_visible
 
     def check_cube_in_target(self, _frame: np.ndarray, *, det: VisionDetection | None = None, **_kw: Any):
         return False, -99.0, det if det is not None else self._det()

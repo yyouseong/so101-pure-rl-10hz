@@ -24,6 +24,7 @@ from gymnasium import spaces
 
 from . import DEFAULT_CONFIG_PATH, PROJECT_ROOT
 from .action import ACTION_DIM, DRIVER_CONTROL_HZ, FRAME_SKIP, JOINT_NAMES, READY_QPOS, ActionInterface, driver_rate_limit
+from .vision import cube_top_visible
 from .timing import CONTROL_HZ, DT, EPISODE_TIME_LIMIT_S, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .kinematics import (
     CUBE_CENTER_Z,
@@ -60,11 +61,6 @@ RELEASE_GRIP_RAD = 0.25
 RELEASE_DIST_M = 0.035
 RETREAT_DXY_M = 0.090
 MONITOR_CHECK_SUBSTEPS = (FRAME_SKIP,)
-
-# Vision latching (§3.3 ③)
-UNLATCH_DXY_M = 0.090
-READY_UNLATCH_X_MAX = 0.235
-READY_UNLATCH_Z_MIN = 0.120
 
 # Empty-grip perturbation (Phase C DR / Gate 3)
 EMPTY_GRIP_Z_MAX = SURFACE_Z + 0.055
@@ -458,7 +454,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
         # Vision latch
         self._latched_xy = np.array([0.30, 0.0], dtype=np.float64)
         self._latched_yaw = 0.0
-        self._is_latched = False
+        self.all_visible = False
+        self.n_visible = 0
         # Observation history
         self._prev_action = np.zeros(ACTION_DIM, dtype=np.float64)
         self._q_obs_last = self.q_ready.copy()
@@ -482,22 +479,14 @@ class PureRLPickPlace20HzEnv(gym.Env):
     def _cube_pos(self) -> np.ndarray:
         return self.data.xpos[self.mon.cube_bid].copy()
 
-    def _update_vision(self, *, force: bool = False) -> None:
-        tcp_meas = self.action_interface.eef_for_joints(self.get_q_meas())
-        gt_xy = self.data.xpos[self.mon.cube_bid][:2].copy()
-        d_xy = float(np.linalg.norm(tcp_meas[:2] - gt_xy))
-        in_ready = bool(tcp_meas[0] <= READY_UNLATCH_X_MAX and tcp_meas[2] >= READY_UNLATCH_Z_MIN)
-        if force or d_xy >= UNLATCH_DXY_M or in_ready:
-            cfg = self.dr_config
-            if cfg.enabled and cfg.xy_jitter_std_m > 0.0:
-                jitter = self._dr_rng.normal(0.0, cfg.xy_jitter_std_m, size=2)
-            else:
-                jitter = np.zeros(2, dtype=np.float64)
-            self._latched_xy = gt_xy + self._xy_bias + jitter
+    def _update_vision(self) -> None:
+        self.all_visible, self.n_visible = cube_top_visible(self.model, self.data)
+        if self.all_visible:
+            self._latched_xy = self._cube_pos()[:2] + self._xy_bias
+            if self.dr_config.enabled and self.dr_config.xy_jitter_std_m > 0:
+                self._latched_xy += self._dr_rng.normal(0, self.dr_config.xy_jitter_std_m, size=2)
             self._latched_yaw = float(self.mon.cube_yaw(self.data) + self._yaw_bias)
-            self._is_latched = False
-        else:
-            self._is_latched = True
+        self._is_latched = not self.all_visible
 
     def _sample_dr(self) -> None:
         cfg = self.dr_config
@@ -621,7 +610,9 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._min_monitor_clear_mm = float(self.mon.min_monitor_clearance_mm(self.data))
 
         # Vision initialization: the cube is fully visible from the ready pose.
-        self._update_vision(force=True)
+        self._update_vision()
+        if not self.all_visible:
+            raise RuntimeError("Cube top must be visible at the ready pose")
 
         c = self.mon.contacts(self.data)
         both_jaws = bool(c["fixed"] and c["moving"])
@@ -662,6 +653,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "phi": float(self._phi_prev),
             "stage_idx": int(self._stage_idx),
             "max_stage_reached": int(self._max_stage_reached),
+            "all_visible": self.all_visible,
+            "n_visible": self.n_visible,
             "is_latched": bool(self._is_latched),
             "latched_xy": self._latched_xy.copy(),
             "latched_yaw": float(self._latched_yaw),
@@ -933,6 +926,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             or cube[2] < SURFACE_Z - 0.01
         )
 
+        mujoco.mj_kinematics(self.model, self.data)
         self._update_vision()
         q_meas = self.get_q_meas()
         q_obs = self._observed_q(q_meas, both_jaws)
@@ -1017,6 +1011,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "step_min_monitor_clear_mm": float(step_min_clr),
             "ik_rejected": res.ik_rejected,
             "collision_rejected": res.collision_rejected,
+            "all_visible": self.all_visible,
+            "n_visible": self.n_visible,
             "is_latched": bool(self._is_latched),
             "latched_xy": self._latched_xy.copy(),
             "latched_yaw": float(self._latched_yaw),

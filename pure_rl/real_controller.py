@@ -8,16 +8,15 @@ Inference is the Week 11 standard pair only::
 
 Loop (deadline-locked 20 Hz, max 30 s):
 
-  [ready] -> 5-frame median init observation + adaptive area threshold
-             ``effective_min_area_px = clip(0.70 * init_det.contour_area_px, 110, 200)``
+  [ready] -> 5-frame median initial observation
     1. joint states + watchdog (0.5 s)
-    2. vision: ``vision.update_latch(det, tcp_meas[:2], force=(in_ready and area_ok))``
+    2. vision: retain the last visible cube pose
     3. 66D observation with the *same* ``ObservationBuilder`` as ``PureRLPickPlace20HzEnv``
     4. ``model.predict(obs_66d, deterministic=True)``
     5. shared ``ActionInterface``
     6. publish the joint target to the 100 Hz driver
     7. vision termination: released & retreated & cube in target & frame jump < 3 mm,
-       ``hold_steps >= 21`` (2.00 s) with 1-frame jitter pause, or 30 s timeout
+       ``hold_steps >= 40`` (2.00 s) with 1-frame jitter pause, or 30 s timeout
 
 There is deliberately NO scripted empty-grip retry: recovery is the policy's own reaction to the
 vision un-latching (``latch_flag = -1``) in its observation.
@@ -59,8 +58,6 @@ from .env import (
     MAX_STEPS,
     MONITOR_CHECK_SUBSTEPS,
     PUSH_RESET_BOTTOM_M,
-    READY_UNLATCH_X_MAX,
-    READY_UNLATCH_Z_MIN,
     RELEASE_DIST_M,
     RELEASE_GRIP_RAD,
     RETREAT_DXY_M,
@@ -70,6 +67,7 @@ from .env import (
 from .kinematics import SURFACE_Z, SceneMonitor
 from .observation import OBSERVATION_SIZE, WS_HI, WS_LO
 from .action import DRIVER_CONTROL_HZ, DRIVER_MAX_VEL_RAD_S, ActionInterface, driver_rate_limit
+from .vision import cube_top_visible
 from .timing import CONTROL_HZ, DT
 
 from real_deploy.homography_calib import (  # noqa: E402
@@ -93,8 +91,6 @@ DEFAULT_CONFIG_YAML = PROJECT_ROOT / "real_deploy" / "config" / "real_deploy.yam
 DEFAULT_HOMOGRAPHY_YAML = PROJECT_ROOT / "real_deploy" / "config" / "homography.yaml"
 
 HOLD_MAX_CENTER_JUMP_M = 0.003
-ADAPTIVE_AREA_SCALE = 0.70
-ADAPTIVE_AREA_CLIP_PX = (110.0, 200.0)
 
 
 # =============================================================================
@@ -418,6 +414,10 @@ class PureRLLoopbackBackend:
     def get_camera_frame(self) -> Optional[np.ndarray]:
         return self.sim_cam.render_bgr(self.data, apply_perturbation=True)
 
+    def cube_visibility(self) -> bool:
+        mujoco.mj_kinematics(self.model, self.data)
+        return cube_top_visible(self.model, self.data)[0]
+
     def get_yolo_detection(self) -> tuple[bool, Optional[list[float]], float]:
         return False, None, 0.0
 
@@ -499,7 +499,6 @@ class PureRLEpisodeResult:
     n_steps: int
     actions: np.ndarray
     hold_steps: int
-    effective_min_area_px: float
     init_contour_area_px: float
     collision_rejected_steps: int = 0
     ik_rejected_steps: int = 0
@@ -603,6 +602,11 @@ class PureRLRealController:
         if frame is None:
             return VisionDetection(detected=False, mode_used="no_frame")
         ydet, bbox, yconf = backend.get_yolo_detection()
+        if self._is_sim(backend):
+            if hasattr(backend, "cube_visibility") and not backend.cube_visibility():
+                return VisionDetection(detected=False, mode_used="occluded")
+        elif not ydet:
+            return VisionDetection(detected=False, mode_used="yolo_not_detected")
         return self.vision.detect(frame, yolo_bbox=bbox, yolo_detected=ydet, yolo_conf=yconf)
 
     def _init_observation(self, backend: Any, q_hold: np.ndarray, *, is_dry: bool) -> VisionDetection:
@@ -626,7 +630,6 @@ class PureRLRealController:
         actions: list[np.ndarray] = []
         step_log: list[dict[str, Any]] = []
         hold_steps = 0
-        eff_area = ADAPTIVE_AREA_CLIP_PX[1]
         init_area = 0.0
         collision_rejected_steps = 0
         ik_rejected_steps = 0
@@ -642,7 +645,6 @@ class PureRLRealController:
                 n_steps=t,
                 actions=np.asarray(actions, dtype=np.float32).reshape(-1, ACTION_DIM),
                 hold_steps=hold_steps,
-                effective_min_area_px=float(eff_area),
                 init_contour_area_px=float(init_area),
                 collision_rejected_steps=collision_rejected_steps,
                 ik_rejected_steps=ik_rejected_steps,
@@ -660,21 +662,13 @@ class PureRLRealController:
                 far_from_ready = False
             q_target = q_init.copy() if far_from_ready and is_dry else self.q_ready.copy()
 
-            # ---- init observation + adaptive area threshold ----
-            self.vision.reset_latch()
+            # ---- initial observation ----
+            self.vision.reset_observation()
             init_det = self._init_observation(backend, q_target, is_dry=is_dry)
             if not init_det.detected:
                 return _result(False, "initial_cube_not_detected", backend.get_time_s())
             init_area = float(init_det.contour_area_px)
-            eff_area = float(np.clip(ADAPTIVE_AREA_SCALE * init_area, *ADAPTIVE_AREA_CLIP_PX))
-            self.vision.latch.min_area_px = eff_area
-            q0 = np.asarray(backend.get_joint_positions(), dtype=np.float64)
-            # == env.reset() forced latch: obs_0 uses exactly this (5-frame median, is_latched=False)
-            init_latch = self.vision.update_latch(init_det, self.ik.eef_for_joints(q0)[:2], force=True)
-            self.log(
-                f"[Init] cube=({init_det.x_m * 1000:.1f}, {init_det.y_m * 1000:.1f}) mm "
-                f"area={init_area:.1f}px -> effective_min_area_px={eff_area:.1f}"
-            )
+            observation = self.vision.update_observation(init_det)
             if hasattr(backend, "reset_clock"):
                 backend.reset_clock()
 
@@ -698,17 +692,11 @@ class PureRLRealController:
                     snap0 = self.obs_builder.make_snap(q_meas, q_target[-1], prev_action)
                     hist = [snap0, snap0.copy()]
 
-                # ---- 2. vision latch update ----
                 frame = backend.get_camera_frame()
                 det = self._detect(backend, frame)
-                in_ready = bool(tcp_meas[0] <= READY_UNLATCH_X_MAX and tcp_meas[2] >= READY_UNLATCH_Z_MIN)
-                area_ok = bool(det.detected and det.contour_area_px >= eff_area)
-                if t == 0:
-                    lat_xy, lat_yaw, is_latched = init_latch
-                else:
-                    lat_xy, lat_yaw, is_latched = self.vision.update_latch(
-                        det, tcp_meas[:2], force=(in_ready and area_ok)
-                    )
+                if t:
+                    observation = self.vision.update_observation(det)
+                lat_xy, lat_yaw, all_visible = observation
 
                 # ---- 7. termination check (vision hold with 1-frame jitter tolerance) ----
                 ref_xy = np.array([det.x_m, det.y_m]) if det.detected else np.asarray(lat_xy, dtype=np.float64)
@@ -727,7 +715,7 @@ class PureRLRealController:
                         and prev_center is not None
                         and float(np.linalg.norm(center - prev_center)) < HOLD_MAX_CENTER_JUMP_M
                     )
-                    vision_ok = bool(in_tgt and tdet.contour_area_px >= eff_area and stable)
+                    vision_ok = bool(in_tgt and tdet.detected and stable)
                 elif det.detected:
                     center = np.array([det.x_m, det.y_m], dtype=np.float64)
                 if robot_released and vision_ok:
@@ -760,7 +748,7 @@ class PureRLRealController:
                     grip_cmd=q_target[-1],
                     latched_xy=np.asarray(lat_xy, dtype=np.float64),
                     latched_yaw=float(lat_yaw),
-                    is_latched=bool(is_latched),
+                    is_latched=not all_visible,
                     prev_action=prev_action,
                     elapsed_time_s=t * DT,
                     hist_t1=hist[0],
@@ -794,7 +782,7 @@ class PureRLRealController:
                     step_log.append({
                         "t": t,
                         "a": [round(float(x), 4) for x in a],
-                        "latched": bool(is_latched),
+                        "all_visible": all_visible,
                         "det_area_px": round(float(det.contour_area_px), 1),
                         "collision_rejected": res.collision_rejected,
                         "ik_rejected": res.ik_rejected,
@@ -878,8 +866,7 @@ def run_sim_loopback(args: argparse.Namespace) -> int:
             n_ok += int(res.success)
             print(
                 f"[SimLoopback] seed={s} spawn=({spawn[0] * 1000:.1f},{spawn[1] * 1000:.1f})mm "
-                f"success={res.success} reason={res.reason} steps={res.n_steps} rms_da={res.rms_da:.3f} "
-                f"eff_area={res.effective_min_area_px:.1f}px",
+                f"success={res.success} reason={res.reason} steps={res.n_steps} rms_da={res.rms_da:.3f}",
                 flush=True,
             )
     finally:
@@ -919,9 +906,6 @@ def run_real(args: argparse.Namespace) -> int:
         color_name=color,
         hsv_ranges=hsv,
         roi_pad_px=int(vcfg.get("roi_pad_px", 14)),
-        min_contour_area_px=float(vcfg.get("min_contour_area_px", 80.0)),
-        latch_min_dxy_m=float(vcfg.get("latch_min_dxy_m", 0.090)),
-        latch_min_area_px=float(vcfg.get("latch_min_area_px", 200.0)),
         multiframe_n=int(vcfg.get("multiframe_n", 5)),
         fallback_to_hsv=bool(vcfg.get("fallback_to_hsv", True)),
     )
@@ -953,7 +937,6 @@ def run_real(args: argparse.Namespace) -> int:
         res = ctrl.run_episode(backend, dry_run=cfg.dry_run)
         print(
             f"[Real] success={res.success} reason={res.reason} elapsed={res.elapsed_time_s:.2f}s "
-            f"steps={res.n_steps} hold={res.hold_steps} eff_area={res.effective_min_area_px:.1f}px "
             f"collision_rejected={res.collision_rejected_steps} ik_rejected={res.ik_rejected_steps} "
             f"overruns={res.deadline_overruns} margin={res.vision_margin_mm:+.1f}mm rms_da={res.rms_da:.3f}",
             flush=True,

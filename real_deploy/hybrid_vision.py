@@ -16,6 +16,7 @@ from typing import Any, Optional, Sequence
 import cv2
 import numpy as np
 
+from pure_rl.vision import CubeObservation
 from pure_rl.kinematics import CUBE_HALF, SPAWN_X, SPAWN_Y, TARGET_HALF, TARGET_XY, yaw_mod_90
 from .homography_calib import HSV_COLOR_PRESETS, HomographyCalibrator, build_hsv_mask
 
@@ -81,54 +82,6 @@ class MultiFramePoseFilter:
             confidence=float(np.median(confs)),
             roi_bbox=last.roi_bbox,
         )
-
-
-@dataclass
-class VisionLatchState:
-    """Phase 0 Probe 0-C occlusion-safe pose latching rule."""
-
-    latched_xy: np.ndarray
-    latched_yaw: float
-    is_latched: bool = False
-    min_dxy_m: float = 0.090
-    min_area_px: float = 200.0
-    last_area_px: float = 0.0
-    last_dxy_m: float = 999.0
-
-    @classmethod
-    def initial(cls, min_dxy_m: float = 0.090, min_area_px: float = 200.0) -> "VisionLatchState":
-        return cls(
-            latched_xy=np.array([0.30, 0.0], dtype=np.float64),
-            latched_yaw=0.0,
-            is_latched=False,
-            min_dxy_m=float(min_dxy_m),
-            min_area_px=float(min_area_px),
-        )
-
-    def update(
-        self,
-        det: VisionDetection,
-        tcp_xy: np.ndarray,
-        *,
-        force: bool = False,
-    ) -> tuple[np.ndarray, float, bool]:
-        """Update latched pose if unoccluded (or forced at ready), otherwise latch previous."""
-        tcp_2d = np.asarray(tcp_xy, dtype=np.float64).reshape(2)
-        ref_xy = np.array([det.x_m, det.y_m], dtype=np.float64) if det.detected else self.latched_xy
-        d_xy = float(np.linalg.norm(tcp_2d - ref_xy))
-        self.last_dxy_m = d_xy
-        self.last_area_px = float(det.contour_area_px)
-
-        can_update = det.detected and (
-            force or (d_xy >= self.min_dxy_m and det.contour_area_px >= self.min_area_px)
-        )
-        if can_update:
-            self.latched_xy = np.array([det.x_m, det.y_m], dtype=np.float64)
-            self.latched_yaw = float(det.yaw_mod_90_rad)
-            self.is_latched = False
-        else:
-            self.is_latched = True
-        return self.latched_xy.copy(), self.latched_yaw, self.is_latched
 
 
 class MuJoCoStretchedTopCam:
@@ -204,9 +157,6 @@ class HybridCubeVision:
         color_name: str = "green",
         hsv_ranges: Optional[Sequence[dict[str, Sequence[int]]]] = None,
         roi_pad_px: int = 14,
-        min_contour_area_px: float = 80.0,
-        latch_min_dxy_m: float = 0.090,
-        latch_min_area_px: float = 200.0,
         multiframe_n: int = 5,
         fallback_to_hsv: bool = True,
         workspace_x_m: tuple[float, float] = (0.22, 0.44),
@@ -222,7 +172,6 @@ class HybridCubeVision:
         self.color_name = color_name
         self.hsv_ranges = list(hsv_ranges) if hsv_ranges is not None else list(HSV_COLOR_PRESETS[color_name])
         self.roi_pad_px = int(roi_pad_px)
-        self.min_contour_area_px = float(min_contour_area_px)
         self.multiframe_n = int(multiframe_n)
         self.fallback_to_hsv = bool(fallback_to_hsv)
         self.workspace_x_m = (float(workspace_x_m[0]), float(workspace_x_m[1]))
@@ -232,17 +181,11 @@ class HybridCubeVision:
         self.sim_cam = sim_cam
 
         self._morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        self.latch = VisionLatchState.initial(
-            min_dxy_m=latch_min_dxy_m,
-            min_area_px=latch_min_area_px,
-        )
+        self.observation = CubeObservation()
         self._workspace_mask_cache: Optional[tuple[tuple[int, int], np.ndarray]] = None
 
-    def reset_latch(self) -> None:
-        self.latch = VisionLatchState.initial(
-            min_dxy_m=self.latch.min_dxy_m,
-            min_area_px=self.latch.min_area_px,
-        )
+    def reset_observation(self) -> None:
+        self.observation = CubeObservation()
 
     def _get_workspace_mask(self, shape_hw: tuple[int, int]) -> np.ndarray:
         if self._workspace_mask_cache is not None and self._workspace_mask_cache[0] == shape_hw:
@@ -280,8 +223,8 @@ class HybridCubeVision:
 
         largest = max(contours, key=cv2.contourArea)
         area = float(cv2.contourArea(largest))
-        area_thresh = self.min_contour_area_px if min_area_px is None else float(min_area_px)
-        if area < area_thresh or len(largest) < 4:
+        area_thresh = 0.0 if min_area_px is None else float(min_area_px)
+        if area <= area_thresh or len(largest) < 4:
             return VisionDetection(
                 detected=False, contour_area_px=area, mode_used=mode_label, roi_bbox=roi_bbox
             )
@@ -379,14 +322,9 @@ class HybridCubeVision:
             flt.push(det)
         return flt.aggregate()
 
-    def update_latch(
-        self,
-        det: VisionDetection,
-        tcp_xy: np.ndarray,
-        *,
-        force: bool = False,
-    ) -> tuple[np.ndarray, float, bool]:
-        return self.latch.update(det, tcp_xy, force=force)
+    def update_observation(self, det: VisionDetection) -> tuple[np.ndarray, float, bool]:
+        self.observation.update(det.detected, np.array([det.x_m, det.y_m]), det.yaw_mod_90_rad)
+        return self.observation.xy.copy(), self.observation.yaw, self.observation.all_visible
 
     def check_cube_in_spawn(
         self,
@@ -500,9 +438,9 @@ class HybridCubeVision:
 
         # Header HUD
         cv2.rectangle(vis, (0, 0), (vis.shape[1], 44), (15, 15, 15), -1)
-        lx, ly = float(self.latch.latched_xy[0]), float(self.latch.latched_xy[1])
-        lyaw = float(np.degrees(self.latch.latched_yaw))
-        latch_str = "LATCHED" if self.latch.is_latched else "LIVE"
+        lx, ly = float(self.observation.xy[0]), float(self.observation.xy[1])
+        lyaw = float(np.degrees(self.observation.yaw))
+        latch_str = "VISIBLE" if self.observation.all_visible else "OCCLUDED"
         line1 = f"Phase {phase} | {latch_str} | Cube=({lx*1000:.1f},{ly*1000:.1f})mm yaw={lyaw:+.1f}deg"
         cv2.putText(vis, line1, (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 180), 1, cv2.LINE_AA)
         area_s = f"area={det.contour_area_px:.0f}px mode={det.mode_used}" if det is not None else "no-det"
