@@ -2924,3 +2924,371 @@ def test_honest_teacher_76d_and_dagger_512_gate1(tmp_path: Path) -> None:
                 with pytest.raises(SystemExit) as exc:
                     evaluate_mod.main()
                 assert exc.value.code == 2, (mode, extra_args)
+
+
+# =============================================================================
+# Vision-Honest 91D masking (obs_mode="privileged", honest_privileged_xy=True)
+# =============================================================================
+def _perturb_cube_xy_yaw_vel(env: PureRLPickPlace10HzEnv, dxy=(0.015, -0.010), dyaw=0.3, vxy=(0.20, -0.15)) -> None:
+    """Teleport the cube in XY, rotate it about world Z and give it an XY velocity (Z untouched)."""
+    import mujoco
+
+    qa, da = env.mon.cube_qadr, env.mon.cube_dadr
+    env.data.qpos[qa : qa + 2] += np.asarray(dxy, dtype=np.float64)
+    q_old = env.data.qpos[qa + 3 : qa + 7].copy()
+    q_rot = np.array([np.cos(0.5 * dyaw), 0.0, 0.0, np.sin(0.5 * dyaw)], dtype=np.float64)
+    q_new = np.zeros(4, dtype=np.float64)
+    mujoco.mju_mulQuat(q_new, q_rot, q_old)
+    env.data.qpos[qa + 3 : qa + 7] = q_new
+    env.data.qvel[da : da + 2] = np.asarray(vxy, dtype=np.float64)
+    mujoco.mj_forward(env.model, env.data)
+
+
+def test_honest_privileged_xy_zero_gt_xy_leakage(tmp_path: Path) -> None:
+    import json
+
+    import yaml
+
+    import pure_rl.distill as distill_mod
+    from pure_rl.env import target_margin_mm_from_pose
+    from pure_rl.evaluate import EvalWorkerPool
+    from pure_rl.observation import HONEST_TEACHER_ENV_VERSION, WS_HI, WS_LO, lin_norm
+    from pure_rl.train import _make_worker
+
+    def _wrap(a: float) -> float:
+        return float((a + np.pi) % (2.0 * np.pi) - np.pi)
+
+    # ---- (0) the masking is a 91D-privileged-only option (env / pool / rollout envs).
+    for bad_mode in ("actor_66d", "privileged_honest"):
+        with pytest.raises(ValueError):
+            PureRLPickPlace10HzEnv(eval_mode=True, obs_mode=bad_mode, honest_privileged_xy=True)
+        with pytest.raises(ValueError):
+            EvalWorkerPool(n_workers=1, obs_mode=bad_mode, honest_privileged_xy=True)
+    with pytest.raises(ValueError):
+        distill_mod.make_rollout_vec_env(None, 1, 5, 20970, obs_mode="privileged_honest", honest_privileged_xy=True)
+
+    env_h = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged", honest_privileged_xy=True)
+    env_g = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged")
+    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    n_threads = torch.get_num_threads()
+    try:
+        assert env_h.honest_privileged_xy is True and env_g.honest_privileged_xy is False
+        assert env66.honest_privileged_xy is False  # default: every existing env is unchanged
+        assert env_h.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (91,)
+        assert env_h.environment_version == TEACHER_ENV_VERSION == env_g.environment_version
+
+        # ---- (1) reset on a DEV seed: 91D, obs[:66] bit-identical to the 66D actor obs.
+        seed = 103
+        obs_h, _ = env_h.reset(seed=seed)
+        obs_g, _ = env_g.reset(seed=seed)
+        obs66, _ = env66.reset(seed=seed)
+        assert obs_h.shape == (91,) and obs_h.dtype == np.float32
+        assert np.all(obs_h >= -1.0) and np.all(obs_h <= 1.0)
+        assert np.array_equal(obs_h[:66], env_h.get_last_actor_obs_66d())
+        assert np.array_equal(obs_h[:66], obs66) and np.array_equal(obs_h[:66], obs_g[:66])
+        # _get_obs() re-composes exactly the reset observation (no episode state advanced).
+        assert np.array_equal(env_h._get_obs(), obs_h) and np.array_equal(env_g._get_obs(), obs_g)
+        # Clean DR, ready reset (vision just refreshed): latched xy / yaw == GT, so the honest extra
+        # equals the GT extra except the zeroed XY velocity and the flat-pose margin.
+        assert np.array_equal(env_h._latched_xy, env_h._cube_pos()[:2])
+        assert np.array_equal(obs_h[66:69], obs_g[66:69]) and obs_h[71] == obs_g[71]
+        assert float(obs_h[69]) == 0.0 and float(obs_h[70]) == 0.0
+        assert np.array_equal(obs_h[72:80], obs_g[72:80])
+        assert abs(float(obs_h[80]) - float(obs_g[80])) < 0.01
+        assert np.array_equal(obs_h[81:], obs_g[81:])  # contacts / judge flags / DR extras untouched
+        # The pose-based helper IS the SceneMonitor 4-corner formula (non-saturated check on a flat cube).
+        assert target_margin_mm_from_pose(0.390, 0.0, 0.0) == pytest.approx(12.5)
+        assert target_margin_mm_from_pose(0.390, 0.0, 0.25 * np.pi) == pytest.approx(25.0 - 12.5 * np.sqrt(2.0))
+        import mujoco
+
+        from pure_rl.kinematics import CUBE_CENTER_Z
+
+        env66._set_cube_pose(0.385, 0.004, CUBE_CENTER_Z, 0.2)
+        mujoco.mj_forward(env66.model, env66.data)
+        gx, gy = (float(v) for v in env66.data.geom_xpos[env66.mon.cube_gid][:2])
+        assert target_margin_mm_from_pose(gx, gy, 0.2) == pytest.approx(env66.mon.target_margin_mm(env66.data), abs=1e-6)
+        assert abs(env66.mon.target_margin_mm(env66.data)) < 25.0  # really inside the non-saturated range
+
+        # ---- (2) not holding -> force the latch and probe the observation.
+        for e in (env_h, env_g):
+            e._is_latched = True
+            c = e.mon.contacts(e.data)
+            assert not (c["fixed"] and c["moving"])
+        latched_xy0 = env_h._latched_xy.copy()
+        latched_yaw0 = float(env_h._latched_yaw)
+        cube0 = env_h._cube_pos()
+        yaw0 = float(env_h.mon.cube_yaw(env_h.data))
+        obs_before = env_h._get_obs().copy()
+        obs_before_g = env_g._get_obs().copy()
+        expected_xyz = lin_norm(np.array([latched_xy0[0], latched_xy0[1], cube0[2]]), WS_LO, WS_HI)
+        np.testing.assert_allclose(obs_before[66:69], expected_xyz.astype(np.float32), atol=1e-7)
+        np.testing.assert_allclose(
+            obs_before[80], np.clip(target_margin_mm_from_pose(latched_xy0[0], latched_xy0[1], latched_yaw0) / 25.0, -1, 1),
+            atol=1e-6,
+        )
+
+        # ---- (3) perturb GT cube XY (+15 / -10 mm), yaw (+0.3 rad) and XY velocity.
+        for e in (env_h, env_g):
+            _perturb_cube_xy_yaw_vel(e)
+        cube1 = env_h._cube_pos()
+        assert np.allclose(cube1[:2] - cube0[:2], [0.015, -0.010], atol=1e-9) and cube1[2] == cube0[2]
+        assert abs(_wrap(float(env_h.mon.cube_yaw(env_h.data)) - yaw0 - 0.3)) < 1e-6
+        assert np.allclose(env_h.data.qvel[env_h.mon.cube_dadr : env_h.mon.cube_dadr + 2], [0.20, -0.15])
+        assert np.array_equal(env_h._latched_xy, latched_xy0) and env_h._latched_yaw == latched_yaw0
+        obs_after = env_h._get_obs().copy()
+        obs_after_g = env_g._get_obs().copy()
+
+        # Honest: 100% invariant -- ZERO gt_cube_xy / gt_cube_vel_xy / gt_cube_yaw / rel_pocket /
+        # rel_tgt / gt_margin leakage.
+        assert obs_after.shape == (91,) and np.array_equal(obs_after[:66], env_h.get_last_actor_obs_66d())
+        assert np.max(np.abs(obs_after[:66] - obs_before[:66])) == 0.0
+        assert np.max(np.abs(obs_after[66:81] - obs_before[66:81])) == 0.0
+        assert np.array_equal(obs_after, obs_before)
+        # Ground-truth 91D teacher: the SAME perturbation is clearly visible.
+        assert np.max(np.abs(obs_after_g[:66] - obs_before_g[:66])) == 0.0
+        assert np.max(np.abs(obs_after_g[66:81] - obs_before_g[66:81])) > 0.01
+        assert np.max(np.abs(obs_after_g[66:68] - obs_before_g[66:68])) > 0.01  # gt cube xy
+        assert np.max(np.abs(obs_after_g[69:71] - obs_before_g[69:71])) > 0.01  # gt cube xy velocity
+
+        # ---- (4) holding (both jaws on the cube): the estimate is the jaw pocket, still GT-xy-free.
+        held = False
+        for hseed in (106, 107, 108, 109, 110):
+            _, info = env_h.reset(seed=hseed, options={"reset_stage": "grasped_lifted"})
+            c = env_h.mon.contacts(env_h.data)
+            if info["reset_stage"] == "grasped_lifted" and c["fixed"] and c["moving"]:
+                held = True
+                break
+        if held:
+            o_hold = env_h._get_obs().copy()
+            pocket = env_h._pocket_point()
+            cz = float(env_h._cube_pos()[2])
+            np.testing.assert_allclose(
+                o_hold[66:69], lin_norm(np.array([pocket[0], pocket[1], cz]), WS_LO, WS_HI).astype(np.float32), atol=1e-7
+            )
+            m_hold = target_margin_mm_from_pose(pocket[0], pocket[1], env_h._psi_ee_gt())
+            np.testing.assert_allclose(o_hold[80], np.clip(m_hold / 25.0, -1.0, 1.0), atol=1e-6)
+            assert float(o_hold[69]) == 0.0 and float(o_hold[70]) == 0.0
+            _perturb_cube_xy_yaw_vel(env_h, dxy=(0.004, -0.003), dyaw=0.2)
+            o_hold2 = env_h._get_obs().copy()
+            assert np.max(np.abs(o_hold2[66:81] - o_hold[66:81])) == 0.0
+
+        # ---- (5) masking never changes dynamics / reward / the 66D obs (fresh DEV episode).
+        o_h, _ = env_h.reset(seed=105)
+        o_g, _ = env_g.reset(seed=105)
+        rng = np.random.default_rng(20973)
+        for _ in range(10):
+            a = rng.uniform(-1.0, 1.0, size=6).astype(np.float32)
+            o_h, r_h, t_h, tr_h, i_h = env_h.step(a)
+            o_g, r_g, t_g, tr_g, i_g = env_g.step(a)
+            assert o_h.shape == (91,) and np.all(np.isfinite(o_h)) and np.all(np.abs(o_h) <= 1.0)
+            assert np.array_equal(o_h[:66], o_g[:66]) and np.array_equal(o_h[:66], env_h.get_last_actor_obs_66d())
+            assert np.array_equal(o_h[81:], o_g[81:])
+            assert r_h == r_g and t_h == t_g and tr_h == tr_g and i_h["is_success"] == i_g["is_success"]
+            assert float(o_h[69]) == 0.0 and float(o_h[70]) == 0.0
+            if t_h or tr_h:
+                break
+
+        # ---- (6) a 91D teacher zip loads directly (same obs91 teacher version) and the
+        #          EvalWorkerPool path is bit-identical to the sequential path.
+        torch.set_num_threads(1)  # same BLAS threading as the 1-thread workers
+        teacher = SAC(
+            "MlpPolicy",
+            env_h,
+            learning_starts=10,
+            batch_size=16,
+            buffer_size=200,
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=20971,  # never a sealed Seed 0..9
+            verbose=0,
+        )
+        teacher.environment_version = TEACHER_ENV_VERSION
+        teacher.save(str(tmp_path / "honest_xy_teacher"))
+        t_zip = tmp_path / "honest_xy_teacher.zip"
+        loaded = load_policy_cpu(t_zip, env_h)
+        assert loaded.environment_version == TEACHER_ENV_VERSION
+        assert load_policy_cpu(t_zip, env_g).environment_version == TEACHER_ENV_VERSION  # same zip, both modes
+        with pytest.raises(ValueError):
+            load_policy_cpu(t_zip, env66)  # never a 66D deploy policy
+
+        pool_seeds = DEV_SEEDS[3:5]
+        assert pool_seeds == [103, 104]
+        clean = DRConfig.clean()
+        s_seq, r_seq = evaluate_policy_on_seeds(
+            model=loaded,
+            environment=env_h,
+            seeds=pool_seeds,
+            mode_name="honest_xy",
+            dr_config=clean,
+            eval_workers=1,
+            obs_mode="privileged",
+            honest_privileged_xy=True,
+        )
+        z_seq_s, z_seq_r = evaluate_policy_on_seeds(
+            model=None, environment=env_h, seeds=pool_seeds, mode_name="zero", dr_config=clean
+        )
+        with EvalWorkerPool(n_workers=2, obs_mode="privileged", honest_privileged_xy=True) as pool:
+            assert pool.honest_privileged_xy is True and pool.obs_mode == "privileged"
+            s_par, r_par = evaluate_policy_on_seeds(
+                model=loaded,
+                environment=env_h,
+                seeds=pool_seeds,
+                mode_name="honest_xy",
+                dr_config=clean,
+                eval_pool=pool,
+                policy_path=t_zip,
+                obs_mode="privileged",
+                honest_privileged_xy=True,
+            )
+            z_par_s, z_par_r = evaluate_policy_on_seeds(
+                model=None, environment=env_h, seeds=pool_seeds, mode_name="zero", dr_config=clean, eval_pool=pool
+            )
+        assert [r["seed"] for r in r_par] == pool_seeds
+        assert r_par == r_seq and s_par == s_seq
+        assert z_par_r == z_seq_r and z_par_s == z_seq_s
+        assert all(r["max_abs_dq_cmd"] < 1e-9 for r in z_par_r)  # ZeroAction
+        # Temporary pool (eval_workers > 1) inherits the masking from the environment.
+        s_tmp, r_tmp = evaluate_policy_on_seeds(
+            model=loaded,
+            environment=env_h,
+            seeds=pool_seeds,
+            mode_name="honest_xy",
+            dr_config=clean,
+            eval_workers=2,
+            policy_path=t_zip,
+        )
+        assert r_tmp == r_seq and s_tmp == s_seq
+
+        # Masking mismatches are refused before any worker is spawned.
+        with EvalWorkerPool(n_workers=2, obs_mode="privileged") as gt_pool:
+            with pytest.raises(ValueError):
+                evaluate_policy_on_seeds(
+                    model=None, environment=env_h, seeds=pool_seeds, mode_name="x", dr_config=clean, eval_pool=gt_pool
+                )
+            assert gt_pool._executor is None
+        with pytest.raises(ValueError):
+            evaluate_policy_on_seeds(
+                model=None, environment=env_g, seeds=pool_seeds, mode_name="x", dr_config=clean, honest_privileged_xy=True
+            )
+    finally:
+        torch.set_num_threads(n_threads)
+        env_h.close()
+        env_g.close()
+        env66.close()
+
+    # ---- (7) train.py worker factory forwards the flag.
+    w = _make_worker(None, 20000, False, "privileged", True)()
+    try:
+        assert w.honest_privileged_xy is True and w.observation_space.shape == (91,)
+        assert w.environment_version == TEACHER_ENV_VERSION
+    finally:
+        w.close()
+
+    # ---- (8) distill: rollout envs masked + flag recorded; a 76D teacher is refused.
+    common: dict[str, Any] = dict(
+        iterations=1,
+        episodes_per_iter=1,
+        epochs_per_iter=1,
+        critic_epochs=0,
+        batch_size=32,
+        max_steps=10,
+        eval_episodes=1,
+        n_envs=1,
+        eval_workers=1,
+        net_arch=[32, 32],
+        device="cpu",
+        seed=20974,
+        output_root=tmp_path,
+        verbose=False,
+    )
+    captured: dict[str, Any] = {}
+    orig_make = distill_mod.make_rollout_vec_env
+
+    def _capturing_make(*args: Any, **kwargs: Any) -> Any:
+        vec = orig_make(*args, **kwargs)
+        captured["honest"] = list(vec.get_attr("honest_privileged_xy"))
+        captured["obs_shape"] = tuple(vec.observation_space.shape)
+        return vec
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(distill_mod, "make_rollout_vec_env", _capturing_make)
+        metrics = distill_mod.run_distillation(
+            teacher_path=t_zip, run_name="dagger_honest_xy", honest_privileged_xy=True, **common
+        )
+    assert captured == {"honest": [True], "obs_shape": (91,)}
+    out = tmp_path / "dagger_honest_xy"
+    assert metrics["honest_privileged_xy"] is True and metrics["teacher_obs_mode"] == "privileged"
+    assert metrics["environment_version"] == ENV_VERSION
+    mjson = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
+    run_cfg = yaml.safe_load((out / "run_config.yaml").read_text(encoding="utf-8"))["distillation"]
+    assert mjson["honest_privileged_xy"] is True and run_cfg["honest_privileged_xy"] is True
+    env66 = PureRLPickPlace10HzEnv(eval_mode=True)
+    try:
+        student = SAC.load(str(out / "policy_final.zip"), env=env66, device="cpu", custom_objects=None)
+        assert type(student) is SAC and type(student.policy).__module__.startswith("stable_baselines3.")
+        assert student.environment_version == ENV_VERSION
+        assert student.observation_space.shape == (OBSERVATION_SIZE,)
+        load_policy_cpu(out / "policy_final.zip", env66, expected_version=ENV_VERSION)
+    finally:
+        env66.close()
+
+    env76 = PureRLPickPlace10HzEnv(eval_mode=True, obs_mode="privileged_honest")
+    try:
+        t76 = SAC(
+            "MlpPolicy",
+            env76,
+            learning_starts=10,
+            batch_size=16,
+            buffer_size=200,
+            policy_kwargs={"net_arch": [32, 32]},
+            device="cpu",
+            seed=20975,
+            verbose=0,
+        )
+        t76.environment_version = HONEST_TEACHER_ENV_VERSION
+        t76.save(str(tmp_path / "honest76_teacher"))
+    finally:
+        env76.close()
+    with pytest.raises(ValueError):
+        distill_mod.run_distillation(
+            teacher_path=tmp_path / "honest76_teacher.zip",
+            run_name="dagger_honest_xy_bad",
+            honest_privileged_xy=True,
+            **common,
+        )
+    assert not (tmp_path / "dagger_honest_xy_bad").exists()
+
+    # ---- (9) CLIs: --honest-privileged-xy requires --obs-mode privileged (exit 2, nothing created);
+    #          teacher modes still never touch --gates / --official-seeds.
+    import pure_rl.train as train_mod
+
+    class _Forbidden:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            raise AssertionError("must not be constructed on a refused command line")
+
+    def _forbidden_eval(**_kw: Any):
+        raise AssertionError("no evaluation may run on a refused command line")
+
+    dummy = tmp_path / "policy_best.zip"
+    dummy.write_bytes(b"")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(evaluate_mod, "PureRLPickPlace10HzEnv", _Forbidden)
+        mp.setattr(evaluate_mod, "load_policy_cpu", _Forbidden)
+        mp.setattr(evaluate_mod, "evaluate_policy_on_seeds", _forbidden_eval)
+        for extra_args in (
+            ["--honest-privileged-xy"],
+            ["--obs-mode", "actor_66d", "--honest-privileged-xy"],
+            ["--obs-mode", "privileged_honest", "--honest-privileged-xy"],
+            ["--obs-mode", "privileged", "--honest-privileged-xy", "--gates", "2"],
+            ["--obs-mode", "privileged", "--honest-privileged-xy", "--official-seeds"],
+        ):
+            mp.setattr(sys, "argv", ["evaluate", "--policy", str(dummy), *extra_args])
+            with pytest.raises(SystemExit) as exc:
+                evaluate_mod.main()
+            assert exc.value.code == 2, extra_args
+        mp.setattr(train_mod, "PureRLPickPlace10HzEnv", _Forbidden)
+        for extra_args in (["--honest-privileged-xy"], ["--obs-mode", "privileged_honest", "--honest-privileged-xy"]):
+            mp.setattr(sys, "argv", ["train", "--run-name", "never_created", *extra_args])
+            with pytest.raises(SystemExit) as exc:
+                train_mod.main()
+            assert exc.value.code == 2, extra_args

@@ -268,7 +268,11 @@ class DAggerDataset:
 
 
 def _make_rollout_env_fn(
-    config_path: Optional[str], seed_offset: int, max_steps: int, obs_mode: str = "privileged"
+    config_path: Optional[str],
+    seed_offset: int,
+    max_steps: int,
+    obs_mode: str = "privileged",
+    honest_privileged_xy: bool = False,
 ) -> Callable[[], PureRLPickPlace10HzEnv]:
     def _init() -> PureRLPickPlace10HzEnv:
         return PureRLPickPlace10HzEnv(
@@ -278,24 +282,36 @@ def _make_rollout_env_fn(
             seed_offset=seed_offset,
             obs_mode=obs_mode,
             override_max_steps=int(max_steps),
+            honest_privileged_xy=bool(honest_privileged_xy),
         )
 
     return _init
 
 
 def make_rollout_vec_env(
-    config_path: Optional[str], n_envs: int, max_steps: int, seed: int, obs_mode: str = "privileged"
+    config_path: Optional[str],
+    n_envs: int,
+    max_steps: int,
+    seed: int,
+    obs_mode: str = "privileged",
+    honest_privileged_xy: bool = False,
 ) -> Any:
     """``DummyVecEnv`` for ``n_envs == 1`` else ``SubprocVecEnv`` (``spawn``) of TEACHER-obs envs.
 
     ``obs_mode``: ``"privileged"`` (91D) or ``"privileged_honest"`` (76D) -- the auto-detected teacher's.
+    ``honest_privileged_xy`` (91D ``privileged`` only): Vision-Honest XY masking of the rollout envs.
     """
     from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
     if obs_mode not in TEACHER_OBS_MODE_TO_VERSION:
         raise ValueError(f"rollout obs_mode must be a teacher mode {tuple(TEACHER_OBS_MODE_TO_VERSION)}, got {obs_mode!r}")
+    if bool(honest_privileged_xy) and obs_mode != "privileged":
+        raise ValueError(f"honest_privileged_xy=True requires the 'privileged' teacher obs_mode, got {obs_mode!r}")
     base = ROLLOUT_SEED_BASE + (int(seed) % 1000) * 1000
-    fns = [_make_rollout_env_fn(config_path, base + rank, max_steps, obs_mode) for rank in range(int(n_envs))]
+    fns = [
+        _make_rollout_env_fn(config_path, base + rank, max_steps, obs_mode, bool(honest_privileged_xy))
+        for rank in range(int(n_envs))
+    ]
     if int(n_envs) == 1:
         return DummyVecEnv(fns)
     return SubprocVecEnv(fns, start_method="spawn")
@@ -770,9 +786,14 @@ def run_distillation(
     critic_lr_end: float = CRITIC_LR_END_DEFAULT,
     output_root: Optional[Path | str] = None,
     verbose: bool = True,
+    honest_privileged_xy: bool = False,
 ) -> Dict[str, Any]:
     """Online DAgger: teacher (auto-detected 91D privileged or 76D Vision-Honest) -> standard 66D SB3
     SAC student. Returns the metrics dict (incl. ``teacher_obs_mode`` / ``teacher_obs_dim``).
+
+    ``honest_privileged_xy`` (91D ``privileged`` teacher only, else ``ValueError`` before anything is
+    written): the rollout envs use the Vision-Honest 91D masking (cube XY / XY velocity / yaw / margin
+    from the vision latch or the jaw pocket), so the teacher labels states it saw honestly.
 
     ``critic_epochs > 0``: after the actor loop the student critic is distilled from the teacher
     critic (``distill_student_critic``) and written into BOTH ``policy_final.zip`` and
@@ -824,6 +845,11 @@ def run_distillation(
     # Strict teacher isolation check + obs auto-detection BEFORE anything is written.
     teacher, teacher_obs_mode, teacher_obs_dim = load_teacher(teacher_path, device)
     teacher_version = TEACHER_OBS_MODE_TO_VERSION[teacher_obs_mode]
+    honest_privileged_xy = bool(honest_privileged_xy)
+    if honest_privileged_xy and teacher_obs_mode != "privileged":
+        raise ValueError(
+            f"honest_privileged_xy=True requires a 91D 'privileged' teacher, got teacher_obs_mode={teacher_obs_mode!r}"
+        )
     out_dir.mkdir(parents=True)
 
     settings = {
@@ -856,6 +882,7 @@ def run_distillation(
         "teacher_environment_version": teacher_version,
         "teacher_obs_mode": teacher_obs_mode,
         "teacher_obs_dim": int(teacher_obs_dim),
+        "honest_privileged_xy": honest_privileged_xy,
         "student_environment_version": ACTOR_ENV_VERSION,
         "loss": (
             f"0.5 * mse(tanh(mean), a_teacher) + 0.5 * smooth_l1(tanh(mean), a_teacher, beta={SMOOTH_L1_BETA}) "
@@ -910,7 +937,14 @@ def run_distillation(
         student.environment_version = ACTOR_ENV_VERSION
         optimizer = torch.optim.Adam(student.policy.actor.parameters(), lr=float(lr))
 
-        vec_env = make_rollout_vec_env(cfg_path, int(n_envs), int(max_steps), int(seed), obs_mode=teacher_obs_mode)
+        vec_env = make_rollout_vec_env(
+            cfg_path,
+            int(n_envs),
+            int(max_steps),
+            int(seed),
+            obs_mode=teacher_obs_mode,
+            honest_privileged_xy=honest_privileged_xy,
+        )
         vec_env.reset()  # every worker holds a valid episode before env_method resets
         if int(eval_workers) > 1 and len(eval_seeds) > 1:
             eval_pool = EvalWorkerPool(
@@ -955,7 +989,9 @@ def run_distillation(
             csv.writer(stream).writerow(columns)
 
         log(
-            f"DAgger: teacher={Path(teacher_path).name} ({teacher_obs_mode}, {int(teacher_obs_dim)}D) "
+            f"DAgger: teacher={Path(teacher_path).name} ({teacher_obs_mode}, {int(teacher_obs_dim)}D"
+            + (", honest_privileged_xy" if honest_privileged_xy else "")
+            + ") "
             f"-> 66D student {arch} | iters={iterations} "
             f"eps/iter={episodes_per_iter} epochs={epochs_per_iter} dr={dr_mode} n_envs={n_envs} "
             f"eval={len(eval_seeds)} DEV seeds x2 (workers={eval_workers}) | device={student.device} | "
@@ -1108,6 +1144,7 @@ def run_distillation(
             "teacher_environment_version": teacher_version,
             "teacher_obs_mode": teacher_obs_mode,
             "teacher_obs_dim": int(teacher_obs_dim),
+            "honest_privileged_xy": honest_privileged_xy,
             "iterations": int(iterations),
             "dataset_size": int(dataset.size),
             "dataset_total_added": int(dataset.total_added),
@@ -1207,6 +1244,13 @@ def main() -> int:
     parser.add_argument(
         "--critic-lr-end", type=float, default=CRITIC_LR_END_DEFAULT, help="Cosine-annealed critic lr at the last epoch"
     )
+    parser.add_argument(
+        "--honest-privileged-xy",
+        action="store_true",
+        default=False,
+        help="91D privileged teacher only: rollout envs use the Vision-Honest 91D masking (cube XY / XY vel / "
+        "yaw / margin from the vision latch or the jaw pocket, never ground truth)",
+    )
     args = parser.parse_args()
 
     teacher_path = Path(args.teacher).expanduser().resolve()
@@ -1254,6 +1298,7 @@ def main() -> int:
         critic_epochs=args.critic_epochs,
         critic_lr=args.critic_lr,
         critic_lr_end=args.critic_lr_end,
+        honest_privileged_xy=bool(args.honest_privileged_xy),
     )
     return 0
 

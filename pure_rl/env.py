@@ -10,6 +10,9 @@
   ``grasp_pocket`` (open jaws around the floor cube) and ``grasp_closed`` (jaws closed, not lifted);
   both leave the lift milestone unpaid so it must be earned by actually lifting.
   Evaluation mode (``eval_mode=True``) ALWAYS resets to 100% normal ``ready`` pose.
+- ``obs_mode="privileged", honest_privileged_xy=True`` (Vision-Honest 91D masking, teacher only): same
+  91D layout / ``TEACHER_ENV_VERSION``, but the cube XY / XY velocity / yaw / target margin in
+  ``obs[66:91]`` come from the vision latch (or the jaw pocket while both jaws hold the cube).
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from .kinematics import (
     SPAWN_X,
     SPAWN_Y,
     SURFACE_Z,
+    TARGET_HALF,
     TARGET_XY,
     SceneMonitor,
     SO101AnalyticalIK,
@@ -189,6 +193,23 @@ def load_config(config_path: Optional[str | Path] = None) -> dict[str, Any]:
     path = Path(config_path or DEFAULT_CONFIG_PATH).resolve()
     with path.open("r", encoding="utf-8") as stream:
         return yaml.safe_load(stream) or {}
+
+
+def target_margin_mm_from_pose(x: float, y: float, yaw: float) -> float:
+    """4-corner target margin (mm) of a FLAT cube centred at ``(x, y)`` with yaw ``yaw``.
+
+    Same formula as ``SceneMonitor.target_margin_mm`` (bottom corners = center +
+    ``R_z(yaw) @ (+-CUBE_HALF, +-CUBE_HALF)``; margin = ``min(TARGET_HALF - |corner - TARGET_XY|)``)
+    but evaluated on an arbitrary (e.g. vision-estimated) pose instead of the simulator state.
+    Used by the Vision-Honest XY masking of the 91D teacher (``honest_privileged_xy=True``).
+    """
+    c, s = float(np.cos(float(yaw))), float(np.sin(float(yaw)))
+    signs = np.array([[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]], dtype=np.float64) * CUBE_HALF
+    bx = float(x) + signs[:, 0] * c - signs[:, 1] * s
+    by = float(y) + signs[:, 0] * s + signs[:, 1] * c
+    mx = TARGET_HALF - np.abs(bx - TARGET_XY[0])
+    my = TARGET_HALF - np.abs(by - TARGET_XY[1])
+    return float(min(np.min(mx), np.min(my)) * 1000.0)
 
 
 def _closing_q4(
@@ -447,6 +468,7 @@ class PureRLPickPlace10HzEnv(gym.Env):
         fixed_vel_scale: Optional[float] = None,
         obs_mode: str = "actor_66d",
         override_max_steps: Optional[int] = None,
+        honest_privileged_xy: bool = False,
     ) -> None:
         super().__init__()
         if render_mode not in (None, "rgb_array"):
@@ -455,7 +477,13 @@ class PureRLPickPlace10HzEnv(gym.Env):
             raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
         if override_max_steps is not None and int(override_max_steps) <= 0:
             raise ValueError("override_max_steps must be positive")
+        if bool(honest_privileged_xy) and obs_mode != "privileged":
+            raise ValueError("honest_privileged_xy=True requires obs_mode='privileged'")
         self.obs_mode = str(obs_mode)
+        # Vision-Honest 91D masking: the 91D teacher keeps its layout / version, but its cube XY,
+        # XY velocity, yaw and target margin come from the vision latch (or the jaw pocket while
+        # holding) instead of the simulator ground truth.
+        self.honest_privileged_xy = bool(honest_privileged_xy)
         self.override_max_steps = None if override_max_steps is None else int(override_max_steps)
         self.render_mode = render_mode
         self.config_path = None if config_path is None else str(Path(config_path).resolve())
@@ -561,6 +589,10 @@ class PureRLPickPlace10HzEnv(gym.Env):
         else:
             self.observation_space = self._obs_builder.space
         self._last_actor_obs_66d = np.zeros(OBSERVATION_SIZE, dtype=np.float32)
+        # Inputs of the last ``_compose_obs`` call (reset / step), reused by ``_get_obs``.
+        self._last_obs_contacts: dict[str, bool] = {}
+        self._last_obs_resting_inside = False
+        self._last_obs_fully_released = False
         self.action_space = spaces.Box(-1.0, 1.0, shape=(ACTION_DIM,), dtype=np.float32)
 
         self._rng = np.random.default_rng([self.seed_offset, 0x5EED])
@@ -1455,9 +1487,14 @@ class PureRLPickPlace10HzEnv(gym.Env):
         resting_inside: bool,
         fully_released: bool,
     ) -> np.ndarray:
-        """``actor_66d``: returns ``obs_66d`` unchanged. ``privileged``: ``[obs_66d, extra_25d]`` (91D).
-        ``privileged_honest``: ``[obs_66d, extra_10d]`` (76D, no GT cube xy / yaw / margin)."""
+        """``actor_66d``: returns ``obs_66d`` unchanged. ``privileged``: ``[obs_66d, extra_25d]`` (91D;
+        with ``honest_privileged_xy`` the cube XY / XY velocity / yaw / margin of ``extra_25d`` are
+        vision-honest estimates). ``privileged_honest``: ``[obs_66d, extra_10d]`` (76D, no GT cube
+        xy / yaw / margin)."""
         self._last_actor_obs_66d = np.asarray(obs_66d, dtype=np.float32).copy()
+        self._last_obs_contacts = dict(contacts)
+        self._last_obs_resting_inside = bool(resting_inside)
+        self._last_obs_fully_released = bool(fully_released)
         if self.obs_mode == "privileged_honest":
             extra10 = self._honest_extra_10d(contacts, resting_inside, fully_released)
             obs_76d = np.concatenate([self._last_actor_obs_66d, extra10]).astype(np.float32)
@@ -1470,18 +1507,57 @@ class PureRLPickPlace10HzEnv(gym.Env):
         assert obs.shape == (PRIVILEGED_OBS_SIZE,)
         return obs
 
+    def _get_obs(self) -> np.ndarray:
+        """Re-compose the observation for the CURRENT simulator state without advancing the episode.
+
+        The 66D actor part is the last real-sensor observation (``get_last_actor_obs_66d``) and the
+        contacts / ``resting_inside`` / ``fully_released`` flags are exactly those of the latest reset /
+        step; only the teacher extra (91D / 76D) is re-evaluated from ``self.data``. Used to probe
+        which simulator quantities leak into the teacher observation.
+        """
+        return self._compose_obs(
+            self._last_actor_obs_66d.copy(),
+            contacts=dict(self._last_obs_contacts),
+            resting_inside=bool(self._last_obs_resting_inside),
+            fully_released=bool(self._last_obs_fully_released),
+        )
+
+    def _psi_ee_gt(self) -> float:
+        """World yaw of the jaw closing axis from the simulator joint state (as in ``_judge_geometry``)."""
+        q = self.data.qpos[self.ik.qadrs]
+        pitch = float(q[1] + q[2] + q[3])
+        c_axis = self.ik.closing_axis_world(float(q[0]), pitch, float(q[4]))
+        return float(np.arctan2(c_axis[1], c_axis[0]))
+
     def _privileged_extra_25d(
         self, contacts: dict[str, bool], resting_inside: bool, fully_released: bool
     ) -> np.ndarray:
         cube = self._cube_pos()
         cube_vel = self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3].copy()
+        p_pocket = self._pocket_point()
+        if self.honest_privileged_xy:
+            # Vision-Honest 91D masking: ZERO ground-truth cube XY / XY velocity / yaw / margin.
+            # Holding (both jaws on the cube) -> the cube is where the jaw pocket is, aligned with the
+            # jaws; otherwise -> the vision latch (DR bias / jitter included). Only Z is ground truth.
+            holding = bool(contacts.get("fixed", False) and contacts.get("moving", False))
+            est_xy = p_pocket[:2] if holding else self._latched_xy
+            est_yaw = self._psi_ee_gt() if holding else float(self._latched_yaw)
+            est_cube_pos = np.array([float(est_xy[0]), float(est_xy[1]), float(cube[2])], dtype=np.float64)
+            est_cube_vel = np.array([0.0, 0.0, float(cube_vel[2])], dtype=np.float64)
+            est_margin_mm = float(target_margin_mm_from_pose(float(est_xy[0]), float(est_xy[1]), est_yaw))
+            cube_in, vel_in, psi_in, margin_in = est_cube_pos, est_cube_vel, float(est_yaw), est_margin_mm
+        else:
+            cube_in = cube
+            vel_in = cube_vel
+            psi_in = float(self.mon.cube_yaw(self.data))
+            margin_in = float(self.mon.target_margin_mm(self.data))
         return build_privileged_extra_25d(
-            cube_pos=cube,
-            cube_vel=cube_vel,
-            psi_cube=float(self.mon.cube_yaw(self.data)),
-            p_pocket=self._pocket_point(),
+            cube_pos=cube_in,
+            cube_vel=vel_in,
+            psi_cube=psi_in,
+            p_pocket=p_pocket,
             h_bottom=float(self.mon.cube_bottom_above_surface(self.data)),
-            margin_mm=float(self.mon.target_margin_mm(self.data)),
+            margin_mm=margin_in,
             contact_fixed_jaw=bool(contacts.get("fixed", False)),
             contact_moving_jaw=bool(contacts.get("moving", False)),
             contact_cube_floor=bool(contacts.get("cube_floor", False)),

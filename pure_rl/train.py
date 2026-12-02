@@ -25,6 +25,9 @@ Phase 2B additions (still ZERO custom SAC / policy subclasses):
 - ``--obs-mode privileged``: 91D teacher (``pure_rl_6dof_10hz_obs91_teacher_v1``, never deployable).
 - ``--obs-mode privileged_honest``: 76D Vision-Honest teacher (``pure_rl_6dof_10hz_obs76_honest_v1``,
   never deployable; no GT cube xy / yaw / target margin).
+- ``--obs-mode privileged --honest-privileged-xy``: Vision-Honest 91D masking (same 91D layout and
+  ``pure_rl_6dof_10hz_obs91_teacher_v1``, so a 91D teacher zip resumes directly; cube XY / XY velocity /
+  yaw / margin come from the vision latch or the jaw pocket instead of the simulator).
 
 Stage B-3 polish: ``--config pure_rl/config_polish.yaml`` + ``--resume``; ``apply_resume_overrides``
 re-applies this run's lr / batch / gradient steps / buffer size to the loaded plain ``SAC`` object.
@@ -893,7 +896,11 @@ def apply_resume_overrides(
 
 
 def _make_worker(
-    config_path: str | None, seed_offset: int, curriculum_enabled: bool, obs_mode: str = "actor_66d"
+    config_path: str | None,
+    seed_offset: int,
+    curriculum_enabled: bool,
+    obs_mode: str = "actor_66d",
+    honest_privileged_xy: bool = False,
 ) -> Callable[[], PureRLPickPlace10HzEnv]:
     def _init() -> PureRLPickPlace10HzEnv:
         return PureRLPickPlace10HzEnv(
@@ -902,6 +909,7 @@ def _make_worker(
             curriculum_enabled=curriculum_enabled,
             seed_offset=seed_offset,
             obs_mode=obs_mode,
+            honest_privileged_xy=bool(honest_privileged_xy),
         )
 
     return _init
@@ -942,6 +950,13 @@ def main() -> None:
         default="actor_66d",
         help="actor_66d (deployable 66D), privileged (91D teacher) or privileged_honest (76D Vision-Honest "
         "teacher: no GT cube xy / yaw / margin). Teachers are DAgger-only and never deployable.",
+    )
+    parser.add_argument(
+        "--honest-privileged-xy",
+        action="store_true",
+        default=False,
+        help="With --obs-mode privileged: Vision-Honest 91D masking (cube XY / XY vel / yaw / margin from "
+        "the vision latch or the jaw pocket, never ground truth); same obs91 teacher version.",
     )
     parser.add_argument(
         "--warmup-policy-steps",
@@ -1040,6 +1055,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.honest_privileged_xy and args.obs_mode != "privileged":
+        parser.error("--honest-privileged-xy requires --obs-mode privileged")
     if args.steps is not None and args.steps <= 0:
         parser.error("--steps must be positive")
     if args.n_envs is not None and args.n_envs <= 0:
@@ -1095,6 +1112,7 @@ def main() -> None:
     training = config["training"]
     curriculum_cfg = config.get("curriculum", {})
     obs_mode = str(args.obs_mode)
+    honest_privileged_xy = bool(args.honest_privileged_xy)
     if obs_mode == "actor_66d":
         env_version = str(config.get("environment_version", expected_version_for_obs_mode(obs_mode)))
     else:
@@ -1200,6 +1218,7 @@ def main() -> None:
                     "lr_override": args.lr is not None,
                     "eval_workers": eval_workers,
                     "obs_mode": obs_mode,
+                    "honest_privileged_xy": honest_privileged_xy,
                     "environment_version": env_version,
                     "warmup_policy_steps": warmup_policy_steps,
                     "warmup_det_frac": warmup_det_frac,
@@ -1253,6 +1272,7 @@ def main() -> None:
             curriculum_enabled=curriculum_enabled,
             seed_offset=train_seed_base,
             obs_mode=obs_mode,
+            honest_privileged_xy=honest_privileged_xy,
         )
         environment: Any = Monitor(
             raw_env,
@@ -1262,7 +1282,9 @@ def main() -> None:
         is_vec = False
     else:
         fns = [
-            _make_worker(args.config, train_seed_base + rank * 1000, curriculum_enabled, obs_mode)
+            _make_worker(
+                args.config, train_seed_base + rank * 1000, curriculum_enabled, obs_mode, honest_privileged_xy
+            )
             for rank in range(n_envs)
         ]
         vec_raw = SubprocVecEnv(fns)
@@ -1282,7 +1304,12 @@ def main() -> None:
             assert raw_env is not None
             getattr(raw_env, method)(*call_args, **call_kwargs)
 
-    evaluation_environment = PureRLPickPlace10HzEnv(config_path=args.config, eval_mode=True, obs_mode=obs_mode)
+    evaluation_environment = PureRLPickPlace10HzEnv(
+        config_path=args.config,
+        eval_mode=True,
+        obs_mode=obs_mode,
+        honest_privileged_xy=honest_privileged_xy,
+    )
     assert evaluation_environment.environment_version == env_version
 
     gated: Optional[GatedCurriculum] = None
@@ -1819,6 +1846,7 @@ def main() -> None:
             eval_mode=True,
             allow_official_seeds=False,
             obs_mode=obs_mode,
+            honest_privileged_xy=honest_privileged_xy,
         )
 
     started = time.monotonic()
@@ -1828,7 +1856,9 @@ def main() -> None:
             f"steps={total_steps} | batch={batch_size} | grad_steps={gradient_steps} "
             f"(UTD={gradient_steps / max(1, n_envs):.2f}) | lr={learning_rate:g} | curriculum={curriculum_mode}"
             + (f" start=L{gated.level} {gated.level_name}" if gated is not None else "")
-            + f" | obs_mode={obs_mode} | val_workers={eval_workers}"
+            + f" | obs_mode={obs_mode}"
+            + (" honest_privileged_xy=True" if honest_privileged_xy else "")
+            + f" | val_workers={eval_workers}"
             + (f" | resume={resume_path.name} reset_num_timesteps={args.reset_num_timesteps}" if resume_path else "")
             + (f" | warmup={warmup_collected}" if warmup_collected else "")
             + (f" | actor_freeze={actor_freeze_steps}" if actor_freeze_steps else "")
@@ -1869,6 +1899,7 @@ def main() -> None:
             "best_step": validation_callback.best_step,
             "best_score": list(validation_callback.best_score) if validation_callback.best_step is not None else None,
             "obs_mode": obs_mode,
+            "honest_privileged_xy": honest_privileged_xy,
             "eval_workers": eval_workers,
             "warmup_policy_transitions": int(warmup_collected),
             "resume_overrides": resume_overrides,
