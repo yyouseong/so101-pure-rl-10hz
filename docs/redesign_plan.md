@@ -158,6 +158,9 @@ DR은 관측 지연만 남긴다. 나머지 DR 항목과 커리큘럼(`GatedCurr
 ### E4. 자원
 - CPU 128 코어, RAM 755 GB, RTX A6000 48 GB 1장.
 - run을 여러 개 동시에 돌린다. 예: run당 `n_envs` 24 → 약 5개 동시.
+- 검증 worker는 run당 4개다(`eval_workers` 4, 이전 15). 사용자 결정(2026-12-03). 5 run × (env 24 + 검증 worker 4 + 주 프로세스 1) ≈ 145 프로세스로 128 코어에 가깝다.
+- 검증은 100,000 step마다 DEV seed 100–129에서 두 조건(clean, latency DR)으로 한다.
+- 동시 run은 검증 시작을 엇갈리게 둔다(`--val-offset`). N개 중 i번째 run은 (i+1)·interval/N 에서 검증한다(interval 100,000 step). 그래서 검증이 겹치지 않는다.
 - seed: 학습 ≥ 20000, 검증 DEV 100–129, 최종 영상 0–9.
 
 ## F. 파라미터 반복 실험
