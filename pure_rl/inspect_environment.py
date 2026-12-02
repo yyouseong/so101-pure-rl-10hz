@@ -22,7 +22,7 @@ def main() -> None:
         print("action:", environment.action_space)
         print("reward version:", REWARD_VERSION)
         print("episode horizon:", environment.max_steps)
-        assert environment._episode_max_steps == MAX_STEPS
+        assert environment.max_steps == MAX_STEPS
         assert obs.shape == (ACTOR_OBS_SIZE,) and obs.dtype == np.float32
         assert np.all(np.isfinite(obs))
         print("spawn_xy:", np.round(info["spawn_xy"], 4), "yaw_rad:", round(info["spawn_yaw_rad"], 4))

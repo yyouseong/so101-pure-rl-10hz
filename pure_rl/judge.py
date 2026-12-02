@@ -19,7 +19,7 @@ def within_time(elapsed_s: float) -> bool:
 
 def cube_xy_in_workspace(xy: np.ndarray) -> bool:
     x, y = xy
-    return CUBE_X[0] <= x <= CUBE_X[1] and CUBE_Y[0] <= y <= CUBE_Y[1]
+    return bool(CUBE_X[0] <= x <= CUBE_X[1] and CUBE_Y[0] <= y <= CUBE_Y[1])
 
 
 @dataclass
@@ -105,7 +105,7 @@ class SimStepContacts:
 
     def _outside(self, data: mujoco.MjData) -> bool:
         cube = data.xpos[self.scene.cube_bid]
-        return not cube_xy_in_workspace(cube[:2]) or cube[2] < self.board_top
+        return not cube_xy_in_workspace(cube[:2]) or bool(cube[2] < self.board_top)
 
     def observe_substep(self, data: mujoco.MjData) -> None:
         c = self.scene.contacts(data)

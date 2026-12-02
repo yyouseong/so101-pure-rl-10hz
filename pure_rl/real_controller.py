@@ -12,7 +12,6 @@ import math
 import signal
 import sys
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -28,7 +27,9 @@ from .env import (
     DRConfig,
     PureRLPickPlace20HzEnv,
 )
-from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_workspace
+from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_workspace, within_time
+from .kinematics import CUBE_HALF
+from .latency import JOINT_STATE_PERIOD_S, VISION_PERIOD_S
 from .observation import ACTOR_OBS_SIZE
 from .action import DRIVER_CONTROL_HZ, DRIVER_MAX_VEL_RAD_S, ActionInterface, driver_rate_limit
 from .vision import cube_top_visible
@@ -53,6 +54,7 @@ from real_deploy.ros2_backend import (  # noqa: E402
 
 DEFAULT_CONFIG_YAML = PROJECT_ROOT / "real_deploy" / "config" / "real_deploy.yaml"
 DEFAULT_HOMOGRAPHY_YAML = PROJECT_ROOT / "real_deploy" / "config" / "homography.yaml"
+ENCODER_STEP_RAD = math.tau / 4096  # week6 joints.yaml feetech.ticks_per_rev
 
 
 
@@ -88,7 +90,6 @@ class PureRLControllerConfig:
     comm_timeout_s: float = 0.5
     dry_run: bool = False
     move_to_ready_first: bool = True
-    move_to_ready_speed_frac: float = 0.5
     log_steps: bool = False
 
     def __post_init__(self) -> None:
@@ -107,6 +108,8 @@ class PureRLControllerConfig:
                 raise ValueError("override_max_vel_rad_s must have 6 entries")
             self.override_max_vel_rad_s = v
         eff = self.effective_max_vel_rad_s
+        if not np.all(np.isfinite(eff) & (eff > 0)):
+            raise ValueError("Driver velocity limits must be finite and positive")
         if self.driver_mode == "arm_io" and bool(np.any(eff < DRIVER_MAX_VEL_RAD_S - 1e-9)):
             raise ValueError(
                 "arm_io is only allowed with max_vel_rad_s >= [1.0, 1.0, 1.0, 1.5, 2.0, 2.0] rad/s "
@@ -130,16 +133,7 @@ class PureRLControllerConfig:
 
 # =============================================================================
 class PureRLLoopbackBackend:
-    """MuJoCo loopback emulating the real ``arm_driver`` + ``/top_cam`` chain.
-
-    * physics/model/spawn: an internal Clean ``PureRLPickPlace20HzEnv`` (nominal scene)
-    * driver chain per 2 ms substep: latency queue (``round(latency_ms / 2 ms)``) ->
-      ``vel_scale * DRIVER_MAX_VEL_RAD_S`` rate limiter -> ``data.ctrl``
-    * camera: ``MuJoCoStretchedTopCam`` 1280x720 -> 640x480 + lighting +-20 % + noise sigma 8
-    * judge: ``PickPlaceJudge`` (identical rules to the env)
-    * optional rigid-cube encoder stop: ``q_meas[5] = max(q_meas[5], rigid_q5_fixed_rad)``
-      while both jaws touch the cube.
-    """
+    """Simulate the week6 driver and week7 camera and state sample ages."""
 
     is_simulated = True
 
@@ -147,12 +141,8 @@ class PureRLLoopbackBackend:
         self,
         *,
         config_path: Optional[str | Path] = None,
-        latency_ms: float = 50.0,
-        vel_scale: float = 0.7,
-        rigid_q5_fixed_rad: Optional[float] = None,
-        brightness_range: tuple[float, float] = (0.80, 1.20),
-        noise_sigma: float = 8.0,
-        cube_height_offset_m: float = 0.015,
+        dr_config: Optional[DRConfig] = None,
+
         color: str = "green",
         allow_official_seeds: bool = False,
     ) -> None:
@@ -169,22 +159,17 @@ class PureRLLoopbackBackend:
         self.q_ready = self.env.q_ready.copy()
         self.timestep = float(self.model.opt.timestep)
 
-        self.latency_ms = float(latency_ms)
-        self.vel_scale = float(vel_scale)
-        self.rigid_q5_fixed_rad = None if rigid_q5_fixed_rad is None else float(rigid_q5_fixed_rad)
-        self._delay_steps = int(round((self.latency_ms * 1e-3) / self.timestep))
+        self.dr_config = dr_config if dr_config is not None else DRConfig.latency()
         self._driver_phase = 0
 
         mujoco.mj_forward(self.model, self.data)
         self.homography: HomographyCalibrator = calibrate_from_mujoco_camera(
-            self.model, self.data, cube_height_offset_m=cube_height_offset_m
+            self.model, self.data, cube_height_offset_m=2 * CUBE_HALF  # PDF cube top above board
         )
         self.sim_cam = MuJoCoStretchedTopCam(
             self.model,
             capture_wh=(1280, 720),
             output_wh=(640, 480),
-            brightness_range=brightness_range,
-            noise_sigma=noise_sigma,
         )
         color_name = color or "green"
         self.vision = HybridCubeVision(
@@ -194,13 +179,10 @@ class PureRLLoopbackBackend:
             hsv_ranges=HSV_COLOR_PRESETS[color_name],
             sim_cam=self.sim_cam,
         )
-        self.judge = PickPlaceJudge()
         self._step_contacts = SimStepContacts(self.mon)
-        self._substeps = 0
+        self._vision_data = mujoco.MjData(self.model)
+        self._vision_read_substep = self._joint_read_substep = FRAME_SKIP
         self._start_episode_judgement()
-        self._driver_cmd = self.q_ready.copy()
-        self._cmd_queue: deque[np.ndarray] = deque([self.q_ready.copy()])
-        self._last_target = self.q_ready.copy()
         self._t0 = 0.0
         self._spawn = (0.30, 0.0, 0.0)
         self.last_debug_image: Optional[np.ndarray] = None
@@ -210,10 +192,8 @@ class PureRLLoopbackBackend:
     def reset(self, seed: int) -> tuple[float, float, float]:
         _obs, info = self.env.reset(seed=int(seed), options={"reset_stage": "ready"})
         self._spawn = (float(info["spawn_xy"][0]), float(info["spawn_xy"][1]), float(info["spawn_yaw_rad"]))
-        self.sim_cam.set_rng(int(seed) * 31 + 7)
-        self._driver_cmd = self.q_ready.copy()
-        self._cmd_queue = deque([self.q_ready.copy() for _ in range(max(1, self._delay_steps))])
-        self._last_target = self.q_ready.copy()
+        rng = np.random.default_rng([seed, 101])
+        self._vision_read_substep, self._joint_read_substep = self.dr_config.sample_read_substeps(rng, self.timestep)
         self._t0 = float(self.data.time)
         self._driver_phase = 0
         self._start_episode_judgement()
@@ -235,6 +215,8 @@ class PureRLLoopbackBackend:
         self._min_monitor_clear_mm = self.mon.min_monitor_clearance_mm(self.data)
         self._robot_floor = False
         self._monitor_hit = False
+        self._joint_sample = self.get_joint_positions()
+        self._capture_camera_state()
 
     @property
     def spawn(self) -> tuple[float, float, float]:
@@ -242,12 +224,20 @@ class PureRLLoopbackBackend:
 
     # ------------------------------------------------------------- RobotBackend
     def get_joint_positions(self) -> np.ndarray:
-        q = self.data.qpos[self.ik.qadr].astype(np.float64).copy()
-        if self.rigid_q5_fixed_rad is not None:
-            c = self.mon.contacts(self.data)
-            if c["fixed"] and c["moving"]:
-                q[5] = max(float(q[5]), self.rigid_q5_fixed_rad)
-        return q
+        return self.data.qpos[self.ik.qadr]
+
+    def get_joint_observation(self) -> np.ndarray:
+        return self._joint_sample.copy()
+
+    def _capture_camera_state(self) -> None:
+        self._vision_data.qpos[:] = self.data.qpos
+        mujoco.mj_forward(self.model, self._vision_data)
+
+    def _capture_observation(self, substep: int) -> None:
+        if substep == self._joint_read_substep:
+            self._joint_sample = self.get_joint_positions()
+        if substep == self._vision_read_substep:
+            self._capture_camera_state()
 
     def get_time_s(self) -> float:
         return float(self.data.time - self._t0)
@@ -257,29 +247,30 @@ class PureRLLoopbackBackend:
 
     def send_joint_target(self, q6: np.ndarray, dt_s: float) -> None:
         target = np.clip(np.asarray(q6, dtype=np.float64).reshape(6), self.ik.ranges[:, 0], self.ik.ranges[:, 1])
-        self._last_target = target.copy()
         n_sub = int(round(float(dt_s) / self.timestep))
         for _ in range(n_sub):
-            if self._delay_steps <= 0:
-                delayed = target
-            else:
-                self._cmd_queue.append(target.copy())
-                if len(self._cmd_queue) > self._delay_steps:
-                    delayed = self._cmd_queue.popleft()
-                else:
-                    delayed = self._cmd_queue[0]
+            if self._judge_active and self.judge.done:
+                break
+            if self._judge_active and self._substeps == 0:
+                self._capture_observation(0)
             if self._driver_phase == 0:
-                self._driver_cmd = driver_rate_limit(self._driver_cmd, delayed, self.env._driver_dt)
-                self.data.ctrl[self.env.act_ids] = self._driver_cmd
+                self.data.ctrl[self.env.act_ids] = driver_rate_limit(
+                    self.data.ctrl[self.env.act_ids], target, self.env._driver_dt
+                )
             self._driver_phase = (self._driver_phase + 1) % self.env._driver_substeps
             mujoco.mj_step(self.model, self.data)
-            if not self._judge_active or self.judge.done:
+
+            if not self._judge_active:
                 continue
             self._step_contacts.observe_substep(self.data)
             self._substeps += 1
-            if self._substeps % FRAME_SKIP == 0:
-                facts = self._step_contacts.finish(self.data, self.cube_visibility())
+            self._capture_observation(self._substeps)
+            if self._substeps == FRAME_SKIP:
+                mujoco.mj_kinematics(self.model, self.data)
+                visible, _ = cube_top_visible(self.model, self.data)
+                facts = self._step_contacts.finish(self.data, visible)
                 self.judge.advance(facts)
+                self._substeps = 0
                 self._margin_mm = facts.margin_mm
                 self._min_monitor_clear_mm = min(
                     self._min_monitor_clear_mm, self.mon.min_monitor_clearance_mm(self.data)
@@ -288,11 +279,10 @@ class PureRLLoopbackBackend:
                 self._monitor_hit |= facts.robot_monitor
 
     def get_camera_frame(self) -> Optional[np.ndarray]:
-        return self.sim_cam.render_bgr(self.data, apply_perturbation=True)
+        return self.sim_cam.render_bgr(self._vision_data)
 
     def cube_visibility(self) -> bool:
-        mujoco.mj_kinematics(self.model, self.data)
-        return cube_top_visible(self.model, self.data)[0]
+        return cube_top_visible(self.model, self._vision_data)[0]
 
     def get_yolo_detection(self) -> tuple[bool, Optional[list[float]], float]:
         return False, None, 0.0
@@ -337,10 +327,9 @@ class PureRLLoopbackBackend:
             "has_lifted": bool(j.lifted),
             "ever_lifted": bool(j.ever_lifted),
             "lift_reset_count": int(j.lift_reset_count),
-            "spawn": tuple(float(v) for v in self._spawn),
-            "latency_ms": self.latency_ms,
-            "vel_scale": self.vel_scale,
-            "rigid_q5_fixed_rad": self.rigid_q5_fixed_rad,
+            "spawn": self._spawn,
+            "vision_latency_s": (FRAME_SKIP - self._vision_read_substep) * self.timestep,
+            "joint_latency_s": (FRAME_SKIP - self._joint_read_substep) * self.timestep,
         }
 
     def close(self) -> None:
@@ -429,7 +418,8 @@ class PureRLRealController:
             if not is_dry:
                 backend.send_joint_target(q, self.config.tick_dt_s)
             return
-        backend.send_joint_target(q, 0.0)  # ROS 2 backend skips publishing itself in dry-run
+        if not is_dry:
+            backend.send_joint_target(q, 0.0)
         if deadline is not None:
             remain = deadline - time.monotonic()
             if remain > 0.0:
@@ -441,22 +431,19 @@ class PureRLRealController:
         if np.any(q < self._lo - 1e-6) or np.any(q > self._hi + 1e-6):
             raise SafetyViolationError(f"Joint target out of range: {np.round(q, 4).tolist()}")
 
-    def _move_to_ready(self, backend: Any, q_from: np.ndarray, *, is_dry: bool) -> None:
-        """Setup-only linear move (half nominal speed) to the trained ready pose."""
-        dq = np.abs(self.q_ready - q_from)
-        vmax = self.config.move_to_ready_speed_frac * np.minimum(DRIVER_MAX_VEL_RAD_S, self.config.effective_max_vel_rad_s)
-        dur = max(1.0, float(np.max(dq / np.maximum(vmax, 1e-6))))
-        n = max(1, int(math.ceil(dur * self.config.publish_hz)))
-        t_start = time.monotonic()
-        for k in range(1, n + 1):
+    def _move_to_ready(self, backend: Any, q_from: np.ndarray) -> None:
+        """Send the course ready setpoint and wait for encoder feedback before the episode."""
+        travel_s = float(np.max(np.abs(self.q_ready - q_from) / self.config.effective_max_vel_rad_s))
+        timeout_s = travel_s + self.config.comm_timeout_s + JOINT_STATE_PERIOD_S
+        deadline = time.monotonic() + timeout_s
+        self._check_target(self.q_ready)
+        while time.monotonic() < deadline:
             backend.check_watchdog()
-            q = q_from + (k / n) * (self.q_ready - q_from)
-            self._check_target(q)
-            self._publish(backend, q, deadline=t_start + k * self.config.tick_dt_s, is_dry=is_dry)
-        n_settle = int(round(0.3 * self.config.publish_hz))
-        t_start = time.monotonic()
-        for k in range(1, n_settle + 1):
-            self._publish(backend, self.q_ready, deadline=t_start + k * self.config.tick_dt_s, is_dry=is_dry)
+            next_tick = time.monotonic() + self.config.tick_dt_s
+            self._publish(backend, self.q_ready, deadline=next_tick, is_dry=False)
+            if np.all(np.abs(backend.get_joint_positions() - self.q_ready) <= ENCODER_STEP_RAD):
+                return
+        raise SafetyViolationError("Ready pose was not reached")
 
     def _detect(self, backend: Any, frame: Optional[np.ndarray]) -> VisionDetection:
         if frame is None:
@@ -478,8 +465,8 @@ class PureRLRealController:
             backend.check_watchdog()
             frame = backend.get_camera_frame()
             flt.push(self._detect(backend, frame))
-            if i + 1 < n:
-                self._publish(backend, q_hold, deadline=t_start + (i + 1) * self.config.tick_dt_s, is_dry=is_dry)
+            if i + 1 < n and not self._is_sim(backend):
+                self._publish(backend, q_hold, deadline=t_start + (i + 1) * VISION_PERIOD_S, is_dry=is_dry)
         return flt.aggregate()
 
     # ------------------------------------------------------------------ episode
@@ -516,17 +503,17 @@ class PureRLRealController:
         try:
             backend.check_watchdog()
             q_init = np.asarray(backend.get_joint_positions(), dtype=np.float64).reshape(6)
-            far_from_ready = float(np.max(np.abs(q_init - self.q_ready))) > 0.02
-            if far_from_ready and cfg.move_to_ready_first and not is_dry:
-                self._move_to_ready(backend, q_init, is_dry=is_dry)
+            far_from_ready = bool(np.any(np.abs(q_init - self.q_ready) > ENCODER_STEP_RAD))
+            if far_from_ready and not is_dry:
+                if not cfg.move_to_ready_first or is_sim:
+                    raise SafetyViolationError("Start the episode from the ready pose")
+                self._move_to_ready(backend, q_init)
                 far_from_ready = False
             q_target = q_init.copy() if far_from_ready and is_dry else self.q_ready.copy()
 
             # ---- initial observation ----
             self.vision.reset_observation()
             init_det = self._init_observation(backend, q_target, is_dry=is_dry)
-            if not init_det.detected:
-                return _result(False, "initial_cube_not_detected", backend.get_time_s())
             init_area = float(init_det.contour_area_px)
             observation = self.vision.update_observation(init_det)
             if hasattr(backend, "reset_clock"):
@@ -537,18 +524,21 @@ class PureRLRealController:
             q_prev: Optional[np.ndarray] = None
             hist: list[np.ndarray] = []
             loop_t0 = time.monotonic()
-            max_steps = min(MAX_STEPS, int(round(cfg.max_time_s / DT)))
+            time_limit = min(cfg.max_time_s, EPISODE_TIME_LIMIT_S)
+            max_steps = min(MAX_STEPS, int(time_limit / DT + 1e-9))  # Clock and division roundoff
 
-            while t < max_steps:
+            while t < max_steps and not judge.done:
                 step_t0 = loop_t0 + t * DT
                 backend.check_watchdog()
                 q_meas = np.asarray(backend.get_joint_positions(), dtype=np.float64).reshape(6)
                 tcp_meas = self.ik.eef_for_joints(q_meas)
-                if float(backend.get_time_s()) >= cfg.max_time_s:
+                q_obs = backend.get_joint_observation() if hasattr(backend, "get_joint_observation") else q_meas
+                tcp_obs = self.ik.eef_for_joints(q_obs)
+                if backend.get_time_s() >= time_limit:
                     break
                 if not hist:
                     # replicate padding (identical to env.reset)
-                    snap0 = self.obs_builder.make_snap(q_meas, prev_action)
+                    snap0 = self.obs_builder.make_snap(q_obs, prev_action)
                     hist = [snap0, snap0.copy()]
 
                 frame = backend.get_camera_frame()
@@ -557,8 +547,6 @@ class PureRLRealController:
                     observation = self.vision.update_observation(det)
                 lat_xy, lat_yaw, all_visible = observation
 
-                if judge.done:
-                    break
                 if not is_sim and frame is not None:
                     if all_visible:
                         _, vision_margin, _ = self.vision.check_cube_in_target(frame, det=det)
@@ -569,9 +557,9 @@ class PureRLRealController:
 
                 # ---- 3. 57D observation (same ObservationBuilder as the env) ----
                 actor_obs = self.obs_builder.build(
-                    q_meas=q_meas,
+                    q_meas=q_obs,
                     q_meas_prev=q_prev,
-                    tcp_meas=tcp_meas,
+                    tcp_meas=tcp_obs,
                     cube_xy=np.asarray(lat_xy, dtype=np.float64),
                     cube_yaw=float(lat_yaw),
                     all_visible=all_visible,
@@ -584,7 +572,7 @@ class PureRLRealController:
                 a = self._predict(actor_obs)
 
                 # history push: snap(t) with a_{t-1} (env.step order)
-                snap_t = self.obs_builder.make_snap(q_meas, prev_action)
+                snap_t = self.obs_builder.make_snap(q_obs, prev_action)
                 hist = [snap_t, hist[0]]
 
                 qpos = self._ref_env.data.qpos
@@ -595,6 +583,8 @@ class PureRLRealController:
                 collision_rejected_steps += int(res.collision_rejected)
                 ik_rejected_steps += int(res.ik_rejected)
 
+                if not is_sim and backend.get_time_s() + DT > time_limit:
+                    break
                 for k in range(1, cfg.ticks_per_step + 1):
                     self._publish(backend, q_target, deadline=step_t0 + k * cfg.tick_dt_s, is_dry=is_dry)
                 if not is_sim:
@@ -606,9 +596,9 @@ class PureRLRealController:
                         facts = StepFacts()
                     if all_visible:
                         facts.out_of_workspace |= not cube_xy_in_workspace(lat_xy)
-                    facts.all_visible = all_visible
+                    facts.all_visible = bool(backend.get_yolo_detection()[0])
                     judge.advance(facts)
-                if not is_sim and time.monotonic() > step_t0 + DT + 0.010:
+                if not is_sim and time.monotonic() > step_t0 + DT + cfg.tick_dt_s:
                     overruns += 1
                     loop_t0 = time.monotonic() - (t + 1) * DT  # re-anchor after an overrun
 
@@ -624,11 +614,11 @@ class PureRLRealController:
                         "hold": judge.hold_steps,
                     })
                 prev_action = a
-                q_prev = q_meas
+                q_prev = q_obs
                 t += 1
 
             elapsed = float(backend.get_time_s())
-            if judge.success:
+            if judge.success and within_time(elapsed):
                 success, reason = True, "success_2s_hold"
             elif judge.failure_reason:
                 success, reason = False, judge.failure_reason
@@ -680,9 +670,7 @@ def run_sim_loopback(args: argparse.Namespace) -> int:
         override_max_vel_rad_s=tuple(args.max_vel) if args.max_vel else None,
     )
     backend = PureRLLoopbackBackend(
-        latency_ms=float(args.latency_ms),
-        vel_scale=float(args.vel_scale),
-        rigid_q5_fixed_rad=args.rigid_q5,
+        dr_config=DRConfig.clean() if args.clean_sensors else DRConfig.latency(),
         color=args.color or "green",
     )
     policy_path = _resolve_policy(args)
@@ -706,7 +694,7 @@ def run_sim_loopback(args: argparse.Namespace) -> int:
     finally:
         ctrl.close()
         backend.close()
-    print(f"[SimLoopback] {n_ok}/{len(seeds)} success (latency={args.latency_ms}ms vel_scale={args.vel_scale})", flush=True)
+    print(f"[SimLoopback] {n_ok}/{len(seeds)} success", flush=True)
     return 0 if n_ok == len(seeds) else 1
 
 
@@ -794,9 +782,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--policy", default=None, help="explicit policy .zip (overrides --run/--model)")
     p.add_argument("--driver", choices=tuple(DRIVER_PROFILES), default="arm_driver")
     p.add_argument("--color", type=str, default="", help="cube color preset override")
-    p.add_argument("--latency-ms", type=float, default=50.0, help="loopback command latency (ms)")
-    p.add_argument("--vel-scale", type=float, default=0.7, help="loopback driver speed scale")
-    p.add_argument("--rigid-q5", type=float, default=None, help="loopback rigid-cube q5 encoder stop (rad)")
+    p.add_argument("--clean-sensors", action="store_true", help="loopback with zero observation latency")
     p.add_argument("--seed", type=int, default=100, help="loopback dev seed (>= 100)")
     p.add_argument("--n-episodes", type=int, default=1)
     p.add_argument("--max-vel", type=float, nargs=6, default=None, help="override driver max_vel_rad_s (6 values)")

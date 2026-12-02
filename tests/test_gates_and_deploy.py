@@ -60,13 +60,9 @@ def _tiny_sac(environment: PureRLPickPlace20HzEnv, path: Path, version: str | No
     return path.with_suffix(".zip")
 
 
-def test_threshold_counts_match_design() -> None:
-    assert G._need(30, G.CLEAN_FRAC) == 29
-    assert G._need(30, G.STD_FRAC) == 28
-    assert G._need(30, G.HARD_FRAC) == 25
-    assert G._need(30, G.LOOPBACK_FRAC) == 28
-    assert G._need(30, G.RIGID_FRAC) == 27
-    assert G._need(3, G.CLEAN_FRAC) == 3
+def test_threshold_counts_match_pdf() -> None:
+    assert G._need(30, G.PASS_FRAC) == 24
+    assert G._need(10, G.PASS_FRAC) == 8
 
 
 def test_gate0_zero_and_random_pass(env: PureRLPickPlace20HzEnv) -> None:
@@ -114,7 +110,7 @@ def test_loopback_controller_short_episode() -> None:
             assert obs.shape == (ACTOR_OBS_SIZE,) and obs.dtype == np.float32
             return np.zeros(6, dtype=np.float32), None
 
-    backend = PureRLLoopbackBackend(latency_ms=50.0, vel_scale=0.7)
+    backend = PureRLLoopbackBackend(dr_config=DRConfig.latency())
     ctrl = PureRLRealController(
         vision=backend.vision, policy_model=ZeroPolicy(), config=PureRLControllerConfig(max_time_s=1.0)
     )
@@ -186,31 +182,27 @@ def _crit(g: G.GateResult, name: str) -> G.Criterion:
     return next(c for c in g.criteria if c.name == name)
 
 
-def _run_gate2(counts=(29, 28, 25), **mode_overrides: dict) -> G.GateResult:
+def _run_gate2(counts=(24, 24), **mode_overrides: dict) -> G.GateResult:
     results = {
         mode: (_summary(mode, k, **mode_overrides.get(mode, {})), [])
-        for mode, k in zip(("clean", "std_stress", "hard_stress"), counts)
+        for mode, k in zip(("clean", "latency"), counts)
     }
     g, summaries, _ = G.gate2_performance(object(), None, DEV30, _dev_only_evaluate(results, []))
-    assert set(summaries) == {"clean", "std_stress", "hard_stress"}
+    assert set(summaries) == {"clean", "latency"}
     return g
 
 
 def test_gate2_passes_exactly_at_count_thresholds() -> None:
     assert _run_gate2().passed is True
-    # Hard-Stress collisions are reported in the summary but are not a Gate 2 criterion.
-    assert _run_gate2(hard_stress={"collision_rate": 0.1}).passed is True
 
 
 @pytest.mark.parametrize(
     "counts, overrides, failing",
     [
-        ((28, 28, 25), {}, "clean success"),
-        ((29, 27, 25), {}, "std_stress success"),
-        ((29, 28, 24), {}, "hard_stress success"),
-        ((29, 28, 25), {"clean": {"mean_margin_mm": 5.99}}, "clean mean margin"),
-        ((29, 28, 25), {"std_stress": {"collision_rate": 1 / 30}}, "std_stress collision"),
-        ((29, 28, 25), {"hard_stress": {"monitor_hit_rate": 1 / 30}}, "hard_stress monitor hit"),
+        ((23, 24), {}, "clean success"),
+        ((24, 23), {}, "latency success"),
+        ((24, 24), {"clean": {"collision_rate": 1 / 30}}, "clean collision"),
+        ((24, 24), {"latency": {"collision_rate": 1 / 30}}, "latency collision"),
     ],
 )
 def test_gate2_fails_below_threshold(counts, overrides, failing) -> None:
@@ -219,34 +211,20 @@ def test_gate2_fails_below_threshold(counts, overrides, failing) -> None:
     assert [c.name for c in g.criteria if c.passed is False] == [failing]
 
 
-def _run_gate3(k: int, far: int, injected: int = 9, collisions: int = 0):
-    rows = [
-        {
-            "seed": seed,
-            "is_success": i < k,
-            "spawn_x": 0.32 if i < far else 0.28,
-            "empty_grip_injected": i < injected,
-            "collision": i < collisions,
-        }
-        for i, seed in enumerate(G.GATE3_SEEDS)
-    ]
+def test_gate3_is_diagnostic() -> None:
+    rows = [{"cube_displaced": i == 0} for i in range(len(G.GATE3_SEEDS))]
     calls: list = []
-    g, _, _ = G.gate3_recovery(object(), None, _dev_only_evaluate({"gate3_recovery": ({"successes": k}, rows)}, calls))
-    return g, calls
-
-
-def test_gate3_judgement() -> None:
-    g, calls = _run_gate3(k=6, far=2)
+    g, _, _ = G.gate3_recovery(
+        object(), None, _dev_only_evaluate({"gate3_recovery": ({"successes": 0}, rows)}, calls)
+    )
     assert g.passed is True
-    assert calls == [("gate3_recovery", G.GATE3_SEEDS, {"empty_grip_disp_m": G.GATE3_DISP_M})]
-    assert _run_gate3(k=5, far=2)[0].passed is False  # < 6/9
-    assert _run_gate3(k=6, far=1)[0].passed is False  # < 2 far successes
-    assert _run_gate3(k=9, far=9, injected=8)[0].passed is False  # displacement must hit every episode
-    assert _run_gate3(k=9, far=9, collisions=1)[0].passed is False
+    assert calls == [("gate3_recovery", G.GATE3_SEEDS, {"cube_displacement_m": G.GATE3_DISP_M})]
+    assert _crit(g, "displacements injected").value == f"1/{len(rows)}"
 
 
 class _FakeLoopbackBackend:
-    def __init__(self, *, latency_ms: float, vel_scale: float, **_kw: Any) -> None:
+    def __init__(self, *, dr_config: DRConfig, **_kw: Any) -> None:
+        assert dr_config.enabled
         self.vision = object()
         self.seed = -1
 
@@ -261,7 +239,7 @@ class _FakeLoopbackBackend:
 
 def _fake_controller_cls(n_fail: int = 0, rms_da: float = 0.10, **sm_extra: Any):
     class _FakeController:
-        def __init__(self, *, vision: Any, policy_model: Any, config: PureRLControllerConfig) -> None:
+        def __init__(self, **_kwargs) -> None:
             pass
 
         def run_episode(self, backend: _FakeLoopbackBackend) -> SimpleNamespace:
@@ -285,59 +263,25 @@ def _fake_controller_cls(n_fail: int = 0, rms_da: float = 0.10, **sm_extra: Any)
     return _FakeController
 
 
-def _run_gate4(monkeypatch, *, clean_k: int = 30, rigid_k: int = 30, pass_clean: bool = True, **ctrl_kw: Any):
+def _run_gate4(monkeypatch, **ctrl_kw: Any):
     monkeypatch.setattr(rc_mod, "PureRLLoopbackBackend", _FakeLoopbackBackend)
     monkeypatch.setattr(rc_mod, "PureRLRealController", _fake_controller_cls(**ctrl_kw))
-    clean = _summary("clean", clean_k)
-    results = {
-        "clean": (clean, [{"mode": "clean"}] * 30),
-        "gate4_rigid_q5": (_summary("gate4_rigid_q5", rigid_k), [{"mode": "gate4_rigid_q5"}] * 30),
-    }
-    calls: list = []
-    g, summaries, rows = G.gate4_loopback(
-        object(), None, DEV30, _dev_only_evaluate(results, calls), clean if pass_clean else None, log=lambda _m: None
-    )
-    return g, summaries, rows, calls
+    return G.gate4_loopback(object(), SimpleNamespace(config_path=None), DEV30, log=lambda _m: None)
 
 
-@pytest.mark.parametrize(
-    "clean_k, rigid_k, drop_ok",
-    [(30, 30, True), (30, 29, True), (30, 28, False), (29, 28, True), (29, 27, False)],
-)
-def test_gate4_rigid_stop_drop_allows_exactly_one_of_thirty(monkeypatch, clean_k, rigid_k, drop_ok) -> None:
-    g, _, _, _ = _run_gate4(monkeypatch, clean_k=clean_k, rigid_k=rigid_k)
-    assert _crit(g, "rigid-stop drop vs clean").passed is drop_ok
-    assert _crit(g, "rigid-stop success").passed is (rigid_k >= 27)
-    assert g.passed is (drop_ok and rigid_k >= 27)
-
-
-def test_gate4_standalone_runs_and_stores_clean(monkeypatch) -> None:
-    g, summaries, rows, calls = _run_gate4(monkeypatch, pass_clean=False)
-    assert g.passed is True
-    assert [c[0] for c in calls] == ["clean", "gate4_rigid_q5"]
-    assert summaries["clean"]["successes"] == 30
-    assert set(summaries) == {"gate4_loopback_50ms", "gate4_loopback_80ms", "clean", "gate4_rigid_q5"}
-    assert sum(r["mode"] == "clean" for r in rows) == 30  # summaries and rows stay consistent
-
-    _, summaries2, _, calls2 = _run_gate4(monkeypatch, pass_clean=True)
-    assert [c[0] for c in calls2] == ["gate4_rigid_q5"]  # Gate 2's clean result is reused
-    assert "clean" not in summaries2
-
-
-def test_gate4_loopback_thresholds(monkeypatch) -> None:
-    assert _run_gate4(monkeypatch, n_fail=2)[0].passed is True  # 28/30
-    g, _, _, _ = _run_gate4(monkeypatch, n_fail=3)  # 27/30
-    assert _crit(g, "loopback 50 ms success").passed is False
-    assert _crit(g, "loopback 80 ms success").passed is False
-    g, _, _, _ = _run_gate4(monkeypatch, rms_da=0.25)
-    assert _crit(g, "loopback 50 ms RMS(Δa) max").passed is False
+def test_gate4_loopback_threshold_and_reported_oscillation(monkeypatch) -> None:
+    g, summaries, rows = _run_gate4(monkeypatch, n_fail=6, rms_da=0.5)
+    assert g.passed and len(rows) == 30
+    assert summaries["gate4_loopback"]["successes"] == 24
+    assert summaries["gate4_loopback"]["mean_rms_da"] == 0.5
+    assert not _run_gate4(monkeypatch, n_fail=7)[0].passed
 
 
 @pytest.mark.parametrize("flag", ["abnormal_collision", "robot_floor", "monitor_hit"])
 def test_gate4_collision_flag_sources(monkeypatch, flag) -> None:
-    g, _, rows, _ = _run_gate4(monkeypatch, **{flag: True})
-    assert _crit(g, "loopback 50 ms collision").passed is False
-    assert all(r["collision"] for r in rows if r["mode"].startswith("gate4_loopback"))
+    g, _, rows = _run_gate4(monkeypatch, **{flag: True})
+    assert _crit(g, "loopback collision").passed is False
+    assert all(r["collision"] for r in rows)
 
 
 # =============================================================================
@@ -464,14 +408,14 @@ class _EnvLatchVision:
         pass
 
     def _det(self) -> VisionDetection:
-        xy = self.env._latched_xy
-        return VisionDetection(detected=True, x_m=float(xy[0]), y_m=float(xy[1]), yaw_mod_90_rad=self.env._latched_yaw, contour_area_px=400.0)
+        xy = self.env.cube_observation.xy
+        return VisionDetection(detected=True, x_m=float(xy[0]), y_m=float(xy[1]), yaw_mod_90_rad=self.env.cube_observation.yaw, contour_area_px=400.0)
 
     def detect(self, _frame: np.ndarray, **_kw: Any) -> VisionDetection:
         return self._det()
 
     def update_observation(self, _det: VisionDetection):
-        return self.env._latched_xy.copy(), float(self.env._latched_yaw), self.env.all_visible
+        return self.env.cube_observation.xy.copy(), float(self.env.cube_observation.yaw), self.env.all_visible
 
     def check_cube_in_target(self, _frame: np.ndarray, *, det: VisionDetection | None = None, **_kw: Any):
         return False, -99.0, det if det is not None else self._det()
@@ -494,7 +438,7 @@ class _RecordingPolicy:
 
 
 class _LockstepEnvBackend:
-    """Backend whose sensors are the env itself: every completed 5-tick 50 Hz command block
+    """Backend whose sensors are the env itself: every completed 5-tick 100 Hz command block
     advances the env by exactly one ``env.step`` with the action the controller just took."""
 
     is_simulated = True

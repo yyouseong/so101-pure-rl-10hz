@@ -2,7 +2,7 @@
 # Policy: standard SB3 SAC("MlpPolicy") actor observations (outputs/<run>/policy_best.zip)
 
 driver:
-  default: "arm_driver"          # 기본: Week 6 arm_driver (50 Hz). arm_io는 max_vel 상향 시에만 허용
+  default: "arm_driver"          # 기본: Week 6 arm_driver (100 Hz control, 50 Hz state publish). arm_io는 max_vel 상향 시에만 허용
   profiles:
     arm_driver:
       max_vel_rad_s: [1.0, 1.0, 1.0, 1.5, 2.0, 2.0]

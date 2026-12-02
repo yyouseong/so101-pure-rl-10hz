@@ -125,3 +125,29 @@ def test_scripted_trajectory_potential_and_return() -> None:
     reward, terms = compute_step_reward(1.0, 2.0, gamma=gamma, success=False, failed=True)
     assert terms["failure"] == -FAILURE_PENALTY
     assert reward == pytest.approx(DISTANCE_WEIGHT * (gamma * 2 - 1) - FAILURE_PENALTY)
+
+
+def test_placement_while_still_touching_stays_in_release_stage() -> None:
+    from pure_rl.judge import PickPlaceJudge, StepFacts
+    from pure_rl.reward import PickPlacePotential
+    from pure_rl.vision import N_VISIBILITY_RAYS
+
+    judge = PickPlaceJudge()
+    model = PureRLPickPlace20HzEnv()
+    try:
+        lower, upper = model.action_interface.ranges[-1]
+        potential = PickPlacePotential(CUBE_HALF, SURFACE_Z, upper)
+        placed = potential.place_pose
+        judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
+        potential.observe(judge, both_jaws=True, cube=placed, pocket=placed, grip=lower, n_visible=N_VISIBILITY_RAYS)
+
+        for _ in range(HOLD_STEPS_REQUIRED):
+            judge.advance(StepFacts(cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
+            holding = potential.observe(
+                judge, both_jaws=False, cube=placed, pocket=placed, grip=(lower + upper) / 2,
+                n_visible=N_VISIBILITY_RAYS,
+            )
+            assert holding.stage == 3 and holding.terms["opening"] == pytest.approx(0.5)
+            assert not judge.success
+    finally:
+        model.close()

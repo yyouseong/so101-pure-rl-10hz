@@ -187,7 +187,7 @@ class ActionInterface:
         return ActionResult(q_target=q_new, ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=False)
 
 
-def driver_rate_limit(ctrl: np.ndarray, q_target: np.ndarray, dt: float, vel_scale: float = 1.0) -> np.ndarray:
+def driver_rate_limit(ctrl: np.ndarray, q_target: np.ndarray, dt: float) -> np.ndarray:
     """week6 arm_driver: per control tick the command moves at most ``max_vel * dt`` toward the target."""
-    step = DRIVER_MAX_VEL_RAD_S * float(dt) * float(vel_scale)
+    step = DRIVER_MAX_VEL_RAD_S * float(dt)
     return np.asarray(ctrl, dtype=np.float64) + np.clip(np.asarray(q_target) - np.asarray(ctrl), -step, step)

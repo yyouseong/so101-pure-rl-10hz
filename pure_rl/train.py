@@ -1,23 +1,4 @@
-"""Train and save the 20 Hz 6-DOF Pick-and-Place pure-RL SAC policy (Week 11 train.py style).
-
-Uses 100% standard Stable-Baselines3 ``SAC("MlpPolicy", ...)`` with no demos, no BC warmstart,
-and no custom policy/algorithm subclasses. Every episode starts from the empty-gripper ``ready``
-pose; the performance-gated DR curriculum ``pure_rl.curriculum.GatedCurriculum`` moves the training
-envs L4 ReadyClean -> L5 PhaseB_DR (DR ramp) -> L6 PhaseC_ExtDR.
-
-Training additions (all callbacks only; the saved artifact stays a plain SAC ``.zip``):
-- ``EntropyFloorCallback``: clamps SAC's ``log_ent_coef`` to ``log(floor)``; floor = 0.02 before
-  ``PHASE_C_LEVEL``, linearly annealed 0.02 -> 0.005 over the remaining budget once it starts.
-  ``--max-ent-coef m`` (or ``training.max_ent_coef``) also clamps ``log_ent_coef <= log(m)``.
-- ``GatedCurriculumCallback``: rolling success/lift gates; broadcasts ``set_curriculum_override``
-  to every vectorized env on each level/sub-step advance.
-- Every periodic trigger uses ``num_timesteps - last >= interval`` (``num_timesteps`` advances
-  by ``n_envs`` per callback call, so ``% interval == 0`` would silently skip triggers).
-- Persistent spawn-context ``EvalWorkerPool`` for ``[VAL]`` (Clean + Std-Stress in parallel).
-- n_envs 48 / gradient_steps 24 / batch 1024 defaults; ``--n-envs`` auto-scales gradient steps
-  to ``round(0.75 * n_envs)``.
-- ``--obs-mode privileged``: 76D teacher (``pure_rl_6dof_20hz_teacher_v3``, never deployable).
-"""
+"""Train a standard SB3 SAC policy from ready with camera and joint-state latency."""
 
 from __future__ import annotations
 
@@ -39,14 +20,13 @@ from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 import yaml
-from stable_baselines3.common.callbacks import BaseCallback
 
 from . import PROJECT_ROOT
-from .curriculum import FIRST_LEVEL, LEVELS, PHASE_B_LEVEL, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
 from .reward import REWARD_VERSION
-from .env import RESET_STAGES, DRConfig, PureRLPickPlace20HzEnv, load_config
+from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
+from .gates import PASS_FRAC
 from .evaluate import EvalWorkerPool, evaluate_policy_on_seeds
-from .observation import OBS_MODES, TEACHER_ENV_VERSION, expected_version_for_obs_mode  # noqa: F401
+from .observation import OBS_MODES, expected_version_for_obs_mode
 
 
 def _format_seconds(seconds: float) -> str:
@@ -59,141 +39,13 @@ def _format_seconds(seconds: float) -> str:
     )
 
 
-def _compute_validation_score(c: Dict[str, Any], s: Dict[str, Any]) -> tuple[float, float, float]:
-    c_succ, s_succ = float(c["success_rate"]), float(s["success_rate"])
-    c_col, s_col = float(c["collision_rate"]), float(s["collision_rate"])
+def _compute_validation_score(clean: Dict[str, Any], latency: Dict[str, Any]) -> tuple[float, float, float]:
+    """Prefer lower collision rate, higher success, then progress through the task."""
     return (
-        round(c_succ + s_succ - 2.0 * (c_col + s_col), 4),
-        round(-(c_col + s_col), 4),
-        round(
-            0.5 * (float(c["mean_margin_mm"]) + float(s["mean_margin_mm"]))
-            - 0.1 * (float(c["mean_yaw_dev_deg"]) + float(s["mean_yaw_dev_deg"]))
-            - 2.0 * (float(c["mean_rms_da"]) + float(s["mean_rms_da"])),
-            3,
-        ),
+        -sum(float(result["collision_rate"]) for result in (clean, latency)),
+        sum(float(result["success_rate"]) for result in (clean, latency)),
+        sum(float(result["mean_max_stage"]) for result in (clean, latency)),
     )
-
-
-def resolve_gradient_steps(
-    n_envs: int,
-    cli_n_envs: Optional[int],
-    cli_gradient_steps: Optional[int],
-    cfg_gradient_steps: int,
-) -> int:
-    """Gradient steps per vec-env step.
-
-    1. explicit ``--gradient-steps`` wins;
-    2. else ``--n-envs`` given -> ``1`` if ``n_envs == 1`` else ``max(1, round(0.75 * n_envs))``;
-    3. else the config value (24 for the default ``n_envs = 48``).
-    """
-    if cli_gradient_steps is not None:
-        return int(cli_gradient_steps)
-    if cli_n_envs is not None:
-        n = int(n_envs)
-        if n == 1:
-            return 1
-        return max(1, int(round(0.75 * n)))
-    return int(cfg_gradient_steps)
-
-
-class EntropyFloorCallback(BaseCallback):
-    """Keeps SAC's auto entropy coefficient inside ``[floor, max_ent_coef]`` (plain tensor clamp).
-
-    ``floor = entropy_floor(num_timesteps, phase_c_start_fn(), end_step_fn(), min_ent_coef,
-    min_ent_coef_final)``: ``min_ent_coef`` before Phase C, then linearly annealed to
-    ``min_ent_coef_final``. ``max_ent_coef`` (optional, ``> 0`` and ``>= min_ent_coef``) adds an upper
-    clamp ``log_ent_coef <= log(max_ent_coef)`` so a low-entropy (e.g. DAgger ``log_std = -2.2``) policy
-    cannot drive ``ent_coef`` up and blur itself. ``None`` (default) = floor only (pre-fix behaviour).
-
-    The clamp runs on every callback step (after ``learning_starts``) and once more in
-    ``_on_training_end`` (the last ``SAC.train()`` runs after the last callback step), so the saved
-    ``.zip`` respects the bounds. Only ``log_ent_coef.data`` changes: still a plain SB3 ``SAC``.
-
-    ``phase_c_start_fn`` / ``end_step_fn``: zero-arg callables (default: no Phase C anneal / the
-    model's ``_total_timesteps``). Logs ``train/ent_coef_floor``, ``train/ent_coef_current`` and (when
-    set) ``train/ent_coef_ceil`` every ``log_interval_steps`` timesteps.
-    """
-
-    def __init__(
-        self,
-        min_ent_coef: float = 0.02,
-        min_ent_coef_final: float = 0.005,
-        max_ent_coef: Optional[float] = None,
-        phase_c_start_fn: Optional[Callable[[], Optional[int]]] = None,
-        end_step_fn: Optional[Callable[[], int]] = None,
-        log_interval_steps: int = 1000,
-        verbose: int = 0,
-    ) -> None:
-        super().__init__(verbose)
-        self.min_ent_coef = float(min_ent_coef)
-        self.min_ent_coef_final = float(min_ent_coef_final)
-        if max_ent_coef is not None:
-            max_ent_coef = float(max_ent_coef)
-            if not (math.isfinite(max_ent_coef) and max_ent_coef > 0.0):
-                raise ValueError(f"max_ent_coef must be a positive finite float, got {max_ent_coef!r}")
-            if max_ent_coef < self.min_ent_coef:
-                raise ValueError(
-                    f"max_ent_coef ({max_ent_coef:g}) must be >= min_ent_coef ({self.min_ent_coef:g})"
-                )
-        self.max_ent_coef: Optional[float] = max_ent_coef
-        self.phase_c_start_fn = phase_c_start_fn
-        self.end_step_fn = end_step_fn
-        self.log_interval = max(1, int(log_interval_steps))
-        self._last_log = 0
-        self._floor = float(self.min_ent_coef)
-
-    def _phase_c_start(self) -> Optional[int]:
-        return None if self.phase_c_start_fn is None else self.phase_c_start_fn()
-
-    def _end_step(self) -> int:
-        if self.end_step_fn is not None:
-            return int(self.end_step_fn())
-        return int(getattr(self.model, "_total_timesteps", self.num_timesteps))
-
-    def _clamp(self) -> Any:
-        """Applies the floor / ceiling; returns ``log_ent_coef`` (or ``None`` if nothing was done)."""
-        import torch
-
-        log_ent = getattr(self.model, "log_ent_coef", None)
-        if log_ent is None or self.num_timesteps < self.model.learning_starts:
-            return None
-        self._floor = float(
-            entropy_floor(
-                self.num_timesteps,
-                self._phase_c_start(),
-                self._end_step(),
-                self.min_ent_coef,
-                self.min_ent_coef_final,
-            )
-        )
-        lo = math.log(self._floor)
-        with torch.no_grad():
-            if self.max_ent_coef is None:
-                log_ent.data.clamp_(min=lo)
-            else:
-                hi = math.log(self.max_ent_coef)
-                log_ent.data.clamp_(min=min(lo, hi), max=hi)
-        return log_ent
-
-    def _on_training_start(self) -> None:
-        self._last_log = self.num_timesteps
-
-    def _on_step(self) -> bool:
-        import torch
-
-        log_ent = self._clamp()
-        if log_ent is None:
-            return True
-        if self.num_timesteps - self._last_log >= self.log_interval:
-            self._last_log = self.num_timesteps
-            self.logger.record("train/ent_coef_floor", float(self._floor))
-            if self.max_ent_coef is not None:
-                self.logger.record("train/ent_coef_ceil", float(self.max_ent_coef))
-            self.logger.record("train/ent_coef_current", float(torch.exp(log_ent.detach()).item()))
-        return True
-
-    def _on_training_end(self) -> None:
-        self._clamp()
 
 
 def _make_worker(
@@ -230,8 +82,7 @@ def main() -> None:
         "--gradient-steps",
         type=int,
         default=None,
-        help="Gradient steps per vec-env step. Default: config value (24 for n_envs=48); if --n-envs "
-        "is given and this flag is not, gradient_steps = 1 for n_envs=1 else round(0.75 * n_envs).",
+        help="Gradient steps per vector step (default: one per collected transition).",
     )
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None, help="Learning rate override (default: config)")
@@ -259,23 +110,8 @@ def main() -> None:
         default=None,
         help="SAC target entropy. Default: config training.target_entropy.",
     )
-    parser.add_argument(
-        "--max-ent-coef",
-        type=float,
-        default=None,
-        help="Upper clamp of the auto entropy coefficient (EntropyFloorCallback: log_ent_coef <= log(m)). "
-        "Default: config training.max_ent_coef, else no ceiling. Must be >= min_ent_coef.",
-    )
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--no-early-stop", action="store_true")
-    parser.add_argument(
-        "--start-level",
-        type=int,
-        default=FIRST_LEVEL,
-        choices=list(LEVELS),
-        help=f"Gated-curriculum level to start from (default L{FIRST_LEVEL} ReadyClean; L{PHASE_B_LEVEL} = "
-        f"Phase B DR, L{PHASE_C_LEVEL} = Phase C ext. DR); applied to all envs before the first reset.",
-    )
     args = parser.parse_args()
 
     if args.steps is not None and args.steps <= 0:
@@ -296,13 +132,10 @@ def main() -> None:
         parser.error("--init-ent-coef must be a positive finite float")
     if args.target_entropy is not None and not math.isfinite(args.target_entropy):
         parser.error("--target-entropy must be a finite float")
-    if args.max_ent_coef is not None and not (math.isfinite(args.max_ent_coef) and args.max_ent_coef > 0.0):
-        parser.error("--max-ent-coef must be a positive finite float")
     if args.run_name and Path(args.run_name).name != args.run_name:
         parser.error("--run-name must be a directory name")
     config = load_config(args.config)
     training = config["training"]
-    curriculum_cfg = config.get("curriculum", {})
     obs_mode = str(args.obs_mode)
     env_version = expected_version_for_obs_mode(obs_mode)
 
@@ -311,22 +144,12 @@ def main() -> None:
     device = str(args.device or training.get("device", "auto"))
     n_envs = int(args.n_envs if args.n_envs is not None else training.get("n_envs", 48))
     threads = int(args.threads if args.threads is not None else training.get("threads", 1))
-    batch_size = int(args.batch_size if args.batch_size is not None else training.get("batch_size", 1024))
+    batch_size = int(args.batch_size if args.batch_size is not None else training["batch_size"])
     learning_rate = float(args.lr if args.lr is not None else training.get("learning_rate", 3e-4))
     eval_workers = int(args.eval_workers if args.eval_workers is not None else training.get("eval_workers", 1))
-    gradient_steps = resolve_gradient_steps(
-        n_envs, args.n_envs, args.gradient_steps, int(training.get("gradient_steps", 24))
-    )
+    # Week11 uses one gradient step per transition with one environment.
+    gradient_steps = args.gradient_steps or n_envs * int(training["gradient_steps"])
     learning_starts = int(training["learning_starts"])
-    min_ent_coef = float(training.get("min_ent_coef", 0.02))
-    min_ent_coef_final = float(training.get("min_ent_coef_final", 0.005))
-    max_ent_coef_raw = args.max_ent_coef if args.max_ent_coef is not None else training.get("max_ent_coef", None)
-    max_ent_coef: Optional[float] = None if max_ent_coef_raw is None else float(max_ent_coef_raw)
-    if max_ent_coef is not None:
-        if not (math.isfinite(max_ent_coef) and max_ent_coef > 0.0):
-            parser.error(f"max_ent_coef must be a positive finite float, got {max_ent_coef!r}")
-        if max_ent_coef < min_ent_coef:
-            parser.error(f"max_ent_coef ({max_ent_coef:g}) must be >= min_ent_coef ({min_ent_coef:g})")
     target_entropy_raw = training.get("target_entropy", "auto")
     target_entropy: Any = target_entropy_raw if str(target_entropy_raw) == "auto" else float(target_entropy_raw)
     if args.target_entropy is not None:
@@ -339,8 +162,7 @@ def main() -> None:
             else float(args.init_ent_coef)
         )
     effective_gamma = float(training["gamma"])  # Same discount as the environment reward
-    net_arch =[int(size) for size in training["network_architecture"]]
-    n_critics = int(training.get("n_critics", 3))
+    net_arch = [int(size) for size in training["network_architecture"]]
 
     torch.set_num_threads(threads)
 
@@ -368,7 +190,6 @@ def main() -> None:
                 "environment_version": env_version,
                 "task": config["task"],
                 "reward_version": REWARD_VERSION,
-                "curriculum": curriculum_cfg,
                 "training": training,
                 "effective": {
                     "total_timesteps": total_steps,
@@ -387,12 +208,8 @@ def main() -> None:
                     "init_ent_coef": None if args.init_ent_coef is None else float(args.init_ent_coef),
                     "target_entropy": target_entropy if isinstance(target_entropy, float) else str(target_entropy),
                     "target_entropy_override": args.target_entropy is not None,
-                    "min_ent_coef": min_ent_coef,
-                    "min_ent_coef_final": min_ent_coef_final,
-                    "max_ent_coef": max_ent_coef,
                     "gamma": effective_gamma,
                     "threads": threads,
-                    "start_level": int(args.start_level),
                     "early_stop": not args.no_early_stop,
                 },
             },
@@ -407,14 +224,12 @@ def main() -> None:
         "is_success_rule",
         "failure_reason",
         "reset_stage",
-        "curriculum_level_id",
         "max_stage_reached",
         "reached_grasp",
         "reached_lift",
         "reached_place",
         "reached_release",
     )
-    raw_env: Optional[PureRLPickPlace20HzEnv] = None
     if n_envs == 1:
         raw_env = PureRLPickPlace20HzEnv(
             config_path=args.config,
@@ -427,7 +242,6 @@ def main() -> None:
             filename=str(run_directory / "training.monitor.csv"),
             info_keywords=info_keywords,
         )
-        is_vec = False
     else:
         fns = [
             _make_worker(args.config, train_seed_base + rank * 1000, obs_mode)
@@ -440,15 +254,6 @@ def main() -> None:
             filename=str(run_directory / "training.monitor.csv"),
             info_keywords=info_keywords,
         )
-        is_vec = True
-
-    def env_call(method: str, *call_args: Any, **call_kwargs: Any) -> None:
-        """Call an env method on every training env (all args are plain picklable values)."""
-        if is_vec:
-            environment.env_method(method, *call_args, **call_kwargs)
-        else:
-            assert raw_env is not None
-            getattr(raw_env, method)(*call_args, **call_kwargs)
 
     evaluation_environment = PureRLPickPlace20HzEnv(
         config_path=args.config,
@@ -457,150 +262,28 @@ def main() -> None:
     )
     assert evaluation_environment.environment_version == env_version
 
-    gated = GatedCurriculum(curriculum_cfg, start_level=int(args.start_level))
-    # Apply the start level BEFORE learn()'s first env.reset() so no episode uses another level.
-    env_call("set_curriculum_override", **gated.override())
-
-    # Shared status dict for ProgressCallback + StageMonitorCallback + curriculum callbacks
-    live_status: Dict[str, Any] = {
-        "phase": f"L{gated.level}.{gated.substep} {gated.level_name}",
-        "ready_prob": float(gated.stage_probs()["ready"]),
-        "dr_scale": float(gated.dr_scale()),
-        "ready_max_stage": 0.0,
-        "ready_lift_rate": 0.0,
-        "ready_succ_rate": 0.0,
-    }
-
-    # Persistent [VAL] worker pool (created right before learn(), closed in the final ``finally``).
     eval_pool: Optional[EvalWorkerPool] = None
 
-    class GatedCurriculumCallback(BaseCallback):
-        """Performance-gated DR curriculum (Levels L4..L6).
-
-        Every finished episode is recorded under its ``reset_stage`` and the ``curriculum_level_id``
-        it started under.
-        """
-
-        def __init__(self, curriculum: GatedCurriculum) -> None:
-            super().__init__()
-            self.cur = curriculum
-
-        def _publish(self) -> None:
-            ov = self.cur.override()
-            env_call("set_curriculum_override", **ov)
-            live_status["phase"] = f"L{self.cur.level}.{self.cur.substep} {self.cur.level_name}"
-            live_status["ready_prob"] = float(ov["stage_probs"]["ready"])
-            live_status["dr_scale"] = float(ov["dr_scale"])
-
-        def _record(self) -> None:
-            self.logger.record("curriculum/level", float(self.cur.level))
-            self.logger.record("curriculum/substep", float(self.cur.substep))
-            self.logger.record("curriculum/dr_scale", float(self.cur.dr_scale()))
-            self.logger.record("curriculum/ready_prob", float(self.cur.stage_probs()["ready"]))
-            self.logger.record("curriculum/level_steps", float(self.cur.level_steps(self.num_timesteps)))
-
-        def _on_training_start(self) -> None:
-            self.cur.start(self.num_timesteps)
-            self._publish()  # idempotent re-broadcast of the start level
-            self._record()
-
-        def _on_step(self) -> bool:
-            dones = self.locals.get("dones")
-            infos = self.locals.get("infos")
-            if dones is not None and infos is not None:
-                for done, info in zip(dones, infos):
-                    if done:
-                        self.cur.record_episode(
-                            str(info.get("reset_stage", "")),
-                            bool(info.get("is_success", False)),
-                            bool(info.get("reached_lift", False)),
-                            level_id=int(info.get("curriculum_level_id", -1)),
-                        )
-            prev = (self.cur.level, self.cur.substep, self.cur.level_name)
-            if self.cur.maybe_advance(self.num_timesteps):
-                self._publish()
-                print(
-                    f"  [CURRICULUM @{self.num_timesteps:7d}] L{prev[0]}.{prev[1]} {prev[2]} -> "
-                    f"L{self.cur.level}.{self.cur.substep} {self.cur.level_name} "
-                    f"(ready_p={live_status['ready_prob']:.2f} dr={live_status['dr_scale']:.2f})",
-                    flush=True,
-                )
-            self._record()
-            return True
-
     class StageMonitorCallback(BaseCallback):
-        """Per-stage progression (all episodes, ready-start episodes, and per reset stage)."""
-
-        def __init__(self, window: int = 100, stage_window: int = 40) -> None:
+        def __init__(self) -> None:
             super().__init__()
-            self.all_max_stage: deque[int] = deque(maxlen=window)
-            self.all_grasp: deque[float] = deque(maxlen=window)
-            self.all_lift: deque[float] = deque(maxlen=window)
-            self.all_place: deque[float] = deque(maxlen=window)
-            self.all_release: deque[float] = deque(maxlen=window)
-            self.all_succ: deque[float] = deque(maxlen=window)
-            self.ready_max_stage: deque[int] = deque(maxlen=window)
-            self.ready_grasp: deque[float] = deque(maxlen=window)
-            self.ready_lift: deque[float] = deque(maxlen=window)
-            self.ready_succ: deque[float] = deque(maxlen=window)
-            self.by_reset_succ: Dict[str, deque[float]] = {st: deque(maxlen=stage_window) for st in RESET_STAGES}
-            self.by_reset_lift: Dict[str, deque[float]] = {st: deque(maxlen=stage_window) for st in RESET_STAGES}
+            self.completed = deque(maxlen=100)  # Existing TensorBoard reporting window
 
         def _on_step(self) -> bool:
-            dones = self.locals.get("dones")
-            infos = self.locals.get("infos")
-            if dones is None or infos is None:
-                return True
-            updated = False
-            for done, info in zip(dones, infos):
-                if not done:
-                    continue
-                updated = True
-                ms = int(info.get("max_stage_reached", 0))
-                gr = float(bool(info.get("reached_grasp", False)))
-                lf = float(bool(info.get("reached_lift", False)))
-                pl = float(bool(info.get("reached_place", False)))
-                rl = float(bool(info.get("reached_release", False)))
-                sc = float(bool(info.get("is_success", False)))
-                self.all_max_stage.append(ms)
-                self.all_grasp.append(gr)
-                self.all_lift.append(lf)
-                self.all_place.append(pl)
-                self.all_release.append(rl)
-                self.all_succ.append(sc)
-                st = info.get("reset_stage")
-                if st in self.by_reset_succ:
-                    self.by_reset_succ[st].append(sc)
-                    self.by_reset_lift[st].append(lf)
-                if st == "ready":
-                    self.ready_max_stage.append(ms)
-                    self.ready_grasp.append(gr)
-                    self.ready_lift.append(lf)
-                    self.ready_succ.append(sc)
-            if not updated:
-                return True
-            if self.all_max_stage:
-                self.logger.record("stage/max_stage_mean", float(np.mean(self.all_max_stage)))
-                self.logger.record("stage/grasp_rate", float(np.mean(self.all_grasp)))
-                self.logger.record("stage/lift_rate", float(np.mean(self.all_lift)))
-                self.logger.record("stage/place_rate", float(np.mean(self.all_place)))
-                self.logger.record("stage/release_rate", float(np.mean(self.all_release)))
-                self.logger.record("stage/success_rate", float(np.mean(self.all_succ)))
-            if self.ready_max_stage:
-                rm = float(np.mean(self.ready_max_stage))
-                rl_f = float(np.mean(self.ready_lift))
-                rs = float(np.mean(self.ready_succ))
-                live_status["ready_max_stage"] = rm
-                live_status["ready_lift_rate"] = rl_f
-                live_status["ready_succ_rate"] = rs
-                self.logger.record("stage_ready/max_stage_mean", rm)
-                self.logger.record("stage_ready/grasp_rate", float(np.mean(self.ready_grasp)))
-                self.logger.record("stage_ready/lift_rate", rl_f)
-                self.logger.record("stage_ready/success_rate", rs)
-            for st in RESET_STAGES:
-                if self.by_reset_succ[st]:
-                    self.logger.record(f"stage_by_reset/{st}_success", float(np.mean(self.by_reset_succ[st])))
-                    self.logger.record(f"stage_by_reset/{st}_lift", float(np.mean(self.by_reset_lift[st])))
+            for done, info in zip(self.locals["dones"], self.locals["infos"]):
+                if done:
+                    self.completed.append(info)
+            if self.completed and any(self.locals["dones"]):
+                self.logger.record("stage/max_stage_mean", float(np.mean([
+                    info["max_stage_reached"] for info in self.completed
+                ])))
+                for name, key in (
+                    ("grasp", "reached_grasp"), ("lift", "reached_lift"), ("place", "reached_place"),
+                    ("release", "reached_release"), ("success", "is_success"),
+                ):
+                    self.logger.record(f"stage/{name}_rate", float(np.mean([
+                        info[key] for info in self.completed
+                    ])))
             return True
 
     class ProgressCallback(BaseCallback):
@@ -626,9 +309,6 @@ def main() -> None:
             print(
                 f"Progress {done}/{total_steps} "
                 f"({100.0 * done / total_steps:5.1f}%) | "
-                f"{live_status['phase']} ready_p={live_status['ready_prob']:.2f} dr={live_status['dr_scale']:.2f} | "
-                f"ready_stg={live_status['ready_max_stage']:.2f} lift={100.0*live_status['ready_lift_rate']:4.1f}% "
-                f"succ={100.0*live_status['ready_succ_rate']:4.1f}% | "
                 f"fps={rate:.0f} | elapsed {_format_seconds(elapsed)} | ETA {_format_seconds(eta)}",
                 flush=True,
             )
@@ -664,17 +344,12 @@ def main() -> None:
             self.stop_step: int | None = None
             self.excluded_validation_seconds = 0.0
             self.early_stop_enabled = not args.no_early_stop
-            self.early_after = float(training.get("early_stop_after_progress", 0.75))
-            self.early_clean = float(training.get("early_stop_clean_success", 0.967))
-            self.early_stress = float(training.get("early_stop_stress_success", 0.933))
-            self.early_max_col = float(training.get("early_stop_max_collision", 0.0))
             self.csv_path = run_directory / "evaluations" / "history.csv"
             self.csv_path.parent.mkdir(parents=True, exist_ok=True)
             with self.csv_path.open("w", newline="", encoding="utf-8") as stream:
                 csv.writer(stream).writerow(
                     [
                         "timesteps",
-                        "phase",
                         "clean_success",
                         "clean_collision",
                         "clean_margin_mm",
@@ -716,8 +391,8 @@ def main() -> None:
                     model=self.model,
                     environment=evaluation_environment,
                     seeds=val_seeds,
-                    mode_name="std_stress",
-                    dr_config=DRConfig.eval_standard_stress(),
+                    mode_name="latency",
+                    dr_config=DRConfig.latency(),
                     **par,
                 )
             finally:
@@ -734,7 +409,6 @@ def main() -> None:
                 csv.writer(stream).writerow(
                     [
                         int(self.num_timesteps),
-                        live_status["phase"],
                         c_res["success_rate"],
                         c_res["collision_rate"],
                         c_res["mean_margin_mm"],
@@ -765,26 +439,19 @@ def main() -> None:
             dt_val = time.monotonic() - t0
             self.excluded_validation_seconds += dt_val
             print(
-                f"  [VAL @{self.num_timesteps:7d} {live_status['phase']}] "
+                f"  [VAL @{self.num_timesteps:7d}] "
                 f"Clean={100*c_res['success_rate']:5.1f}% col={100*c_res['collision_rate']:4.1f}% "
                 f"M={c_res['mean_margin_mm']:+5.2f} stg={c_res['mean_max_stage']:.2f} lift={100*c_res['lift_rate']:4.1f}% | "
-                f"Stress={100*s_res['success_rate']:5.1f}% col={100*s_res['collision_rate']:4.1f}% "
+                f"Latency={100*s_res['success_rate']:5.1f}% col={100*s_res['collision_rate']:4.1f}% "
                 f"M={s_res['mean_margin_mm']:+5.2f} stg={s_res['mean_max_stage']:.2f} lift={100*s_res['lift_rate']:4.1f}% | "
                 f"score={score} ({dt_val:.1f}s){' *NEW BEST*' if improved else ''}",
                 flush=True,
             )
 
-            progress = int(self.num_timesteps) / max(1, total_steps)
-            # Only a PHASE_C_LEVEL (Phase C ext. DR) policy may stop early.
-            level_ok = gated.level >= PHASE_C_LEVEL
-            should_stop = (
-                self.early_stop_enabled
-                and level_ok
-                and progress >= self.early_after
-                and c_res["success_rate"] >= self.early_clean
-                and s_res["success_rate"] >= self.early_stress
-                and c_res["collision_rate"] <= self.early_max_col
-                and s_res["collision_rate"] <= self.early_max_col
+            # Stop on a validation plateau once both modes reach the PDF's full-credit band.
+            should_stop = self.early_stop_enabled and not improved and all(
+                result["success_rate"] >= PASS_FRAC and result["collision_rate"] == 0.0
+                for result in (c_res, s_res)
             )
             if should_stop:
                 self.stopped_early = True
@@ -814,7 +481,7 @@ def main() -> None:
         target_entropy=target_entropy,
         train_freq=int(training["train_freq"]),
         gradient_steps=gradient_steps,
-        policy_kwargs={"net_arch": list(net_arch), "n_critics": int(n_critics)},
+        policy_kwargs={"net_arch": net_arch},
         tensorboard_log=str(tensorboard),
         seed=seed,
         device=device,
@@ -825,22 +492,12 @@ def main() -> None:
     model.get_env().seed(train_seed_base)
 
     validation_callback = ValidationCallback()
-    callback_items: list[Any] = [GatedCurriculumCallback(gated)]
-    callback_items += [
+    callbacks = CallbackList([
         StageMonitorCallback(),
-        EntropyFloorCallback(
-            min_ent_coef=min_ent_coef,
-            min_ent_coef_final=min_ent_coef_final,
-            max_ent_coef=max_ent_coef,
-            phase_c_start_fn=lambda: gated.phase_c_start_step,
-            end_step_fn=lambda: total_steps,
-            log_interval_steps=int(training.get("ent_floor_log_interval", 1000)),
-        ),
         ProgressCallback(),
         validation_callback,
-        PeriodicCheckpointCallback(int(training.get("checkpoint_frequency", 50000)), checkpoints),
-    ]
-    callbacks = CallbackList(callback_items)
+        PeriodicCheckpointCallback(int(training["checkpoint_frequency"]), checkpoints),
+    ])
 
     if eval_workers > 1:
         eval_pool = EvalWorkerPool(
@@ -857,8 +514,7 @@ def main() -> None:
             f"Run: {run_name} | Device: {model.device} | n_envs={n_envs} | "
             f"steps={total_steps} | batch={batch_size} | grad_steps={gradient_steps} "
             f"(UTD={gradient_steps / max(1, n_envs):.2f}) | lr={learning_rate:g} | "
-            f"curriculum start=L{gated.level} {gated.level_name} | obs_mode={obs_mode} | val_workers={eval_workers}"
-            + (f" | max_ent_coef={max_ent_coef:g}" if max_ent_coef is not None else ""),
+            f"obs_mode={obs_mode} | val_workers={eval_workers}",
             flush=True,
         )
         model.learn(
@@ -887,11 +543,7 @@ def main() -> None:
             "best_score": list(validation_callback.best_score) if validation_callback.best_step is not None else None,
             "obs_mode": obs_mode,
             "eval_workers": eval_workers,
-            "max_ent_coef": max_ent_coef,
             "gamma": float(model.gamma),
-            "curriculum_final_level": int(gated.level),
-            "curriculum_final_substep": int(gated.substep),
-            "curriculum_history": [list(h) for h in gated.history],
             "policy_best": (
                 str(run_directory / "policy_best.zip")
                 if (run_directory / "policy_best.zip").is_file()

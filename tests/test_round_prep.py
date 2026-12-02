@@ -1,6 +1,4 @@
-"""Round-prep features: eval provenance / failure buckets (logging only), DAgger lift-window weights +
-smoothness loss + collision-weighted selection. None of them may change a success / gate decision or
-the saved plain SAC .zip."""
+"""Evaluation metadata and supervised actor distillation tests."""
 
 from __future__ import annotations
 
@@ -12,7 +10,7 @@ import pytest
 import torch
 from stable_baselines3 import SAC
 
-from pure_rl.distill import DAggerDataset, dagger_selection_score, train_student_actor
+from pure_rl.distill import DAggerDataset, train_student_actor
 from pure_rl.env import PureRLPickPlace20HzEnv
 from pure_rl.evaluate import FAILURE_CATEGORIES, classify_failure, write_evaluation
 from pure_rl.observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE
@@ -130,9 +128,11 @@ def test_train_student_actor_weighted_and_smooth() -> None:
         env66.close()
 
 
-def test_dagger_selection_score_collision_weight() -> None:
-    c = dict(success_rate=0.9, collision_rate=0.1, mean_margin_mm=5.0, mean_yaw_dev_deg=3.0, mean_rms_da=0.2)
-    s = dict(success_rate=0.8, collision_rate=0.0, mean_margin_mm=4.0, mean_yaw_dev_deg=2.0, mean_rms_da=0.2)
-    assert dagger_selection_score(c, s) == _compute_validation_score(c, s)  # legacy default
-    hi = dagger_selection_score(c, s, 6.0)
-    assert hi[0] == pytest.approx(1.7 - 0.6) and hi[1:] == _compute_validation_score(c, s)[1:]
+def test_policy_selection_uses_collision_then_success_and_stage() -> None:
+    clean = dict(success_rate=.8, collision_rate=0.0, mean_max_stage=4.0)
+    collision = {**clean, "success_rate": .9, "collision_rate": .1}
+    more_success = {**clean, "success_rate": .9}
+    more_stage = {**clean, "mean_max_stage": 4.5}
+    assert _compute_validation_score(clean, clean) > _compute_validation_score(clean, collision)
+    assert _compute_validation_score(clean, more_success) > _compute_validation_score(clean, clean)
+    assert _compute_validation_score(clean, more_stage) > _compute_validation_score(clean, clean)

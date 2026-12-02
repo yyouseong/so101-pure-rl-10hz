@@ -1,27 +1,7 @@
-"""Plan B (Phase 2B): online DAgger distillation of a privileged TEACHER into a 57D STUDENT.
+"""DAgger from a privileged SAC teacher to a deployable SAC actor.
 
-- Teacher (checked by ``load_teacher``): standard SB3 ``SAC`` trained with ``--obs-mode privileged``
-  (``environment_version = "pure_rl_6dof_20hz_teacher_v3"``, the full teacher observation).
-  A teacher is NEVER deployable: it only labels actions in simulation.
-- Student: a 100% standard ``SAC("MlpPolicy", actor_env)`` whose ACTOR is regressed onto the teacher's
-  deterministic actions on states visited by a beta-mixture of teacher / student (DAgger). The
-  saved student is a plain SAC ``.zip`` with ``environment_version = "pure_rl_6dof_20hz_v3"``
-  that loads with ``SAC.load(..., device="cpu")`` and ``custom_objects=None`` (Gate 1 compatible).
-- Rollouts use training seeds ``>= 30000`` only; validation uses ``DEV_SEEDS`` (100..129).
-  Sealed Seed 0..9 are never touched.
-
-DAgger v2 (Stage B-3):
-- Phase C DR follows ``--config`` (``curriculum.phase_c_*`` via ``phase_c_dr_from_config``);
-  ``--dr-mode polish_mix`` = 25% Clean / 25% Std (Phase B Train DR) / 35% Phase C (config) /
-  15% Clean-EmptyGrip (nominal DR + empty-grip perturbation on every episode: Gate 3 recovery data).
-- ``--keep-failed-steps K``: failed episodes contribute only their FIRST K labelled steps
-  (successful episodes are kept in full; ``K = 0`` keeps everything) -> no failure-outlier flooding.
-- Cosine-annealed distillation lr (``--lr`` -> ``--lr-end``) and an outlier-robust
-  ``0.5 * MSE + 0.5 * SmoothL1(beta=0.1)`` actor loss with a ``log_std -> -2.2`` anchor.
-- ``DAggerDataset`` stores the FULL 76D teacher ``obs_priv`` (the actor input is the bit-identical
-  prefix ``obs_priv[:, :ACTOR_OBS_SIZE]``; no duplicate 57D storage).
-
-Run: ``python3 -m pure_rl.distill --teacher outputs/<teacher_run>/policy_best.zip --run-name <name>``
+Rollouts use the same observation latency as training. The teacher acts on the
+first iteration, then the student acts while the teacher labels visited states.
 """
 
 from __future__ import annotations
@@ -34,7 +14,6 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import argparse
 import csv
-import dataclasses
 import json
 import math
 import time
@@ -46,53 +25,25 @@ import yaml
 
 from . import PROJECT_ROOT
 from .timing import MAX_STEPS
-from .env import DRConfig, PureRLPickPlace20HzEnv, load_config, phase_c_dr_from_config
+from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
 from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
 from .observation import ACTOR_ENV_VERSION, ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION
 from .train import _compute_validation_score
-
-DR_MODES = ("clean", "train_mix", "phase_c", "polish_mix")
-# Ordered per-episode DR mixtures of the mixed modes (sampled by cumulative probability, in order):
-# - "clean": DRConfig.clean() (nominal), "phase_b_std": Phase B Train DR,
-# - "phase_c_ext": Phase C DR (from --config), "clean_empty_grip": nominal + empty-grip perturbation
-#   on every episode (Gate 3 autonomous unlatch + re-grasp trajectories from the teacher).
-DR_MIX_PROBS: Dict[str, Tuple[Tuple[str, float], ...]] = {
-    # 40% Clean / 40% Std / 20% Phase C
-    "train_mix": (("clean", 0.40), ("phase_b_std", 0.40), ("phase_c_ext", 0.20)),
-    # 25% Clean / 25% Std / 35% Phase C (polish) / 15% Clean-EmptyGrip
-    "polish_mix": (("clean", 0.25), ("phase_b_std", 0.25), ("phase_c_ext", 0.35), ("clean_empty_grip", 0.15)),
-}
 
 ROLLOUT_SEED_BASE = 30000
 ACTION_DIM = 6
 STD_ANCHOR_LOG_STD = -2.2  # std ~= 0.11
 STD_ANCHOR_COEF = 0.01
 SMOOTH_L1_BETA = 0.1
-KEEP_FAILED_STEPS_DEFAULT = 80
+KEEP_FAILED_STEPS_DEFAULT = 0  # DAgger aggregates all visited states by default
 LR_END_DEFAULT = 3e-5
 OBS_SIZE = ACTOR_OBS_SIZE  # 57D actor obs == obs_priv[:, :OBS_SIZE] (bit-identical prefix of the 76D obs)
 
 
 # ============================================================================ helpers
-def dagger_beta(k: int, iterations: int, beta_start: float, beta_end: float) -> float:
-    """Linear teacher-mixing schedule: ``beta_start`` at k=0 -> ``beta_end`` at k=iterations-1."""
-    if int(iterations) <= 1:
-        return float(beta_start)
-    frac = max(0.0, 1.0 - float(k) / float(max(1, int(iterations) - 1)))
-    return float(beta_end + (beta_start - beta_end) * frac)
-
-
-def dagger_selection_score(
-    clean: Dict[str, Any], stress: Dict[str, Any], collision_weight: float = 2.0
-) -> Tuple[float, float, float]:
-    """Best-iteration score: ``train._compute_validation_score`` with a configurable collision weight
-    in ``score[0] = succ_c + succ_s - collision_weight * (col_c + col_s)`` (2.0 = identical to legacy)."""
-    base = _compute_validation_score(clean, stress)
-    if float(collision_weight) == 2.0:
-        return base
-    succ = float(clean["success_rate"]) + float(stress["success_rate"])
-    col = float(clean["collision_rate"]) + float(stress["collision_rate"])
-    return (round(succ - float(collision_weight) * col, 4), base[1], base[2])
+def dagger_beta(iteration: int) -> float:
+    """Use the redesign's DAgger schedule: expert first, learner thereafter."""
+    return float(iteration == 0)
 
 
 def cosine_lr(k: int, iterations: int, lr: float, lr_end: float) -> float:
@@ -101,56 +52,6 @@ def cosine_lr(k: int, iterations: int, lr: float, lr_end: float) -> float:
         return float(lr)
     t = min(1.0, max(0.0, float(k) / float(int(iterations) - 1)))
     return float(lr_end + 0.5 * (float(lr) - float(lr_end)) * (1.0 + math.cos(math.pi * t)))
-
-
-def phase_c_dr_for_config(config_path: Optional[str | Path] = None) -> DRConfig:
-    """Phase C DR from ``curriculum.phase_c_*`` of ``config_path`` (default config -> stock Phase C)."""
-    config = load_config(config_path)
-    return phase_c_dr_from_config(config.get("curriculum") or {})
-
-
-def sample_dr_config(
-    rng: np.random.Generator, dr_mode: str, phase_c_dr: Optional[DRConfig] = None
-) -> Tuple[str, DRConfig]:
-    """Per-episode rollout DR.
-
-    - ``clean``: nominal;
-    - ``phase_c``: 100% Phase C DR;
-    - ``train_mix``: 40% Clean / 40% Std (Phase B Train DR) / 20% Phase C;
-    - ``polish_mix``: 25% Clean / 25% Std (Phase B Train DR) / 35% Phase C /
-      15% Clean-EmptyGrip (``clean_empty_grip_dr()``: nominal physics, empty-grip perturbation armed
-      on every episode -> abundant Gate 3 unlatch + re-grasp teacher trajectories).
-
-    ``phase_c_dr`` is the ``--config`` Phase C DR (``phase_c_dr_for_config``); ``None`` -> the stock
-    ``DRConfig.phase_c_ext()``. A fresh copy is returned every call (no aliasing between envs).
-    """
-    if dr_mode not in DR_MODES:
-        raise ValueError(f"dr_mode must be one of {DR_MODES}, got {dr_mode!r}")
-    if dr_mode == "clean":
-        return "clean", DRConfig.clean()
-    phase_c = phase_c_dr if phase_c_dr is not None else DRConfig.phase_c_ext()
-    if dr_mode == "phase_c":
-        return "phase_c_ext", dataclasses.replace(phase_c)
-    makers: Dict[str, Callable[[], DRConfig]] = {
-        "clean": DRConfig.clean,
-        "phase_b_std": DRConfig.phase_b_std,
-        "phase_c_ext": lambda: dataclasses.replace(phase_c),
-        "clean_empty_grip": clean_empty_grip_dr,
-    }
-    mix = DR_MIX_PROBS[dr_mode]
-    u = float(rng.random())
-    cum = 0.0
-    for name, p in mix:
-        cum += float(p)
-        if u < cum:
-            return name, makers[name]()
-    name = mix[-1][0]  # u in [cum, 1) only through float rounding of the fractions
-    return name, makers[name]()
-
-
-def clean_empty_grip_dr() -> DRConfig:
-    """Clean-EmptyGrip: nominal physics / sensing, empty-grip perturbation armed on every episode."""
-    return DRConfig(enabled=True, empty_grip_prob=1.0)
 
 
 def parse_net_arch(text: str | Sequence[int]) -> list[int]:
@@ -263,7 +164,6 @@ def _make_rollout_env_fn(
         return PureRLPickPlace20HzEnv(
             config_path=config_path,
             eval_mode=False,
-            curriculum_enabled=False,
             seed_offset=seed_offset,
             obs_mode="privileged",
         )
@@ -294,11 +194,9 @@ def collect_dagger_episodes(
     n_episodes: int,
     beta: float,
     rng: np.random.Generator,
-    dr_mode: str,
     seed_start: int,
     dataset: DAggerDataset,
     keep_failed_steps: int = KEEP_FAILED_STEPS_DEFAULT,
-    phase_c_dr: Optional[DRConfig] = None,
     lift_weight: float = 1.0,
 ) -> Dict[str, Any]:
     """Collect ``n_episodes`` full ``ready`` episodes; label every visited state with the teacher.
@@ -343,14 +241,10 @@ def collect_dagger_episodes(
     successes = 0
     episode_lengths: list[int] = []
     episode_successes: list[bool] = []
-    dr_counts: Dict[str, int] = {}
     while episodes_done < int(n_episodes):
         n_active = min(n_envs, int(n_episodes) - episodes_done)
         active = np.zeros(n_envs, dtype=bool)
         for i in range(n_active):
-            dr_name, dr = sample_dr_config(rng, dr_mode, phase_c_dr)
-            dr_counts[dr_name] = dr_counts.get(dr_name, 0) + 1
-            vec_env.env_method("set_dr_config", dr, indices=[i])
             o, _info = vec_env.env_method(
                 "reset", seed=int(next_seed), options={"reset_stage": "ready"}, indices=[i]
             )[0]
@@ -422,7 +316,6 @@ def collect_dagger_episodes(
         "teacher_action_frac": float(teacher_steps / max(1, steps)),
         "rollout_success_rate": float(successes / max(1, episodes_done)),
         "lift_window_frac": float(lift_window_steps / max(1, steps)),
-        "dr_counts": dr_counts,
         "next_seed": int(next_seed),
     }
 
@@ -529,8 +422,8 @@ def evaluate_student(
             model=student,
             environment=actor_env,
             seeds=seeds,
-            mode_name="std_stress",
-            dr_config=DRConfig.eval_standard_stress(),
+            mode_name="latency",
+            dr_config=DRConfig.latency(),
             **par,
         )
     finally:
@@ -592,14 +485,11 @@ def run_distillation(
     lr: float = 3e-4,
     lr_end: float = LR_END_DEFAULT,
     keep_failed_steps: int = KEEP_FAILED_STEPS_DEFAULT,
-    beta_start: float = 0.8,
-    beta_end: float = 0.0,
-    dr_mode: str = "train_mix",
     n_envs: int = 16,
     eval_workers: int = 15,
     eval_episodes: int = 30,
-    n_critics: int = 3,
-    net_arch: Sequence[int] | str = (256, 256),
+    n_critics: int | None = None,
+    net_arch: Sequence[int] | str | None = None,
     device: str = "auto",
     seed: int = 42,
     max_dataset: int = 300_000,
@@ -607,8 +497,6 @@ def run_distillation(
     verbose: bool = True,
     lift_weight: float = 1.0,
     smooth_coef: float = 0.0,
-    collision_weight: float = 2.0,
-    phase_c_latency_ms: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, Any]:
     """Online DAgger: 76D privileged teacher -> standard 57D SB3 SAC student (actor only).
 
@@ -628,10 +516,6 @@ def run_distillation(
         raise ValueError("iterations/episodes_per_iter must be >= 1 and epochs_per_iter >= 0")
     if not (1 <= int(eval_episodes) <= len(DEV_SEEDS)):
         raise ValueError(f"eval_episodes must be in [1, {len(DEV_SEEDS)}] (DEV_SEEDS only)")
-    if dr_mode not in DR_MODES:
-        raise ValueError(f"dr_mode must be one of {DR_MODES}")
-    if not (0.0 <= float(beta_start) <= 1.0 and 0.0 <= float(beta_end) <= 1.0):
-        raise ValueError("beta_start / beta_end must be in [0, 1]")
     if int(n_envs) < 1 or int(eval_workers) < 1 or int(max_dataset) < 1:
         raise ValueError("n_envs, eval_workers and max_dataset must be >= 1")
     if not (math.isfinite(float(lr)) and float(lr) > 0.0) or int(batch_size) < 1:
@@ -644,17 +528,9 @@ def run_distillation(
         raise ValueError("lift_weight must be a finite float >= 1")
     if not (math.isfinite(float(smooth_coef)) and float(smooth_coef) >= 0.0):
         raise ValueError("smooth_coef must be a finite float >= 0")
-    if not (math.isfinite(float(collision_weight)) and float(collision_weight) >= 0.0):
-        raise ValueError("collision_weight must be a finite float >= 0")
-    arch = parse_net_arch(net_arch)
+    training = load_config(config_path)["training"]
+    arch = parse_net_arch(net_arch if net_arch is not None else training["network_architecture"])
     cfg_path = None if config_path is None else str(Path(config_path).resolve())
-    # Phase C DR of THIS run's --config (every curriculum.phase_c_* key; stock values if omitted).
-    phase_c_dr = phase_c_dr_for_config(cfg_path)
-    if phase_c_latency_ms is not None:
-        lo_ms, hi_ms = (float(v) for v in phase_c_latency_ms)
-        if not (0.0 <= lo_ms <= hi_ms <= 200.0):
-            raise ValueError("phase_c_latency_ms must satisfy 0 <= lo <= hi <= 200")
-        phase_c_dr = dataclasses.replace(phase_c_dr, latency_ms_range=(lo_ms, hi_ms))
     eval_seeds = list(DEV_SEEDS[: int(eval_episodes)])
     assert all(s >= 100 for s in eval_seeds), "Seed 0..9 forbidden in distillation validation"
 
@@ -678,15 +554,11 @@ def run_distillation(
         "lr_end": float(lr_end),
         "lr_schedule": "cosine(lr -> lr_end over iterations)",
         "keep_failed_steps": int(keep_failed_steps),
-        "beta_start": float(beta_start),
-        "beta_end": float(beta_end),
-        "dr_mode": str(dr_mode),
-        "phase_c_dr": phase_c_dr.to_dict(),
         "n_envs": int(n_envs),
         "eval_workers": int(eval_workers),
         "eval_episodes": int(eval_episodes),
         "eval_seeds": [int(eval_seeds[0]), int(eval_seeds[-1]) + 1],
-        "n_critics": int(n_critics),
+        "n_critics": n_critics,
         "net_arch": arch,
         "device": str(device),
         "seed": int(seed),
@@ -697,7 +569,6 @@ def run_distillation(
         "student_environment_version": ACTOR_ENV_VERSION,
         "lift_weight": float(lift_weight),
         "smooth_coef": float(smooth_coef),
-        "collision_weight": float(collision_weight),
         "loss": (
             f"0.5 * mse(tanh(mean), a_teacher) + 0.5 * smooth_l1(tanh(mean), a_teacher, beta={SMOOTH_L1_BETA}) "
             f"+ {STD_ANCHOR_COEF} * mse(log_std, {STD_ANCHOR_LOG_STD})"
@@ -728,12 +599,16 @@ def run_distillation(
     steps_dropped_total = 0
     started = time.monotonic()
     try:
+        policy_kwargs = {"net_arch": arch}
+        if n_critics is not None:
+            policy_kwargs["n_critics"] = int(n_critics)
         student = SAC(
             "MlpPolicy",
             actor_env,
-            policy_kwargs={"net_arch": list(arch), "n_critics": int(n_critics)},
-            ent_coef="auto_0.2",
-            target_entropy=-3.0,
+            policy_kwargs=policy_kwargs,
+            ent_coef=training["ent_coef"],
+            gamma=training["gamma"],
+            tau=training["tau"],
             buffer_size=1000,  # the student never uses its replay buffer during distillation
             device=device,
             seed=int(seed),
@@ -789,14 +664,14 @@ def run_distillation(
         log(
             f"DAgger: teacher={Path(teacher_path).name} (privileged, {PRIVILEGED_OBS_SIZE}D) "
             f"-> 57D student {arch} | iters={iterations} "
-            f"eps/iter={episodes_per_iter} epochs={epochs_per_iter} dr={dr_mode} n_envs={n_envs} "
+            f"eps/iter={episodes_per_iter} epochs={epochs_per_iter} latency=on n_envs={n_envs} "
             f"eval={len(eval_seeds)} DEV seeds x2 (workers={eval_workers}) | device={student.device} | "
             f"lr={float(lr):g}->{float(lr_end):g} (cosine) keep_failed={int(keep_failed_steps)} "
             f"max_steps={MAX_STEPS}"
         )
         for k in range(int(iterations)):
             t0 = time.monotonic()
-            beta = dagger_beta(k, int(iterations), float(beta_start), float(beta_end))
+            beta = dagger_beta(k)
             lr_k = cosine_lr(k, int(iterations), float(lr), float(lr_end))
             for group in optimizer.param_groups:
                 group["lr"] = lr_k
@@ -807,11 +682,9 @@ def run_distillation(
                 n_episodes=int(episodes_per_iter),
                 beta=beta,
                 rng=rng,
-                dr_mode=dr_mode,
                 seed_start=next_seed,
                 dataset=dataset,
                 keep_failed_steps=int(keep_failed_steps),
-                phase_c_dr=phase_c_dr,
                 lift_weight=float(lift_weight),
             )
             next_seed = int(roll["next_seed"])
@@ -834,7 +707,7 @@ def run_distillation(
                 eval_workers=int(eval_workers),
                 tmp_zip=out_dir / "_eval_tmp.zip",
             )
-            score = dagger_selection_score(clean, stress, float(collision_weight))
+            score = _compute_validation_score(clean, stress)
             improved = score > best_score
             if improved:
                 best_score = score
@@ -867,7 +740,7 @@ def run_distillation(
                 "saved_best": int(improved),
                 "seconds": dt,
             }
-            history.append({**rec, "dr_counts": roll["dr_counts"]})
+            history.append(rec)
             with csv_path.open("a", newline="", encoding="utf-8") as stream:
                 csv.writer(stream).writerow([rec[c] for c in columns])
             log(
@@ -877,10 +750,12 @@ def run_distillation(
                 f"lift_win={100 * roll['lift_window_frac']:4.1f}% "
                 f"|D|={dataset.size} loss={loss:.5f} | Clean={100 * clean['success_rate']:5.1f}% "
                 f"col={100 * clean['collision_rate']:4.1f}% rms_da={float(clean['mean_rms_da']):.4f} | "
-                f"Stress={100 * stress['success_rate']:5.1f}% col={100 * stress['collision_rate']:4.1f}% "
+                f"Latency={100 * stress['success_rate']:5.1f}% col={100 * stress['collision_rate']:4.1f}% "
                 f"rms_da={float(stress['mean_rms_da']):.4f} | score={score} ({dt:.1f}s)"
                 + (" *NEW BEST*" if improved else "")
             )
+            if not improved:
+                break
 
         final_zip = out_dir / "policy_final.zip"
         best_zip = out_dir / "policy_best.zip"
@@ -895,13 +770,12 @@ def run_distillation(
             "environment_version": ACTOR_ENV_VERSION,
             "teacher": str(Path(teacher_path).resolve()),
             "teacher_environment_version": TEACHER_ENV_VERSION,
-            "iterations": int(iterations),
+            "iterations": len(history),
             "dataset_size": int(dataset.size),
             "dataset_total_added": int(dataset.total_added),
             "steps_kept_total": int(steps_kept_total),
             "steps_dropped_total": int(steps_dropped_total),
             "keep_failed_steps": int(keep_failed_steps),
-            "dr_mode": str(dr_mode),
             "lr": float(lr),
             "lr_end": float(lr_end),
             "best_iteration": best_iteration,
@@ -955,21 +829,11 @@ def main() -> int:
         help="Failed episodes contribute only their first K labelled steps (0 = keep all); "
         "successful episodes are always kept in full.",
     )
-    parser.add_argument("--beta-start", type=float, default=0.8)
-    parser.add_argument("--beta-end", type=float, default=0.0)
-    parser.add_argument(
-        "--dr-mode",
-        choices=DR_MODES,
-        default="train_mix",
-        help="clean | train_mix (40/40/20 Clean/Std/PhaseC) | phase_c (100%% PhaseC) | "
-        "polish_mix (25/25/35/15 Clean/Std/PhaseC/Clean-EmptyGrip); Phase C DR comes from --config "
-        "curriculum.phase_c_*",
-    )
     parser.add_argument("--n-envs", type=int, default=16)
     parser.add_argument("--eval-workers", type=int, default=15)
     parser.add_argument("--eval-episodes", type=int, default=30, help="First N DEV seeds (100..129)")
-    parser.add_argument("--n-critics", type=int, default=3)
-    parser.add_argument("--net-arch", default="256,256")
+    parser.add_argument("--n-critics", type=int, default=None)
+    parser.add_argument("--net-arch", default=None)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-dataset", type=int, default=300_000)
@@ -985,17 +849,6 @@ def main() -> int:
         default=0.0,
         help="Weight of mean((tanh(mean_t+1) - tanh(mean_t))^2) over consecutive steps (0 = off)",
     )
-    parser.add_argument(
-        "--collision-weight",
-        type=float,
-        default=2.0,
-        help="Collision penalty in the best-iteration score[0] (2.0 = legacy validation score)",
-    )
-    parser.add_argument(
-        "--phase-c-latency-ms",
-        default=None,
-        help="Override the Phase C rollout latency range 'LO,HI' in ms (default: from --config)",
-    )
     args = parser.parse_args()
 
     teacher_path = Path(args.teacher).expanduser().resolve()
@@ -1009,19 +862,8 @@ def main() -> int:
         parser.error("--lift-weight must be a finite float >= 1")
     if not (math.isfinite(args.smooth_coef) and args.smooth_coef >= 0.0):
         parser.error("--smooth-coef must be a finite float >= 0")
-    if not (math.isfinite(args.collision_weight) and args.collision_weight >= 0.0):
-        parser.error("--collision-weight must be a finite float >= 0")
-    latency_ms: Optional[Tuple[float, float]] = None
-    if args.phase_c_latency_ms is not None:
-        try:
-            lo_s, hi_s = args.phase_c_latency_ms.split(",")
-            latency_ms = (float(lo_s), float(hi_s))
-        except ValueError:
-            parser.error("--phase-c-latency-ms must be 'LO,HI' (ms)")
-        if not (0.0 <= latency_ms[0] <= latency_ms[1] <= 200.0):
-            parser.error("--phase-c-latency-ms must satisfy 0 <= LO <= HI <= 200")
     try:
-        net_arch = parse_net_arch(args.net_arch)
+        net_arch = parse_net_arch(args.net_arch) if args.net_arch is not None else None
     except ValueError as exc:
         parser.error(str(exc))
     run_distillation(
@@ -1035,9 +877,6 @@ def main() -> int:
         lr=args.lr,
         lr_end=args.lr_end,
         keep_failed_steps=args.keep_failed_steps,
-        beta_start=args.beta_start,
-        beta_end=args.beta_end,
-        dr_mode=args.dr_mode,
         n_envs=args.n_envs,
         eval_workers=args.eval_workers,
         eval_episodes=args.eval_episodes,
@@ -1048,8 +887,6 @@ def main() -> int:
         max_dataset=args.max_dataset,
         lift_weight=float(args.lift_weight),
         smooth_coef=float(args.smooth_coef),
-        collision_weight=float(args.collision_weight),
-        phase_c_latency_ms=latency_ms,
     )
     return 0
 

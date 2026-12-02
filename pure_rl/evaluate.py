@@ -32,8 +32,6 @@ OFFICIAL_SEEDS: list[int] = list(range(0, 10))
 GATE3_SEEDS: list[int] = [100, 103, 106, 109, 112, 115, 118, 121, 124]
 
 # Gate 3 descent-perturbation trigger (mirrors env EMPTY_GRIP_* constants).
-_INJECT_Z_MAX = -0.0048495945 + 0.055
-_INJECT_GRIP_MIN = 0.30
 
 
 def _square_yaw_dev_deg(yaw_deg: float) -> float:
@@ -145,7 +143,7 @@ def _run_episode(
     trial_index: int,
     seed: int,
     mode_name: str,
-    empty_grip_disp_m: Optional[float] = None,
+    cube_displacement_m: Optional[float] = None,
     step_callback: Optional[Callable[[int, int, Optional[np.ndarray], Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """One deterministic ``ready`` episode -> row dict (shared by the sequential and worker paths)."""
@@ -177,16 +175,13 @@ def _run_episode(
         ik_rejected_steps += int(bool(info.get("ik_rejected", False)))
         collision_rejected_steps += int(bool(info.get("collision_rejected", False)))
 
-        if empty_grip_disp_m is not None and not injected and not info.get("has_lifted", False):
-            q_m = environment.get_q_meas()
-            tcp_m = environment.action_interface.eef_for_joints(q_m)
+        if cube_displacement_m is not None and not injected and not info.get("has_lifted", False):
             if (
-                bool(info.get("is_latched", False))
-                and tcp_m[2] <= _INJECT_Z_MAX
-                and not bool(info.get("both_jaws", False))
-                and q_m[5] >= _INJECT_GRIP_MIN
+                not info["all_visible"]
+                and not info["robot_cube_contact"]
+                and not (terminated or truncated)
             ):
-                injected = environment.inject_cube_displacement(float(empty_grip_disp_m), rng=inj_rng)
+                injected = environment.inject_cube_displacement(float(cube_displacement_m), rng=inj_rng)
 
     n_d = len(sq_diffs)
     rms_da = math.sqrt(sum(sq_diffs) / (6 * n_d)) if n_d > 0 else 0.0
@@ -220,7 +215,7 @@ def _run_episode(
         "collision_rejected_steps": int(collision_rejected_steps),
         "rms_da": float(rms_da),
         "total_reward": float(total_reward),
-        "empty_grip_injected": bool(injected),
+        "cube_displaced": bool(injected),
         "max_abs_dq_cmd": float(max_abs_dq_cmd),
     }
     row["failure_category"] = classify_failure(row)
@@ -346,14 +341,14 @@ def _eval_single_seed(task: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """Run ONE deterministic episode in a worker; returns ``(seed_index, row)``."""
     env: PureRLPickPlace20HzEnv = _WORKER_STATE["env"]
     model = _worker_model(task.get("policy_path"))
-    env.set_dr_config(DRConfig.from_any(task["dr_config"]))
+    env.set_dr_config(task["dr_config"])
     row = _run_episode(
         model=model,
         environment=env,
         trial_index=int(task["seed_index"]),
         seed=int(task["seed"]),
         mode_name=str(task["mode_name"]),
-        empty_grip_disp_m=task.get("empty_grip_disp_m"),
+        cube_displacement_m=task.get("cube_displacement_m"),
     )
     return int(task["seed_index"]), row
 
@@ -424,7 +419,7 @@ def evaluate_policy_on_seeds(
     seeds: Sequence[int],
     mode_name: str,
     dr_config: DRConfig,
-    empty_grip_disp_m: Optional[float] = None,
+    cube_displacement_m: Optional[float] = None,
     step_callback: Optional[Callable[[int, int, Optional[np.ndarray], Dict[str, Any]], None]] = None,
     episode_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     eval_workers: int = 1,
@@ -453,8 +448,6 @@ def evaluate_policy_on_seeds(
         or (eval_pool is None and int(eval_workers) <= 1)
         or len(seeds) <= 1
         or (model is not None and policy_path is None)
-        or getattr(environment, "fixed_latency_ms", None) is not None
-        or getattr(environment, "fixed_vel_scale", None) is not None
     )
 
     rows: List[Dict[str, Any]] = []
@@ -467,7 +460,7 @@ def evaluate_policy_on_seeds(
                     trial_index=trial_index,
                     seed=seed,
                     mode_name=mode_name,
-                    empty_grip_disp_m=empty_grip_disp_m,
+                    cube_displacement_m=cube_displacement_m,
                     step_callback=step_callback,
                 )
             )
@@ -492,14 +485,13 @@ def evaluate_policy_on_seeds(
         raise ValueError(f"eval_pool.obs_mode={pool.obs_mode!r} != environment.obs_mode={env_obs_mode!r}")
 
     path_str = None if model is None else str(Path(policy_path).resolve())  # type: ignore[arg-type]
-    dr_dict = DRConfig.from_any(dr_config).to_dict()
     tasks = [
         {
             "seed_index": i,
             "seed": seed,
             "mode_name": mode_name,
-            "dr_config": dr_dict,
-            "empty_grip_disp_m": None if empty_grip_disp_m is None else float(empty_grip_disp_m),
+            "dr_config": dr_config,
+            "cube_displacement_m": None if cube_displacement_m is None else float(cube_displacement_m),
             "policy_path": path_str,
         }
         for i, seed in enumerate(seeds)
@@ -626,7 +618,7 @@ def main() -> int:
     parser.add_argument("--run", default="latest")
     parser.add_argument("--policy", default=None)
     parser.add_argument("--model", choices=("best", "final", "converged"), default="best")
-    parser.add_argument("--mode", choices=("clean", "std_stress", "hard_stress", "dual", "all"), default="all")
+    parser.add_argument("--mode", choices=("clean", "latency", "all"), default="all")
     parser.add_argument("--episodes", type=int, default=None, help="First N seeds of DEV_SEEDS")
     parser.add_argument("--official-seeds", action="store_true", help="Unlock sealed Seed 0..9 (final eval only)")
     parser.add_argument("--gates", default=None, help="Comma-separated gates to run, e.g. 0,1,2,3,4 (5 needs --official-seeds)")
@@ -720,7 +712,6 @@ def main() -> int:
         )
 
         if run_dev_gates:
-            clean_summary: Optional[Dict[str, Any]] = None
             if 0 in gate_set:
                 gate_results.append(
                     G.gate0_authenticity(
@@ -738,33 +729,20 @@ def main() -> int:
                 gate_results.append(g2)
                 summaries.update(s2)
                 all_rows.extend(r2)
-                clean_summary = s2["clean"]
             if 3 in gate_set:
                 g3, s3, r3 = G.gate3_recovery(model, environment, eval_fn)
                 gate_results.append(g3)
                 summaries["gate3_recovery"] = s3
                 all_rows.extend(r3)
             if 4 in gate_set:
-                # EGL loopback stays strictly sequential inside gate4; only Rigid-q5 uses the pool.
-                g4, s4, r4 = G.gate4_loopback(model, environment, seeds, eval_fn, clean_summary)
+                g4, s4, r4 = G.gate4_loopback(model, environment, seeds)
                 gate_results.append(g4)
                 summaries.update(s4)
                 all_rows.extend(r4)
         else:
-            mode_map = {
-                "clean": [("clean", DRConfig.clean())],
-                "std_stress": [("std_stress", DRConfig.eval_standard_stress())],
-                "hard_stress": [("hard_stress", DRConfig.eval_hard_stress())],
-                "dual": [
-                    ("clean", DRConfig.clean()),
-                    ("std_stress", DRConfig.eval_standard_stress()),
-                ],
-                "all": [
-                    ("clean", DRConfig.clean()),
-                    ("std_stress", DRConfig.eval_standard_stress()),
-                    ("hard_stress", DRConfig.eval_hard_stress()),
-                ],
-            }
+            clean = ("clean", DRConfig.clean())
+            latency = ("latency", DRConfig.latency())
+            mode_map = {"clean": [clean], "latency": [latency], "all": [clean, latency]}
             chosen = [("official_clean", DRConfig.clean())] if args.official_seeds else mode_map[args.mode]
             for mname, drc in chosen:
                 sm, rm = eval_fn(

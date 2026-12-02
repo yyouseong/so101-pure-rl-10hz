@@ -1,75 +1,32 @@
 task:
   model_xml: models_pick_place/pick_place_scene.xml
-  surface_z_m: -0.0048495945
-  cube_half_size_m: 0.0125
-  spawn:
-    x_m: [0.270, 0.330]
-    y_m: [-0.060, 0.060]
-    yaw_rad: [-3.141592653589793, 3.141592653589793]
-  target:
-    xy_m: [0.390, 0.000]
-    half_size_m: 0.025
-
-curriculum:
-  # Performance-gated DR curriculum; every episode starts from the empty-gripper ready pose.
-  # Level numbers L4..L6 are kept from the former 7-level reverse curriculum (L0..L3 removed).
-  gated:
-    window: 40                  # rolling per-reset-stage episodes
-    min_episodes: 20            # per gating stage, collected in the current level/sub-step
-    min_steps_per_level: 10000  # env steps spent in the current level before advancing
-    levels:                     # exactly one static level (L4, phase_a, DR 0)
-      - name: ReadyClean        # L4
-        phase: phase_a
-        stage_probs: {ready: 1.0}
-        advance_any:            # OR over clauses; each clause is AND over its thresholds
-          - success: {ready: 0.75}
-    phase_b:                    # Level 5 (PhaseB_DR): DR ramp nominal -> Phase B Train DR
-      name: PhaseB_DR
-      dr_scales: [0.25, 0.50, 0.75, 1.00]
-      ready_probs: [1.00, 1.00, 1.00, 1.00]   # ready is the only reset stage
-      ready_success: 0.70
-      min_substep_steps: 25000
-      max_substep_steps: 60000  # time-out advance so the DR ramp never hangs
-    phase_c:                    # Level 6 (PhaseC_ExtDR): Phase C extended DR
-      name: PhaseC_ExtDR
-  phase_c_zero_bias_deg: 0.75
-  phase_c_empty_grip_prob: 0.15
-  phase_c_rigid_q5_aug_prob: 0.50
 
 training:
-  total_timesteps: 800000
+  total_timesteps: 800000  # Existing compute ceiling; validation can stop on a plateau
   seed: 42
   train_seed_base: 20000
   device: auto
   n_envs: 48
   threads: 1
-  learning_rate: 0.0003
-  buffer_size: 1000000
+  learning_rate: 0.0003  # week11 config.yaml training.learning_rate
+  buffer_size: 1000000    # Existing replay capacity for the full compute ceiling
   learning_starts: 5000
-  batch_size: 1024
-  gamma: 0.99
-  tau: 0.005
-  ent_coef: auto_0.2
-  target_entropy: -3.0
-  min_ent_coef: 0.02          # entropy floor for curriculum Levels 4..5
-  min_ent_coef_final: 0.005   # floor annealed linearly 0.02 -> 0.005 during Level 6 (Phase C)
-  train_freq: 1
-  gradient_steps: 24          # UTD = gradient_steps / n_envs = 0.5 (batch 1024 -> 2x samples/update)
-  network_architecture: [256, 256]
-  n_critics: 3
+  batch_size: 256        # week11 config.yaml training.batch_size
+  gamma: 0.99            # week11 config.yaml training.gamma, also used by the potential
+  tau: 0.005             # week11 config.yaml training.tau
+  ent_coef: auto_0.1      # week11 config.yaml training.ent_coef
+  train_freq: 1          # week11 config.yaml training.train_freq
+  gradient_steps: 1      # week11 updates per environment transition
+  network_architecture: [128, 128]  # week11 config.yaml training.network_architecture
   eval_workers: 15            # persistent spawn-context [VAL] worker pool (1 = sequential)
   log_interval: 20
   progress_interval: 10000
   checkpoint_frequency: 50000
   validation_interval: 25000
   validation_seeds: [100, 130]
-  early_stop_after_progress: 0.75
-  early_stop_clean_success: 0.967
-  early_stop_stress_success: 0.933
-  early_stop_max_collision: 0.0
 
 evaluation:
   dev_seeds: [100, 130]
   official_seeds: [0, 10]
   default_mode: clean
-  eval_workers: 30            # standalone eval / Gate 0,2,3,4-rigid workers (EGL loopback stays 1)
+  eval_workers: 30            # standalone eval / Gate 0,2,3 workers (EGL loopback stays sequential)

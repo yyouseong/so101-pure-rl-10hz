@@ -1,4 +1,4 @@
-"""Show the 10 Hz Pick-and-Place policy: MuJoCo free view + Top / Front camera windows (Week 11 style).
+"""Show the 20 Hz Pick-and-Place policy: MuJoCo free view + Top / Front camera windows (Week 11 style).
 
     python3 -m pure_rl.visualize --run baseline --model best      # policy rollout
     python3 -m pure_rl.visualize                                  # initial scene only (no policy)
@@ -20,9 +20,9 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
+from .evaluate import load_policy_cpu, resolve_policy_path
 from .timing import DT
 from .env import DRConfig, PureRLPickPlace20HzEnv
-from .evaluate import load_policy_cpu, resolve_policy_path
 from .observation import ACTOR_OBS_SIZE
 from .visualization import SceneRenderer, hud_lines
 
@@ -30,8 +30,7 @@ TOP_WINDOW = "PureRL 20Hz - Top camera"
 FRONT_WINDOW = "PureRL 20Hz - Front camera"
 DR_MODES = {
     "clean": DRConfig.clean,
-    "std_stress": DRConfig.eval_standard_stress,
-    "hard_stress": DRConfig.eval_hard_stress,
+    "latency": DRConfig.latency,
 }
 
 
@@ -63,7 +62,7 @@ def main() -> None:
         print(f"policy={policy_path}")
     else:
         print("Policy 없이 초기 장면(ready 자세)만 확인합니다.")
-    print(f"observation={ACTOR_OBS_SIZE}D, action=6D Δ-pose + Δgrip, mode={args.mode}")
+    print(f"observation={ACTOR_OBS_SIZE}D, action=6D Δxyz + Δwrist + Δgrip, mode={args.mode}")
 
     renderer = SceneRenderer(environment)
     seed = int(args.seed)

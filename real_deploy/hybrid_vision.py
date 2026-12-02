@@ -4,7 +4,7 @@ Supports 3 configurable modes:
   - hybrid   : YOLO bbox (+padding) ROI -> HSV + MORPH_OPEN(3x3 ellipse) + largest contour
                -> metric-world minAreaRect via homography -> (x, y, yaw_mod_90_rad).
   - hsv_only : Homography-projected workspace polygon ROI -> same HSV + MORPH_OPEN + contour pipeline.
-  - sim_mock : MuJoCo top_view EGL renderer (1280x720 16:9 -> 640x480 4:3 stretch + lighting/noise)
+  - sim_mock : MuJoCo top_view EGL renderer (1280x720 16:9 -> 640x480 4:3 stretch)
                feeding into the exact same detector for offline loopback verification.
 """
 
@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 from pure_rl.vision import CubeObservation
-from pure_rl.kinematics import CUBE_HALF, SPAWN_X, SPAWN_Y, TARGET_HALF, TARGET_XY, yaw_mod_90
+from pure_rl.kinematics import CUBE_HALF, CUBE_X, CUBE_Y, SPAWN_X, SPAWN_Y, TARGET_HALF, TARGET_XY, yaw_mod_90
 from .homography_calib import HSV_COLOR_PRESETS, HomographyCalibrator, build_hsv_mask
 
 
@@ -85,7 +85,7 @@ class MultiFramePoseFilter:
 
 
 class MuJoCoStretchedTopCam:
-    """Offline MuJoCo EGL top_view camera replicating 16:9 -> 640x480 4:3 stretch + perturbations."""
+    """Offline MuJoCo EGL top_view camera replicating 16:9 -> 640x480 4:3 stretch."""
 
     def __init__(
         self,
@@ -94,9 +94,6 @@ class MuJoCoStretchedTopCam:
         cam_name: str = "top_view",
         capture_wh: tuple[int, int] = (1280, 720),
         output_wh: tuple[int, int] = (640, 480),
-        brightness_range: tuple[float, float] = (1.0, 1.0),
-        noise_sigma: float = 0.0,
-        seed: int = 100,
     ) -> None:
         import mujoco
 
@@ -104,9 +101,6 @@ class MuJoCoStretchedTopCam:
         self.cam_name = cam_name
         self.capture_wh = (int(capture_wh[0]), int(capture_wh[1]))
         self.output_wh = (int(output_wh[0]), int(output_wh[1]))
-        self.brightness_range = (float(brightness_range[0]), float(brightness_range[1]))
-        self.noise_sigma = float(noise_sigma)
-        self._rng = np.random.default_rng(seed)
 
         # Runtime-only framebuffer expansion (never modifies models/ XML files).
         if int(model.vis.global_.offwidth) < self.capture_wh[0]:
@@ -118,26 +112,13 @@ class MuJoCoStretchedTopCam:
             model, height=self.capture_wh[1], width=self.capture_wh[0]
         )
 
-    def set_rng(self, seed: int) -> None:
-        self._rng = np.random.default_rng(seed)
-
-    def render_bgr(self, data: Any, *, apply_perturbation: bool = True) -> np.ndarray:
+    def render_bgr(self, data: Any) -> np.ndarray:
         """Render 16:9 top_view -> cv2.resize(640x480, INTER_AREA) BGR frame."""
         self._renderer.update_scene(data, camera=self.cam_name)
         rgb_16_9 = self._renderer.render()
         bgr_16_9 = cv2.cvtColor(rgb_16_9, cv2.COLOR_RGB2BGR)
         bgr = cv2.resize(bgr_16_9, self.output_wh, interpolation=cv2.INTER_AREA)
 
-        if apply_perturbation:
-            lo, hi = self.brightness_range
-            if abs(lo - 1.0) > 1e-6 or abs(hi - 1.0) > 1e-6 or self.noise_sigma > 0.0:
-                img_f = bgr.astype(np.float32)
-                if abs(lo - 1.0) > 1e-6 or abs(hi - 1.0) > 1e-6:
-                    scale = float(self._rng.uniform(lo, hi))
-                    img_f *= scale
-                if self.noise_sigma > 0.0:
-                    img_f += self._rng.normal(0.0, self.noise_sigma, size=img_f.shape).astype(np.float32)
-                bgr = np.clip(img_f, 0.0, 255.0).astype(np.uint8)
         return bgr
 
     def close(self) -> None:
@@ -159,10 +140,8 @@ class HybridCubeVision:
         roi_pad_px: int = 14,
         multiframe_n: int = 5,
         fallback_to_hsv: bool = True,
-        workspace_x_m: tuple[float, float] = (0.22, 0.44),
-        workspace_y_m: tuple[float, float] = (-0.11, 0.11),
-        spawn_margin_m: float = 0.030,
-        spawn_residual_min_area_px: float = 200.0,
+        workspace_x_m: tuple[float, float] = CUBE_X,
+        workspace_y_m: tuple[float, float] = CUBE_Y,
         sim_cam: Optional[MuJoCoStretchedTopCam] = None,
     ) -> None:
         if mode not in ("hybrid", "hsv_only", "sim_mock"):
@@ -176,8 +155,6 @@ class HybridCubeVision:
         self.fallback_to_hsv = bool(fallback_to_hsv)
         self.workspace_x_m = (float(workspace_x_m[0]), float(workspace_x_m[1]))
         self.workspace_y_m = (float(workspace_y_m[0]), float(workspace_y_m[1]))
-        self.spawn_margin_m = float(spawn_margin_m)
-        self.spawn_residual_min_area_px = float(spawn_residual_min_area_px)
         self.sim_cam = sim_cam
 
         self._morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
@@ -209,7 +186,6 @@ class HybridCubeVision:
         mode_label: str,
         confidence: float = 1.0,
         roi_bbox: Optional[tuple[int, int, int, int]] = None,
-        min_area_px: Optional[float] = None,
     ) -> VisionDetection:
         mask = build_hsv_mask(frame_bgr, self.hsv_ranges)
         if roi_mask is not None:
@@ -223,8 +199,7 @@ class HybridCubeVision:
 
         largest = max(contours, key=cv2.contourArea)
         area = float(cv2.contourArea(largest))
-        area_thresh = 0.0 if min_area_px is None else float(min_area_px)
-        if area <= area_thresh or len(largest) < 4:
+        if area <= 0.0 or len(largest) < 4:
             return VisionDetection(
                 detected=False, contour_area_px=area, mode_used=mode_label, roi_bbox=roi_bbox
             )
@@ -259,7 +234,6 @@ class HybridCubeVision:
         yolo_bbox: Optional[Sequence[float]] = None,
         yolo_detected: bool = False,
         yolo_conf: float = 0.0,
-        min_area_px: Optional[float] = None,
     ) -> VisionDetection:
         """Detect cube (x, y, yaw_mod_90) in a 640x480 BGR frame."""
         h, w = frame_bgr.shape[:2]
@@ -278,7 +252,6 @@ class HybridCubeVision:
                     mode_label="hybrid",
                     confidence=yolo_conf if yolo_conf > 0 else 1.0,
                     roi_bbox=(x1, y1, x2, y2),
-                    min_area_px=min_area_px,
                 )
                 if det.detected or not self.fallback_to_hsv:
                     return det
@@ -293,14 +266,13 @@ class HybridCubeVision:
             ws_mask,
             mode_label=label,
             confidence=1.0,
-            min_area_px=min_area_px,
         )
 
-    def detect_from_sim(self, mj_data: Any, *, apply_perturbation: bool = True) -> tuple[VisionDetection, np.ndarray]:
+    def detect_from_sim(self, mj_data: Any) -> tuple[VisionDetection, np.ndarray]:
         """Render MuJoCo top_view (16:9->4:3 stretched) and run cube detection."""
         if self.sim_cam is None:
             raise RuntimeError("sim_cam is not configured for sim_mock detection.")
-        frame = self.sim_cam.render_bgr(mj_data, apply_perturbation=apply_perturbation)
+        frame = self.sim_cam.render_bgr(mj_data)
         det = self.detect(frame)
         return det, frame
 
@@ -326,27 +298,6 @@ class HybridCubeVision:
         self.observation.update(det.detected, np.array([det.x_m, det.y_m]), det.yaw_mod_90_rad)
         return self.observation.xy.copy(), self.observation.yaw, self.observation.all_visible
 
-    def check_cube_in_spawn(
-        self,
-        frame_bgr: np.ndarray,
-        *,
-        yolo_bbox: Optional[Sequence[float]] = None,
-        yolo_detected: bool = False,
-    ) -> tuple[bool, VisionDetection]:
-        """Auxiliary empty-grip check: returns True if a cube remains in the spawn region."""
-        det = self.detect(
-            frame_bgr,
-            yolo_bbox=yolo_bbox,
-            yolo_detected=yolo_detected,
-            min_area_px=self.spawn_residual_min_area_px,
-        )
-        if not det.detected:
-            return False, det
-        m = self.spawn_margin_m
-        in_x = (SPAWN_X[0] - m) <= det.x_m <= (SPAWN_X[1] + m)
-        in_y = (SPAWN_Y[0] - m) <= det.y_m <= (SPAWN_Y[1] + m)
-        return bool(in_x and in_y), det
-
     def check_cube_in_target(
         self,
         frame_bgr: np.ndarray,
@@ -357,7 +308,7 @@ class HybridCubeVision:
     ) -> tuple[bool, float, VisionDetection]:
         """Post-release visual check: estimate 4-corner margin inside the 50x50 mm target square.
 
-        ``det`` may carry a detection already computed on ``frame_bgr`` (same 10 Hz tick) to avoid
+        ``det`` may carry a detection already computed on ``frame_bgr`` (same 20 Hz tick) to avoid
         running ``detect`` twice on one frame; when ``None`` the frame is detected here.
         """
         if det is None:

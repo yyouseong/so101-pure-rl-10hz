@@ -1,20 +1,9 @@
-"""PureRLPickPlace20HzEnv: Week-11-aligned 20 Hz 6-DOF Pick-and-Place environment.
-
-- Single 1D observation space: ``Box(-1.0, 1.0, (57,), float32)`` (100% real-sensor only).
-- Action space: ``Box(-1.0, 1.0, (6,), float32)`` -> 6D delta-pose + gripper through
-  ``SafetyShield`` -> 25-substep stepping in MuJoCo.
-- Zero-loophole success judge (§2.3) + Monotone potential reward (§3.4).
-- Every episode starts from the empty-gripper ``ready`` pose (the only reset stage). Training envs
-  receive the gated curriculum's DR level via ``set_curriculum_override``.
-- ``obs_mode="privileged"``: 76D teacher observation (57D actor observation + 19 simulator features).
-"""
+"""20 Hz Pick-and-Place Gymnasium environment for standard SB3 SAC."""
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any, Mapping, Optional, Union
+from typing import Any
 
 import gymnasium as gym
 import mujoco
@@ -24,843 +13,384 @@ from gymnasium import spaces
 
 from . import DEFAULT_CONFIG_PATH, PROJECT_ROOT
 from .action import ACTION_DIM, DRIVER_CONTROL_HZ, FRAME_SKIP, JOINT_NAMES, READY_QPOS, ActionInterface, driver_rate_limit
-from .vision import cube_top_visible
-from .timing import CONTROL_HZ, DT, MAX_STEPS
-from .kinematics import (
-    CUBE_CENTER_Z,
-    SPAWN_X,
-    SPAWN_Y,
-    SURFACE_Z,
-    SceneMonitor,
-)
-from .observation import (
-    ACTOR_OBS_SIZE,
-    OBS_MODES,
-    PRIVILEGED_OBS_SIZE,
-    ObservationBuilder,
-    expected_version_for_obs_mode,
-)
-from .judge import PickPlaceJudge, SimStepContacts
-from .pocket import find_grip_reference
+from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_workspace, target_contains_bottom
+from .kinematics import SPAWN_X, SPAWN_Y, SceneMonitor
+from .latency import DRConfig
+from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
 from .pocket import find_grip_reference
 from .reward import PickPlacePotential, compute_step_reward
+from .timing import CONTROL_HZ, DT, MAX_STEPS
+from .vision import CubeObservation, cube_top_visible
+
+PLACEMENT_ERROR_M = 0.005  # TERM_PROJECT.pdf section 1.1, each spawn axis
 OFFICIAL_SEED_RANGE = (0, 10)
-
-# Empty-grip perturbation (Phase C DR / Gate 3)
-EMPTY_GRIP_Z_MAX = SURFACE_Z + 0.055
-EMPTY_GRIP_GRIP_MIN = 0.30
-EMPTY_GRIP_DISP_RANGE_M = (0.012, 0.018)
-EMPTY_GRIP_BOX_LO = np.array([0.255, -0.080], dtype=np.float64)
-EMPTY_GRIP_BOX_HI = np.array([0.345, 0.080], dtype=np.float64)
-EMPTY_GRIP_MIN_TCP_DIST_M = 0.025
-RIGID_Q5_STOP_RANGE = (0.05, 0.15)
-
-# Every episode starts from the empty-gripper ready pose; ``reset_stage`` only accepts "ready".
 RESET_STAGES = ("ready",)
-
 IMAGE_WIDTH = 640
 IMAGE_HEIGHT = 480
 
 
-def load_config(config_path: Optional[str | Path] = None) -> dict[str, Any]:
-    path = Path(config_path or DEFAULT_CONFIG_PATH).resolve()
-    with path.open("r", encoding="utf-8") as stream:
+def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    with Path(config_path or DEFAULT_CONFIG_PATH).open(encoding="utf-8") as stream:
         return yaml.safe_load(stream) or {}
 
 
-def _as_range2(value: Any, name: str = "range") -> tuple[float, float]:
-    """Convert any 2-element sequence (tuple / YAML list) into a clean ``(float, float)`` tuple."""
-    try:
-        lo, hi = value
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be a 2-element [lo, hi] sequence, got {value!r}") from exc
-    out = (float(lo), float(hi))
-    if not (np.isfinite(out[0]) and np.isfinite(out[1])) or out[0] > out[1]:
-        raise ValueError(f"{name} must be finite with lo <= hi, got {out}")
-    return out
-
-
-@dataclass
-class DRConfig:
-    """Domain randomization configuration. ``enabled=False`` disables all perturbations."""
-
-    enabled: bool = False
-    xy_bias_max_m: float = 0.0
-    xy_jitter_std_m: float = 0.0
-    yaw_bias_max_deg: float = 0.0
-    friction_scale_range: tuple[float, float] = (1.0, 1.0)
-    mass_scale_range: tuple[float, float] = (1.0, 1.0)
-    latency_ms_range: tuple[float, float] = (0.0, 0.0)
-    vel_scale_range: tuple[float, float] = (1.0, 1.0)
-    joint_zero_bias_deg: float = 0.0
-    empty_grip_prob: float = 0.0
-    rigid_q5_aug_prob: float = 0.0
-    rigid_q5_fixed_rad: Optional[float] = None
-
-    @staticmethod
-    def clean() -> "DRConfig":
-        return DRConfig(enabled=False)
-
-    @staticmethod
-    def scaled_train(scale: float) -> "DRConfig":
-        """Interpolate linearly from Clean (scale=0) to Phase B Train DR (scale=1)."""
-        s = float(np.clip(scale, 0.0, 1.0))
-        if s <= 1e-9:
-            return DRConfig.clean()
-        return DRConfig(
-            enabled=True,
-            xy_bias_max_m=0.005 * s,
-            xy_jitter_std_m=0.0010 * s,
-            yaw_bias_max_deg=10.0 * s,
-            friction_scale_range=(1.0 - 0.30 * s, 1.0 + 0.30 * s),
-            mass_scale_range=(1.0 - 0.15 * s, 1.0 + 0.15 * s),
-            latency_ms_range=(0.0, 80.0 * s),
-            vel_scale_range=(1.0 - 0.30 * s, 1.0),
-        )
-
-    @staticmethod
-    def phase_b_std() -> "DRConfig":
-        """Full Phase B Train DR (== ``scaled_train(1.0)``)."""
-        return DRConfig.scaled_train(1.0)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Plain-dict form (lists/floats only) for clean ``SubprocVecEnv.env_method`` pickling."""
-        out: dict[str, Any] = {}
-        for k, v in asdict(self).items():
-            out[k] = list(v) if isinstance(v, tuple) else v
-        return out
-
-    @staticmethod
-    def from_any(value: Union["DRConfig", Mapping[str, Any], None]) -> "DRConfig":
-        """Accept a ``DRConfig``, a ``to_dict()`` mapping, or ``None`` (-> clean)."""
-        if value is None:
-            return DRConfig.clean()
-        if isinstance(value, DRConfig):
-            return value
-        known = {f.name for f in fields(DRConfig)}
-        unknown = [k for k in value if k not in known]
-        if unknown:
-            raise KeyError(f"Unknown DRConfig keys: {sorted(unknown)}")
-        kwargs: dict[str, Any] = {}
-        for k, v in value.items():
-            if k.endswith("_range"):
-                lo, hi = v
-                kwargs[k] = (float(lo), float(hi))
-            elif k == "enabled":
-                kwargs[k] = bool(v)
-            elif k == "rigid_q5_fixed_rad":
-                kwargs[k] = None if v is None else float(v)
-            else:
-                kwargs[k] = float(v)
-        return DRConfig(**kwargs)
-
-    @staticmethod
-    def phase_c_ext(
-        zero_bias_deg: float = 0.75,
-        empty_grip_prob: float = 0.15,
-        rigid_q5_aug_prob: float = 0.50,
-        xy_bias_max_m: float = 0.006,
-        xy_jitter_std_m: float = 0.0015,
-        yaw_bias_max_deg: float = 12.0,
-        friction_scale_range: tuple[float, float] = (0.65, 1.35),
-        mass_scale_range: tuple[float, float] = (0.85, 1.15),
-        latency_ms_range: tuple[float, float] = (0.0, 100.0),
-        vel_scale_range: tuple[float, float] = (0.70, 1.00),
-    ) -> "DRConfig":
-        """Phase C extended Train DR. All defaults == the original hard-coded Phase C values."""
-        return DRConfig(
-            enabled=True,
-            xy_bias_max_m=float(xy_bias_max_m),
-            xy_jitter_std_m=float(xy_jitter_std_m),
-            yaw_bias_max_deg=float(yaw_bias_max_deg),
-            friction_scale_range=_as_range2(friction_scale_range, "friction_scale_range"),
-            mass_scale_range=_as_range2(mass_scale_range, "mass_scale_range"),
-            latency_ms_range=_as_range2(latency_ms_range, "latency_ms_range"),
-            vel_scale_range=_as_range2(vel_scale_range, "vel_scale_range"),
-            joint_zero_bias_deg=float(zero_bias_deg),
-            empty_grip_prob=float(empty_grip_prob),
-            rigid_q5_aug_prob=float(rigid_q5_aug_prob),
-        )
-
-    @staticmethod
-    def eval_standard_stress() -> "DRConfig":
-        return DRConfig(
-            enabled=True,
-            xy_bias_max_m=0.005,
-            xy_jitter_std_m=0.0010,
-            yaw_bias_max_deg=10.0,
-            friction_scale_range=(0.70, 1.30),
-            mass_scale_range=(0.90, 1.10),
-            latency_ms_range=(50.0, 50.0),
-            vel_scale_range=(1.00, 1.00),
-        )
-
-    @staticmethod
-    def eval_hard_stress() -> "DRConfig":
-        return DRConfig(
-            enabled=True,
-            xy_bias_max_m=0.007,
-            xy_jitter_std_m=0.0015,
-            yaw_bias_max_deg=15.0,
-            friction_scale_range=(0.60, 1.40),
-            mass_scale_range=(0.85, 1.15),
-            latency_ms_range=(80.0, 80.0),
-            vel_scale_range=(0.70, 0.70),
-            joint_zero_bias_deg=1.0,
-        )
-
-
-# Optional ``curriculum.phase_c_*`` config keys -> ``DRConfig.phase_c_ext`` keyword arguments.
-# Omitted keys fall back to the ``phase_c_ext`` defaults (== the original Phase C values).
-PHASE_C_CONFIG_KEYS: dict[str, str] = {
-    "phase_c_zero_bias_deg": "zero_bias_deg",
-    "phase_c_empty_grip_prob": "empty_grip_prob",
-    "phase_c_rigid_q5_aug_prob": "rigid_q5_aug_prob",
-    "phase_c_xy_bias_max_m": "xy_bias_max_m",
-    "phase_c_xy_jitter_std_m": "xy_jitter_std_m",
-    "phase_c_yaw_bias_max_deg": "yaw_bias_max_deg",
-    "phase_c_friction_scale_range": "friction_scale_range",
-    "phase_c_mass_scale_range": "mass_scale_range",
-    "phase_c_latency_ms_range": "latency_ms_range",
-    "phase_c_vel_scale_range": "vel_scale_range",
-}
-
-
-def phase_c_ext_kwargs_from_config(curriculum_cfg: Optional[Mapping[str, Any]]) -> dict[str, Any]:
-    """Plain ``DRConfig.phase_c_ext(**kwargs)`` arguments for the ``curriculum.phase_c_*`` keys present."""
-    cur = dict(curriculum_cfg or {})
-    kwargs: dict[str, Any] = {}
-    for cfg_key, arg in PHASE_C_CONFIG_KEYS.items():
-        if cfg_key not in cur or cur[cfg_key] is None:
-            continue
-        if arg.endswith("_range"):
-            kwargs[arg] = _as_range2(cur[cfg_key], cfg_key)
-        else:
-            kwargs[arg] = float(cur[cfg_key])
-    return kwargs
-
-
-def phase_c_dr_from_config(curriculum_cfg: Optional[Mapping[str, Any]]) -> DRConfig:
-    """Phase C extended DR built from optional ``curriculum.phase_c_*`` keys (defaults if omitted)."""
-    return DRConfig.phase_c_ext(**phase_c_ext_kwargs_from_config(curriculum_cfg))
-
-
 class PureRLPickPlace20HzEnv(gym.Env):
-    """20 Hz 6-DOF Pick-and-Place Gymnasium environment (Week 11 standard SB3 SAC compatible)."""
-
     metadata = {"render_modes": ["rgb_array"], "render_fps": int(CONTROL_HZ)}
 
     def __init__(
         self,
         *,
-        config_path: Optional[str | Path] = None,
-        model_xml_path: Optional[str | Path] = None,
-        dr_config: Optional[DRConfig] = None,
+        config_path: str | Path | None = None,
+        model_xml_path: str | Path | None = None,
+        dr_config: DRConfig | None = None,
         eval_mode: bool = True,
-        curriculum_enabled: bool = True,
         seed_offset: int = 0,
         allow_official_seeds: bool = False,
-        render_mode: Optional[str] = None,
-        fixed_latency_ms: Optional[float] = None,
-        fixed_vel_scale: Optional[float] = None,
+        render_mode: str | None = None,
         obs_mode: str = "actor",
     ) -> None:
         super().__init__()
         if render_mode not in (None, "rgb_array"):
             raise ValueError("render_mode must be None or 'rgb_array'")
-        if obs_mode not in OBS_MODES:
-            raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
-        self.obs_mode = str(obs_mode)
+        self.obs_mode = obs_mode
+        self.environment_version = expected_version_for_obs_mode(obs_mode)
         self.render_mode = render_mode
         self.config_path = None if config_path is None else str(Path(config_path).resolve())
         self.full_config = load_config(config_path)
-        self.config = self.full_config["task"]
         self.gamma = float(self.full_config["training"]["gamma"])
-        self.environment_version = expected_version_for_obs_mode(self.obs_mode)
-
-        xml_rel = self.config.get("model_xml", "models_pick_place/pick_place_scene.xml")
-        xml_path = Path(model_xml_path) if model_xml_path is not None else (PROJECT_ROOT / xml_rel)
-        self.model_xml_path = xml_path.resolve()
-        if not self.model_xml_path.is_file():
-            raise FileNotFoundError(f"MuJoCo scene XML not found: {self.model_xml_path}")
+        xml = self.full_config["task"]["model_xml"]
+        self.model_xml_path = Path(model_xml_path or PROJECT_ROOT / xml).resolve()
 
         self.eval_mode = bool(eval_mode)
-        self.curriculum_enabled = (not self.eval_mode) and bool(curriculum_enabled)
-
-        self.dr_config = dr_config if dr_config is not None else DRConfig.clean()
-        self._explicit_dr = dr_config is not None
+        self.dr_config = dr_config if dr_config is not None else (
+            DRConfig.clean() if self.eval_mode else DRConfig.latency()
+        )
         self.seed_offset = int(seed_offset)
         self.allow_official_seeds = bool(allow_official_seeds)
-        self.fixed_latency_ms = None if fixed_latency_ms is None else float(fixed_latency_ms)
-        self.fixed_vel_scale = None if fixed_vel_scale is None else float(fixed_vel_scale)
-
         self.max_steps = MAX_STEPS
-        self._frame_skip = FRAME_SKIP
-        self._dt = DT
-
         self.model = mujoco.MjModel.from_xml_path(str(self.model_xml_path))
         self.data = mujoco.MjData(self.model)
         self.action_interface = ActionInterface(self.model)
         self.mon = SceneMonitor(self.model)
         self._step_contacts = SimStepContacts(self.mon)
         self.grip_reference_offset = find_grip_reference(self.action_interface, self.mon)
-        self.grip_reference_offset = find_grip_reference(self.action_interface, self.mon)
         self.act_ids = np.array([self.model.actuator(name).id for name in JOINT_NAMES])
         self.q_ready = READY_QPOS.copy()
-        self._qadr_grip = int(self.action_interface.qadr[-1])
-        self._q_lo, self._q_hi = self.action_interface.ranges.T
         self._timestep = float(self.model.opt.timestep)
         self._driver_dt = 1.0 / DRIVER_CONTROL_HZ
         self._driver_substeps = round(self._driver_dt / self._timestep)
-        assert np.isclose(self._timestep * self._frame_skip, self._dt)
-        assert np.isclose(self._driver_substeps * self._timestep, self._driver_dt)
-
-        self._default_cube_friction = self.model.geom_friction[self.mon.cube_gid].copy()
-        self._default_cube_mass = float(self.model.body_mass[self.mon.cube_bid])
-        self._default_cube_inertia = self.model.body_inertia[self.mon.cube_bid].copy()
+        if not np.isclose(self._timestep * FRAME_SKIP, DT) or not np.isclose(
+            self._driver_substeps * self._timestep, self._driver_dt
+        ):
+            raise ValueError("Model timestep must match the week11 control period and week6 driver ticks")
 
         self._obs_builder = ObservationBuilder(self.model, self.action_interface.ranges)
         if self.obs_mode == "privileged":
             self.observation_space = spaces.Box(-1.0, 1.0, shape=(PRIVILEGED_OBS_SIZE,), dtype=np.float32)
         else:
             self.observation_space = self._obs_builder.space
-        self._last_actor_obs = np.zeros(ACTOR_OBS_SIZE, dtype=np.float32)
         self.action_space = spaces.Box(-1.0, 1.0, shape=(ACTION_DIM,), dtype=np.float32)
+        self._last_actor_obs = np.zeros(ACTOR_OBS_SIZE, dtype=np.float32)
 
         self._rng = np.random.default_rng([self.seed_offset, 0x5EED])
         self._dr_rng = np.random.default_rng([self.seed_offset, 0xD12])
+        self._renderer: mujoco.Renderer | None = None
 
-        self._curriculum_phase = "Eval" if self.eval_mode else "PhaseA"
-        self._curriculum_dr_scale = 0.0
-        self._curriculum_level_id = -1  # gated curriculum (level, sub-step) id; -1 = none
-        self._stage_probs: dict[str, float] = {k: (1.0 if k == "ready" else 0.0) for k in RESET_STAGES}
-
-        self._renderer: Optional[mujoco.Renderer] = None
-        self._init_episode_state()
-
-    # ------------------------------------------------------------ curriculum & DR API
     def set_dr_config(self, dr_config: DRConfig) -> None:
         self.dr_config = dr_config
-        self._explicit_dr = True
 
-    def set_curriculum_override(
-        self,
-        phase: str,
-        stage_probs: Mapping[str, float],
-        dr_cfg: Union[DRConfig, Mapping[str, Any], None] = None,
-        dr_scale: float = 0.0,
-        level_id: int = -1,
-    ) -> dict[str, Any]:
-        """Set the gated curriculum's phase, DR and level id (``stage_probs`` may only contain ``ready``).
-
-        All arguments are plain picklable values (``dr_cfg`` may be ``DRConfig.to_dict()``) so
-        ``SubprocVecEnv.env_method("set_curriculum_override", ...)`` works without custom classes.
-        Evaluation envs (and curriculum-disabled envs) stay at 100% ``ready`` and ignore it.
-        """
-        if self.eval_mode or not self.curriculum_enabled:
-            self._curriculum_phase = "Eval" if self.eval_mode else "Fixed"
-            self._stage_probs = {k: (1.0 if k == "ready" else 0.0) for k in RESET_STAGES}
-            return self.get_curriculum_state()
-        unknown = [k for k in stage_probs if k not in RESET_STAGES]
-        if unknown:
-            raise ValueError(f"Unknown reset stages in stage_probs: {unknown}")
-        raw = {k: float(stage_probs.get(k, 0.0)) for k in RESET_STAGES}
-        if any((not np.isfinite(v)) or v < 0.0 for v in raw.values()):
-            raise ValueError(f"stage_probs must be finite and >= 0: {raw}")
-        total = float(sum(raw.values()))
-        if total <= 0.0:
-            raise ValueError("stage_probs must have positive total mass")
-        self._stage_probs = {k: v / total for k, v in raw.items()}
-        self._curriculum_phase = str(phase)
-        self._curriculum_dr_scale = float(np.clip(dr_scale, 0.0, 1.0))
-        self._curriculum_level_id = int(level_id)
-        if not self._explicit_dr:
-            self.dr_config = DRConfig.from_any(dr_cfg)
-        return self.get_curriculum_state()
-
-    def get_curriculum_state(self) -> dict[str, Any]:
-        return {
-            "phase": str(self._curriculum_phase),
-            "ready_prob": float(self._stage_probs["ready"]),
-            "dr_scale": float(self._curriculum_dr_scale),
-            "stage_probs": dict(self._stage_probs),
-            "level_id": int(self._curriculum_level_id),
-        }
-
-    # ------------------------------------------------------------------ state init
-    def _init_episode_state(self) -> None:
-        self._step_count = 0
-        self._episode_max_steps = int(self.max_steps)  # finalized in reset()
-        self._episode_level_id = int(self._curriculum_level_id)
-        self._spawn = (0.30, 0.0, 0.0)
-        self._reset_stage = "ready"
-        self._xy_bias = np.zeros(2, dtype=np.float64)
-        self._yaw_bias = 0.0
-        self._friction_scale = 1.0
-        self._mass_scale = 1.0
-        self._latency_ms = 0.0
-        self._delay_steps = 0
-        self._vel_scale = 1.0
-        self._joint_zero_bias = np.zeros(6, dtype=np.float64)
-        self._empty_grip_armed = False
-        self._empty_grip_triggered = False
-        self._rigid_q5_active = False
-        self._rigid_q5_stop = 0.0
-        self.q_target = self.q_ready.copy()
-        self._driver_cmd = self.q_ready.copy()
-        self._cmd_queue: deque[np.ndarray] = deque([self.q_ready.copy()])
-        self.judge = PickPlaceJudge()
-        self._step_contacts.clear()
-        self._episode_robot_floor = False
-        self._episode_monitor_hit = False
-        self._min_monitor_clear_mm = float("inf")
-        # Stage tracking (for TensorBoard)
-        self._max_stage_reached = 0
-        self._reached_grasp = False
-        self._reached_lift = False
-        self._reached_place = False
-        self._reached_release = False
-        # Vision latch
-        self._latched_xy = np.array([0.30, 0.0], dtype=np.float64)
-        self._latched_yaw = 0.0
-        self.all_visible = False
-        self.n_visible = 0
-        # Observation history
-        self._prev_action = np.zeros(ACTION_DIM, dtype=np.float64)
-        self._q_obs_last = self.q_ready.copy()
-        self._history: list[np.ndarray] = []
-        self._phi_prev = 0.0
-        self._stage_idx = 0
-
-    # --------------------------------------------------------------- sensors
     def get_q_meas(self) -> np.ndarray:
-        return (self.data.qpos[self.action_interface.qadr] - self._joint_zero_bias).astype(np.float64)
-
-    def _observed_q(self, q_meas: np.ndarray, both_jaws: bool) -> np.ndarray:
-        q_obs = q_meas.copy()
-        if self._rigid_q5_active and both_jaws:
-            q_obs[5] = max(q_obs[5], self._rigid_q5_stop)
-        return q_obs
+        return self.data.qpos[self.action_interface.qadr]
 
     def _tcp_gt(self) -> np.ndarray:
-        return self.data.site_xpos[self.action_interface.sid_eef].copy()
+        return self.data.site_xpos[self.action_interface.sid_eef]
 
     def _cube_pos(self) -> np.ndarray:
         return self.data.xpos[self.mon.cube_bid].copy()
-
-    def _update_vision(self) -> None:
-        self.all_visible, self.n_visible = cube_top_visible(self.model, self.data)
-        if self.all_visible:
-            self._latched_xy = self._cube_pos()[:2] + self._xy_bias
-            if self.dr_config.enabled and self.dr_config.xy_jitter_std_m > 0:
-                self._latched_xy += self._dr_rng.normal(0, self.dr_config.xy_jitter_std_m, size=2)
-            self._latched_yaw = float(self.mon.cube_yaw(self.data) + self._yaw_bias)
-        self._is_latched = not self.all_visible
-
-    def _sample_dr(self) -> None:
-        cfg = self.dr_config
-        self.model.geom_friction[self.mon.cube_gid] = self._default_cube_friction
-        self.model.body_mass[self.mon.cube_bid] = self._default_cube_mass
-        self.model.body_inertia[self.mon.cube_bid] = self._default_cube_inertia
-        self._xy_bias = np.zeros(2, dtype=np.float64)
-        self._yaw_bias = 0.0
-        self._friction_scale = 1.0
-        self._mass_scale = 1.0
-        self._latency_ms = 0.0
-        self._vel_scale = 1.0
-        self._joint_zero_bias = np.zeros(6, dtype=np.float64)
-        self._empty_grip_armed = False
-        self._rigid_q5_active = False
-        self._rigid_q5_stop = 0.0
-
-        if cfg.enabled:
-            r = self._dr_rng
-            self._friction_scale = float(r.uniform(*cfg.friction_scale_range))
-            self._mass_scale = float(r.uniform(*cfg.mass_scale_range))
-            if cfg.xy_bias_max_m > 0.0:
-                self._xy_bias = r.uniform(-cfg.xy_bias_max_m, cfg.xy_bias_max_m, size=2)
-            if cfg.yaw_bias_max_deg > 0.0:
-                self._yaw_bias = float(np.radians(r.uniform(-cfg.yaw_bias_max_deg, cfg.yaw_bias_max_deg)))
-            self._latency_ms = float(r.uniform(*cfg.latency_ms_range))
-            self._vel_scale = float(r.uniform(*cfg.vel_scale_range))
-            if cfg.joint_zero_bias_deg > 0.0:
-                self._joint_zero_bias[:5] = np.radians(
-                    r.uniform(-cfg.joint_zero_bias_deg, cfg.joint_zero_bias_deg, size=5)
-                )
-            self._empty_grip_armed = bool(r.uniform() < cfg.empty_grip_prob)
-            if cfg.rigid_q5_fixed_rad is not None:
-                self._rigid_q5_active = True
-                self._rigid_q5_stop = float(cfg.rigid_q5_fixed_rad)
-            elif cfg.rigid_q5_aug_prob > 0.0 and r.uniform() < cfg.rigid_q5_aug_prob:
-                self._rigid_q5_active = True
-                self._rigid_q5_stop = float(r.uniform(*RIGID_Q5_STOP_RANGE))
-
-            self.model.geom_friction[self.mon.cube_gid, 0] = (
-                self._default_cube_friction[0] * self._friction_scale
-            )
-            self.model.body_mass[self.mon.cube_bid] = self._default_cube_mass * self._mass_scale
-            self.model.body_inertia[self.mon.cube_bid] = self._default_cube_inertia * self._mass_scale
-
-        if self.fixed_latency_ms is not None:
-            self._latency_ms = self.fixed_latency_ms
-        if self.fixed_vel_scale is not None:
-            self._vel_scale = self.fixed_vel_scale
-        self._delay_steps = int(round((self._latency_ms * 1e-3) / self._timestep))
-
-    # ------------------------------------------------------------------ resets
-    def _set_cube_pose(self, x: float, y: float, z: float, yaw: float) -> None:
-        hy = 0.5 * float(yaw)
-        self.data.qpos[self.mon.cube_qadr : self.mon.cube_qadr + 7] = (
-            float(x),
-            float(y),
-            float(z),
-            float(np.cos(hy)),
-            0.0,
-            0.0,
-            float(np.sin(hy)),
-        )
-        self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 6] = 0.0
-
-    def _set_robot_pose(self, q_cmd: np.ndarray) -> np.ndarray:
-        q_phys = np.clip(q_cmd + self._joint_zero_bias, self._q_lo, self._q_hi)
-        self.data.qpos[self.action_interface.qadr] = q_phys
-        self.data.qvel[self.action_interface.dadr] = 0.0
-        self.data.ctrl[self.act_ids] = q_phys
-        return q_phys
-
-    def _reset_ready(self, sx: float, sy: float, syaw: float) -> np.ndarray:
-        mujoco.mj_resetData(self.model, self.data)
-        self._set_robot_pose(self.q_ready)
-        self._set_cube_pose(sx, sy, CUBE_CENTER_Z, syaw)
-        mujoco.mj_forward(self.model, self.data)
-        if self.mon.contacts(self.data)["robot_cube"]:
-            raise AssertionError("robot-cube contact at reset (ready pose must be contact-free)")
-        for _ in range(self._frame_skip):
-            mujoco.mj_step(self.model, self.data)
-        self._set_robot_pose(self.q_ready)
-        mujoco.mj_forward(self.model, self.data)
-        self._reset_stage = "ready"
-        return self.q_ready.copy()
-
-    # ------------------------------------------------------------------ reset
-    def reset(self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None):
-        if seed is not None:
-            seed = int(seed)
-            if OFFICIAL_SEED_RANGE[0] <= seed < OFFICIAL_SEED_RANGE[1] and not self.allow_official_seeds:
-                raise ValueError(
-                    f"Seed {seed} is a sealed official evaluation seed (0..9); "
-                    "pass allow_official_seeds=True only for the final Gate 5 evaluation."
-                )
-        super().reset(seed=seed)
-        if seed is not None:
-            self._rng = np.random.default_rng(seed)
-            self._dr_rng = np.random.default_rng([seed, 101])
-
-        self._init_episode_state()
-
-        sx = float(self._rng.uniform(*SPAWN_X))
-        sy = float(self._rng.uniform(*SPAWN_Y))
-        syaw = float(self._rng.uniform(-np.pi, np.pi))
-        self._spawn = (sx, sy, syaw)
-        self._sample_dr()
-
-        req_stage = (options or {}).get("reset_stage")
-        if req_stage is not None and req_stage not in RESET_STAGES:
-            raise ValueError(f"Unknown reset_stage {req_stage!r}; expected one of {RESET_STAGES}")
-        q_cmd_init = self._reset_ready(sx, sy, syaw)
-        self._episode_max_steps = self.max_steps
-
-        self.data.time = 0.0
-        self.q_target = q_cmd_init.copy()
-        self._driver_cmd = q_cmd_init.copy()
-        self._cmd_queue = deque([q_cmd_init.copy() for _ in range(max(1, self._delay_steps))])
-        self._min_monitor_clear_mm = float(self.mon.min_monitor_clearance_mm(self.data))
-
-        # Vision initialization: the cube is fully visible from the ready pose.
-        self._update_vision()
-        if not self.all_visible:
-            raise RuntimeError("Cube top must be visible at the ready pose")
-
-        c = self.mon.contacts(self.data)
-        both_jaws = bool(c["fixed"] and c["moving"])
-        q_meas = self.get_q_meas()
-        q_obs = self._observed_q(q_meas, both_jaws)
-        snap0 = self._obs_builder.make_snap(q_obs, self._prev_action)
-        self._history = [snap0, snap0.copy()]  # replicate padding
-        obs = self._build_obs(q_obs, None)
-        self._q_obs_last = q_obs
-
-        obs = self._compose_obs(
-            obs,
-            contacts=c,
-            resting_inside=c["cube_floor"] and self.mon.target_margin_mm(self.data) >= 0.0,
-            fully_released=not c["robot_cube"],
-        )
-        self._potential = PickPlacePotential(
-            float(np.linalg.norm(self._cube_pos() - self._pocket_point())),
-            self._step_contacts.board_top,
-            self.action_interface.ranges[-1, 1],
-        )
-
-        info = {
-            "spawn_xy": (sx, sy),
-            "spawn_yaw_rad": syaw,
-            "reset_stage": self._reset_stage,
-            "curriculum_phase": self._curriculum_phase,
-            "curriculum_level_id": int(self._episode_level_id),
-            "episode_max_steps": int(self._episode_max_steps),
-            "phi": float(self._phi_prev),
-            "stage_idx": int(self._stage_idx),
-            "max_stage_reached": int(self._max_stage_reached),
-            "all_visible": self.all_visible,
-            "n_visible": self.n_visible,
-            "is_latched": bool(self._is_latched),
-            "latched_xy": self._latched_xy.copy(),
-            "latched_yaw": float(self._latched_yaw),
-            "empty_grip_triggered": False,
-            "is_success": False,
-            "failure_reason": "",
-        }
-        return obs, info
-
-    def _build_obs(self, q_obs: np.ndarray, q_obs_prev: Optional[np.ndarray]) -> np.ndarray:
-        return self._obs_builder.build(
-            q_meas=q_obs,
-            q_meas_prev=q_obs_prev,
-            tcp_meas=self.action_interface.eef_for_joints(q_obs),
-            cube_xy=self._latched_xy,
-            cube_yaw=self._latched_yaw,
-            all_visible=self.all_visible,
-            prev_action=self._prev_action,
-            elapsed_time_s=float(self.data.time),
-            history=self._history,
-        )
-
-    def get_last_actor_obs(self) -> np.ndarray:
-        """The actor observation is the exact prefix of each teacher observation."""
-        return self._last_actor_obs.copy()
-
-    def _compose_obs(
-        self,
-        actor_obs: np.ndarray,
-        *,
-        contacts: dict[str, bool],
-        resting_inside: bool,
-        fully_released: bool,
-    ) -> np.ndarray:
-        self._last_actor_obs = actor_obs.copy()
-        if self.obs_mode != "privileged":
-            return actor_obs
-        extra = self._obs_builder.privileged_extra(
-            cube_pos=self._cube_pos(),
-            cube_vel=self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3],
-            cube_yaw=self.mon.cube_yaw(self.data),
-            pocket=self._pocket_point(),
-            h_bottom=self.mon.cube_bottom_above_surface(self.data),
-            fixed_jaw=contacts["fixed"],
-            moving_jaw=contacts["moving"],
-            lifted=self.judge.lifted,
-            resting_inside=resting_inside,
-            released=fully_released,
-            all_visible=self.all_visible,
-            hold_steps=self.judge.hold_steps,
-        )
-        return np.concatenate([actor_obs, extra])
 
     def _pocket_point(self) -> np.ndarray:
         site = self.action_interface.sid_eef
         rotation = self.data.site_xmat[site].reshape(3, 3)
         return self.data.site_xpos[site] + rotation @ self.grip_reference_offset
 
-    def inject_cube_displacement(self, disp_m: float, rng: Optional[np.random.Generator] = None) -> bool:
-        r = rng if rng is not None else self._dr_rng
-        q_adr = self.mon.cube_qadr
-        old_qpos = self.data.qpos[q_adr : q_adr + 7].copy()
-        cube_xy = old_qpos[:2].copy()
-        tcp_xy = self._tcp_gt()[:2]
-        for _ in range(32):
-            ang = float(r.uniform(-np.pi, np.pi))
-            new_xy = cube_xy + float(disp_m) * np.array([np.cos(ang), np.sin(ang)])
-            new_xy = np.clip(new_xy, EMPTY_GRIP_BOX_LO, EMPTY_GRIP_BOX_HI)
-            if float(np.linalg.norm(new_xy - tcp_xy)) < EMPTY_GRIP_MIN_TCP_DIST_M:
+    def _remember_cube(self, visible: bool) -> None:
+        self.cube_observation.update(visible, self._cube_pos()[:2], self.mon.cube_yaw(self.data))
+
+    def _update_vision(self) -> None:
+        self.all_visible, self.n_visible = cube_top_visible(self.model, self.data)
+        if self._vision_read_substep == FRAME_SKIP:
+            self._remember_cube(self.all_visible)
+
+    def _set_cube_pose(self, x: float, y: float, z: float, yaw: float) -> None:
+        hy = 0.5 * yaw
+        start = self.mon.cube_qadr
+        self.data.qpos[start : start + 7] = x, y, z, np.cos(hy), 0.0, 0.0, np.sin(hy)
+        start = self.mon.cube_dadr
+        self.data.qvel[start : start + 6] = 0.0
+
+    def _set_ready_joints(self) -> None:
+        self.data.qpos[self.action_interface.qadr] = self.q_ready
+        self.data.qvel[self.action_interface.dadr] = 0.0
+        self.data.ctrl[self.act_ids] = self.q_ready
+
+    def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
+        if seed is not None:
+            seed = int(seed)
+            if OFFICIAL_SEED_RANGE[0] <= seed < OFFICIAL_SEED_RANGE[1] and not self.allow_official_seeds:
+                raise ValueError(f"Seed {seed} is sealed for the official Gate 5 evaluation.")
+        stage = (options or {}).get("reset_stage")
+        if stage is not None and stage not in RESET_STAGES:
+            raise ValueError(f"Unknown reset_stage {stage!r}; expected one of {RESET_STAGES}")
+        super().reset(seed=seed)
+        if seed is not None:
+            self._rng = np.random.default_rng(seed)
+            self._dr_rng = np.random.default_rng([seed, 101])
+
+        # Full PDF spawn intervals. Reset settling is outside the episode clock.
+        self._spawn = (
+            float(self._rng.uniform(*SPAWN_X)),
+            float(self._rng.uniform(*SPAWN_Y)),
+            float(self._rng.uniform(-np.pi, np.pi)),
+        )
+        x, y, yaw = self._spawn
+        if not self.eval_mode:
+            # Keep the placed centre inside the PDF spawn area, including near its edges.
+            x += self._rng.uniform(max(-PLACEMENT_ERROR_M, SPAWN_X[0] - x), min(PLACEMENT_ERROR_M, SPAWN_X[1] - x))
+            y += self._rng.uniform(max(-PLACEMENT_ERROR_M, SPAWN_Y[0] - y), min(PLACEMENT_ERROR_M, SPAWN_Y[1] - y))
+            self._spawn = (x, y, yaw)
+        mujoco.mj_resetData(self.model, self.data)
+        self._set_ready_joints()
+        self._set_cube_pose(x, y, float(self.model.body("object_cube").pos[2]), yaw)
+        mujoco.mj_forward(self.model, self.data)
+        for _ in range(FRAME_SKIP):
+            mujoco.mj_step(self.model, self.data)
+        self._set_ready_joints()
+        self.data.time = 0.0
+        mujoco.mj_forward(self.model, self.data)
+        contacts = self.mon.contacts(self.data)
+        if contacts["robot_cube"] or contacts["robot_obstacle"]:
+            raise RuntimeError("Ready pose must be clear of the cube and obstacles")
+
+        self.q_target = self.q_ready.copy()
+        self.judge = PickPlaceJudge()
+        self._step_contacts.clear()
+        self._robot_floor = self._monitor_hit = False
+        self._min_monitor_clear_mm = self.mon.min_monitor_clearance_mm(self.data)
+        self._reached_grasp = self._reached_place = self._reached_release = False
+        self._max_stage = 0
+        self._vision_read_substep, self._joint_read_substep = self.dr_config.sample_read_substeps(
+            self._dr_rng, self._timestep
+        )
+        self._prev_action = np.zeros(ACTION_DIM)
+        self.cube_observation = CubeObservation()
+        self._update_vision()
+        # A valid spawn can be partly occluded at ready. Retain the PDF spawn prior
+        # until the first fully visible camera sample.
+        if self._vision_read_substep != FRAME_SKIP:
+            self._remember_cube(self.all_visible)
+        self._q_obs = self.get_q_meas()
+        snap = self._obs_builder.make_snap(self._q_obs, self._prev_action)
+        self._history = [snap, snap.copy()]
+        self._potential = PickPlacePotential(
+            float(np.linalg.norm(self._cube_pos() - self._pocket_point())),
+            self._step_contacts.board_top,
+            self.action_interface.ranges[-1, 1],
+        )
+        self._phi = 0.0
+
+        facts = StepFacts(
+            cube_floor=contacts["cube_floor"],
+            robot_cube=contacts["robot_cube"],
+            margin_mm=self.mon.target_margin_mm(self.data),
+            all_visible=self.all_visible,
+        )
+        self.judge.released = not contacts["robot_cube"]
+        self.judge.resting_inside = contacts["cube_floor"] and target_contains_bottom(facts.margin_mm)
+        self.judge.retreated = self.all_visible
+        return self._observation(None, facts), {
+            **self._scene_info(),
+            "margin_mm": facts.margin_mm,
+            "stage_idx": 0,
+            "phi": self._phi,
+            "is_success": False,
+            "failure_reason": "",
+        }
+
+    def _scene_info(self) -> dict[str, Any]:
+        return {
+            "spawn_xy": self._spawn[:2],
+            "spawn_yaw_rad": self._spawn[2],
+            "reset_stage": "ready",
+            "episode_max_steps": self.max_steps,
+            "all_visible": self.all_visible,
+            "n_visible": self.n_visible,
+            "observed_xy": self.cube_observation.xy.copy(),
+            "observed_yaw": self.cube_observation.yaw,
+            "observation_visible": self.cube_observation.all_visible,
+            "vision_latency_s": (FRAME_SKIP - self._vision_read_substep) * self._timestep,
+            "joint_latency_s": (FRAME_SKIP - self._joint_read_substep) * self._timestep,
+        }
+
+    def get_last_actor_obs(self) -> np.ndarray:
+        return self._last_actor_obs.copy()
+
+    def _observation(self, q_obs_prev: np.ndarray | None, facts: StepFacts) -> np.ndarray:
+        actor = self._obs_builder.build(
+            q_meas=self._q_obs,
+            q_meas_prev=q_obs_prev,
+            tcp_meas=self.action_interface.eef_for_joints(self._q_obs),
+            cube_xy=self.cube_observation.xy,
+            cube_yaw=self.cube_observation.yaw,
+            all_visible=self.cube_observation.all_visible,
+            prev_action=self._prev_action,
+            elapsed_time_s=self.data.time,
+            history=self._history,
+        )
+        self._last_actor_obs = actor.copy()
+        if self.obs_mode == "actor":
+            return actor
+        j = self.judge
+        extra = self._obs_builder.privileged_extra(
+            cube_pos=self._cube_pos(),
+            cube_vel=self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3],
+            cube_yaw=self.mon.cube_yaw(self.data),
+            pocket=self._pocket_point(),
+            h_bottom=self.mon.cube_bottom_above_surface(self.data),
+            fixed_jaw=facts.fixed_jaw,
+            moving_jaw=facts.moving_jaw,
+            lifted=j.lifted,
+            resting_inside=j.resting_inside,
+            released=j.released,
+            all_visible=j.retreated,
+            hold_steps=j.hold_steps,
+        )
+        return np.concatenate([actor, extra])
+
+    def inject_cube_displacement(self, disp_m: float, rng: np.random.Generator) -> bool:
+        """Gate 3 diagnostic only: move the cube in-plane without creating robot contact."""
+        qadr, dadr = self.mon.cube_qadr, self.mon.cube_dadr
+        xy = self.data.qpos[qadr : qadr + 2]
+        original = xy.copy()
+        # Numerical sampling budget for finding an admissible direction.
+        for yaw in rng.uniform(-np.pi, np.pi, size=32):
+            candidate = original + disp_m * np.array([np.cos(yaw), np.sin(yaw)])
+            if not cube_xy_in_workspace(candidate):
                 continue
-            self.data.qpos[q_adr : q_adr + 2] = new_xy
-            self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 6] = 0.0
+            xy[:] = candidate
             mujoco.mj_forward(self.model, self.data)
-            if self.mon.contacts(self.data)["robot_cube"]:
-                self.data.qpos[q_adr : q_adr + 7] = old_qpos
+            if not self.mon.contacts(self.data)["robot_cube"]:
+                self.data.qvel[dadr : dadr + 6] = 0.0
                 mujoco.mj_forward(self.model, self.data)
-                continue
-            self._empty_grip_triggered = True
-            return True
+                return True
+        xy[:] = original
+        mujoco.mj_forward(self.model, self.data)
         return False
 
-    # -------------------------------------------------------------------- step
+    def _capture_observation(self, substep: int) -> None:
+        if substep == self._joint_read_substep:
+            self._q_obs = self.get_q_meas()
+        if substep == self._vision_read_substep and substep < FRAME_SKIP:
+            mujoco.mj_kinematics(self.model, self.data)
+            visible, _ = cube_top_visible(self.model, self.data)
+            self._remember_cube(visible)
+
     def step(self, action: np.ndarray):
         a = np.asarray(action, dtype=np.float64).reshape(ACTION_DIM)
         if not np.all(np.isfinite(a)):
             raise ValueError("action contains NaN or infinity")
         a = np.clip(a, -1.0, 1.0)
-
-        snap_t = self._obs_builder.make_snap(self._q_obs_last, self._prev_action)
-        self._history = [snap_t, self._history[0]]
-        q_obs_prev = self._q_obs_last.copy()
-
+        q_obs_prev = self._q_obs
+        self._history = [
+            self._obs_builder.make_snap(q_obs_prev, self._prev_action), self._history[0],
+        ]
         q_meas = self.get_q_meas()
-        res = self.action_interface.compute_target(
-            self.data.qpos, a, q_meas, self.action_interface.eef_for_joints(q_meas), self.q_target
-        )
+        interface = self.action_interface
+        res = interface.compute_target(self.data.qpos, a, q_meas, interface.eef_base(self.data), self.q_target)
         self.q_target = res.q_target
 
-        cube_xy_before = self.data.xpos[self.mon.cube_bid][:2].copy()
-        for k in range(1, self._frame_skip + 1):
-            if self._delay_steps <= 0:
-                delayed = self.q_target
-            else:
-                self._cmd_queue.append(self.q_target.copy())
-                if len(self._cmd_queue) > self._delay_steps:
-                    delayed = self._cmd_queue.popleft()
-                else:
-                    delayed = self._cmd_queue[0]
-            if (k - 1) % self._driver_substeps == 0:
-                self._driver_cmd = driver_rate_limit(self._driver_cmd, delayed, self._driver_dt)
-                self.data.ctrl[self.act_ids] = np.clip(
-                    self._driver_cmd + self._joint_zero_bias, self._q_lo, self._q_hi
+        self._capture_observation(0)
+        for substep in range(FRAME_SKIP):
+            if substep % self._driver_substeps == 0:
+                self.data.ctrl[self.act_ids] = driver_rate_limit(
+                    self.data.ctrl[self.act_ids], self.q_target, self._driver_dt
                 )
             mujoco.mj_step(self.model, self.data)
-
             self._step_contacts.observe_substep(self.data)
+            self._capture_observation(substep + 1)
 
         mujoco.mj_kinematics(self.model, self.data)
-        self._step_count += 1
-        step_min_clr = self.mon.min_monitor_clearance_mm(self.data)
-        self._min_monitor_clear_mm = min(self._min_monitor_clear_mm, step_min_clr)
-        cube_xy_disp_mm = float(np.linalg.norm(self._cube_pos()[:2] - cube_xy_before) * 1000.0)
         self._update_vision()
         facts = self._step_contacts.finish(self.data, self.all_visible)
-        self.judge.advance(facts)
-        self._episode_robot_floor |= facts.robot_floor
-        self._episode_monitor_hit |= facts.robot_monitor
-        any_obstacle = facts.robot_obstacle
-        any_floor = facts.robot_floor
-        any_monitor = facts.robot_monitor
-        any_other = facts.other_obstacle
-
-        if self._empty_grip_armed and not self._empty_grip_triggered and not self.judge.lifted:
-            q_m = self.get_q_meas()
-            tcp_m = self.action_interface.eef_for_joints(q_m)
-            if (
-                self._is_latched
-                and tcp_m[2] <= EMPTY_GRIP_Z_MAX
-                and not facts.robot_cube
-                and q_m[5] >= EMPTY_GRIP_GRIP_MIN
-            ):
-                disp = float(self._dr_rng.uniform(*EMPTY_GRIP_DISP_RANGE_M))
-                self.inject_cube_displacement(disp)
-
-        both_jaws = facts.both_jaws
-        c_end = {"fixed": facts.fixed_jaw, "moving": facts.moving_jaw}
-        resting_inside = self.judge.resting_inside
-        fully_released = self.judge.released
-        retreated = self.judge.retreated
-        is_success = self.judge.success
-        out_of_ws = self.judge.out_of_workspace
-
-        q_meas = self.get_q_meas()
-        q_obs = self._observed_q(q_meas, both_jaws)
-        self._prev_action = a.copy()
-        obs = self._build_obs(q_obs, q_obs_prev)
-        self._q_obs_last = q_obs
-        obs = self._compose_obs(
-            obs, contacts=c_end, resting_inside=resting_inside, fully_released=fully_released
-        )
+        j = self.judge
+        j.advance(facts)
+        self._robot_floor |= facts.robot_floor
+        self._monitor_hit |= facts.robot_monitor
+        clearance_mm = self.mon.min_monitor_clearance_mm(self.data)
+        self._min_monitor_clear_mm = min(self._min_monitor_clear_mm, clearance_mm)
+        self._prev_action = a
+        obs = self._observation(q_obs_prev, facts)
 
         potential = self._potential.observe(
-            self.judge,
-            both_jaws=both_jaws,
+            j,
+            both_jaws=facts.both_jaws,
             cube=self._cube_pos(),
             pocket=self._pocket_point(),
-            grip=float(self.data.qpos[self._qadr_grip]),
+            grip=self.data.qpos[interface.qadr[-1]],
             n_visible=self.n_visible,
         )
-        phi_next, stage_idx = potential.value, potential.stage
-        final_yaw = self.mon.cube_yaw(self.data)
-        phi_prev_val = self._phi_prev
+        prev_phi = self._phi
+        self._phi = potential.value
         reward, terms = compute_step_reward(
-            phi_prev_val,
-            phi_next,
-            gamma=self.gamma,
-            success=is_success,
-            failed=bool(self.judge.failure_reason),
+            prev_phi, self._phi, gamma=self.gamma, success=j.success, failed=bool(j.failure_reason)
         )
-        self._phi_prev = phi_next
-        self._stage_idx = stage_idx
-        self._max_stage_reached = max(self._max_stage_reached, int(stage_idx))
-        self._reached_grasp |= bool(stage_idx >= 1 or both_jaws)
-        self._reached_lift |= bool(self.judge.lifted)
-        self._reached_place |= self.judge.lifted and resting_inside
-        self._reached_release |= self.judge.lifted and resting_inside and fully_released
+        self._max_stage = max(self._max_stage, potential.stage)
+        self._reached_grasp |= facts.both_jaws
+        self._reached_place |= j.lifted and j.resting_inside
+        self._reached_release |= j.lifted and j.resting_inside and j.released
 
-        terminated = self.judge.terminated
-        truncated = bool((not terminated) and self._step_count >= self._episode_max_steps)
-        failure_reason = self.judge.failure_reason
-
-        info: dict[str, Any] = {
-            "is_success": is_success,
-            "is_success_rule": is_success,
-            "failure_reason": failure_reason,
-            "reset_stage": self._reset_stage,
-            "curriculum_phase": self._curriculum_phase,
-            "curriculum_level_id": int(self._episode_level_id),
-            "episode_max_steps": int(self._episode_max_steps),
-            "has_lifted": bool(self.judge.lifted),
-            "lift_reset_count": int(self.judge.lift_reset_count),
-            "hold_steps": int(self.judge.hold_steps),
-            "hold_steps_rule": int(self.judge.hold_steps),
-            "resting_inside": resting_inside,
-            "fully_released": fully_released,
-            "retreated": retreated,
-            "both_jaws": both_jaws,
+        info = {
+            **self._scene_info(),
+            "is_success": j.success,
+            "is_success_rule": j.success,
+            "failure_reason": j.failure_reason,
+            "has_lifted": j.lifted,
+            "lift_reset_count": j.lift_reset_count,
+            "hold_steps": j.hold_steps,
+            "resting_inside": j.resting_inside,
+            "fully_released": j.released,
+            "retreated": j.retreated,
+            "both_jaws": facts.both_jaws,
+            "robot_cube_contact": facts.robot_cube,
             "margin_mm": facts.margin_mm,
-            "final_yaw_deg": float(np.degrees(final_yaw)),
+            "final_yaw_deg": float(np.degrees(self.mon.cube_yaw(self.data))),
             "elapsed_time_s": float(self.data.time),
-            "elapsed_steps": int(self._step_count),
-            "any_robot_obstacle": bool(any_obstacle),
-            "any_robot_floor": bool(any_floor),
-            "any_monitor_hit": bool(any_monitor),
-            "any_other_obstacle": bool(any_other),
-            "episode_collision": bool(self.judge.collision),
-            "episode_robot_floor": bool(self._episode_robot_floor),
-            "episode_monitor_hit": bool(self._episode_monitor_hit),
-            "min_monitor_clear_mm": float(self._min_monitor_clear_mm),
-            "step_min_monitor_clear_mm": float(step_min_clr),
+            "elapsed_steps": j.n_steps,
+            "any_robot_obstacle": facts.robot_obstacle,
+            "any_robot_floor": facts.robot_floor,
+            "any_monitor_hit": facts.robot_monitor,
+            "any_other_obstacle": facts.other_obstacle,
+            "episode_collision": j.collision,
+            "episode_robot_floor": self._robot_floor,
+            "episode_monitor_hit": self._monitor_hit,
+            "min_monitor_clear_mm": self._min_monitor_clear_mm,
+            "step_min_monitor_clear_mm": clearance_mm,
             "ik_rejected": res.ik_rejected,
             "collision_rejected": res.collision_rejected,
-            "all_visible": self.all_visible,
-            "n_visible": self.n_visible,
-            "is_latched": bool(self._is_latched),
-            "latched_xy": self._latched_xy.copy(),
-            "latched_yaw": float(self._latched_yaw),
-            "out_of_workspace": out_of_ws,
-            "stage_idx": int(stage_idx),
-            "max_stage_reached": int(self._max_stage_reached),
-            "reached_grasp": bool(self._reached_grasp),
-            "reached_lift": bool(self._reached_lift),
-            "reached_place": bool(self._reached_place),
-            "reached_release": bool(self._reached_release),
-            "phi_prev": phi_prev_val,
-            "phi": float(phi_next),
-            "empty_grip_triggered": bool(self._empty_grip_triggered),
-            "spawn_xy": (self._spawn[0], self._spawn[1]),
-            "spawn_yaw_rad": float(self._spawn[2]),
-            "cube_xy_disp_mm": cube_xy_disp_mm,
+            "out_of_workspace": j.out_of_workspace,
+            "stage_idx": potential.stage,
+            "max_stage_reached": self._max_stage,
+            "reached_grasp": self._reached_grasp,
+            "reached_lift": j.ever_lifted,
+            "reached_place": self._reached_place,
+            "reached_release": self._reached_release,
+            "phi_prev": prev_phi,
+            "phi": self._phi,
             "reward_terms": terms,
             "potential_terms": potential.terms,
         }
-        return obs, float(reward), terminated, truncated, info
+        return obs, reward, j.terminated, j.done and not j.terminated, info
 
-    # --------------------------------------------------------------- rendering
-    def render_camera(self, camera_name: str = "top_view") -> Optional[np.ndarray]:
+    def render_camera(self, camera_name: str = "top_view") -> np.ndarray | None:
         if self.render_mode != "rgb_array":
             return None
         if self._renderer is None:
@@ -868,8 +398,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._renderer.update_scene(self.data, camera=camera_name)
         return self._renderer.render().copy()
 
-    def render(self) -> Optional[np.ndarray]:
-        return self.render_camera("top_view")
+    def render(self) -> np.ndarray | None:
+        return self.render_camera()
 
     def close(self) -> None:
         if self._renderer is not None:

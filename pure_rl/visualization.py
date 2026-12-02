@@ -1,6 +1,6 @@
 """Top / Front / 3/4 camera overlay renderer for the 20 Hz Pick-and-Place env (docs/archive/pure_rl_10hz_design.md §7.1).
 
-* ``top_view_bgr``    : top camera + spawn region, 50x50 mm target, GT cube box, latched (observed)
+* ``top_view_bgr``    : top camera + spawn region, 50x50 mm target, GT cube box, last observed
                         cube, TCP marker and HUD lines.
 * ``front_view_bgr``  : the robot's ``front_view`` camera.
 * ``external_view_bgr``: fixed external 3/4 view ``MjvCamera(lookat=[0.31, 0, 0.08], distance=0.72,
@@ -136,8 +136,8 @@ class SceneRenderer:
         hull = cv2.convexHull(np.rint(uv).astype(np.int32))
         cv2.polylines(frame, [hull], True, CUBE_COLOR, 2, cv2.LINE_AA)
 
-        # latched (observed) cube position used by the policy
-        lxy = np.asarray(getattr(self.env, "_latched_xy", TARGET_XY), dtype=np.float64)
+        # last observed cube position used by the policy
+        lxy = np.asarray(self.env.cube_observation.xy, dtype=np.float64)
         luv = self._top.project(data, np.array([[lxy[0], lxy[1], SURFACE_Z + 2 * CUBE_HALF]]))[0]
         cv2.drawMarker(frame, tuple(int(round(v)) for v in luv), LATCH_COLOR, cv2.MARKER_TILTED_CROSS, 14, 2)
 
@@ -172,7 +172,7 @@ def hud_lines(
         f"{trial_s} | {seed_s} | t={elapsed:5.2f}s | Hold {hold_s:4.2f}/2.00s",
         (
             f"stage={info.get('stage_idx', 0)} lifted={bool(info.get('has_lifted', False))} "
-            f"latched={bool(info.get('is_latched', False))} margin={float(info.get('margin_mm', -99.0)):+.1f}mm"
+            f"visible={bool(info.get('observation_visible', True))} margin={float(info.get('margin_mm', -99.0)):+.1f}mm"
         ),
     ]
     if action is not None:
