@@ -7,6 +7,7 @@ import os
 os.environ.setdefault("MUJOCO_GL", "egl")
 
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,17 +23,19 @@ import pure_rl.visualize as visualize_mod
 from pure_rl import gates as G
 from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv
 from pure_rl.evaluate import evaluate_policy_on_seeds, load_policy_cpu
-from pure_rl.observation import ACTOR_FRAME_DIM, ACTOR_OBS_SIZE, HISTORY_SNAP_DIM
+from pure_rl.observation import ACTOR_OBS_SIZE
 from pure_rl.real_controller import (
     PureRLControllerConfig,
-    PureRLLoopbackBackend,
     PureRLRealController,
     load_policy_for_deploy,
 )
-from pure_rl.action import DRIVER_MAX_VEL_RAD_S
+from pure_rl.action import DRIVER_MAX_VEL_RAD_S, JOINT_NAMES
+from pure_rl.kinematics import CUBE_HALF
 from pure_rl.timing import DT
 from pure_rl.visualization import EpisodeVideoWriter, SceneRenderer, hud_lines, submission_frame
-from real_deploy.hybrid_vision import VisionDetection
+from real_deploy.homography_calib import calibrate_from_mujoco_camera
+from real_deploy.hybrid_vision import HybridCubeVision, VisionDetection
+from real_deploy.ros2_backend import CommunicationTimeoutError, ROS2RobotBackend
 
 
 @pytest.fixture()
@@ -104,26 +107,51 @@ def test_gate5_judgement() -> None:
     assert G.gate5_official({"successes": 7}, few).passed is False
 
 
-def test_loopback_controller_short_episode() -> None:
-    class ZeroPolicy:
-        def predict(self, obs, deterministic=True):
-            assert obs.shape == (ACTOR_OBS_SIZE,) and obs.dtype == np.float32
-            return np.zeros(6, dtype=np.float32), None
+@pytest.mark.parametrize("mode", ["hybrid", "hsv_only"])
+def test_real_vision_requires_yolo_even_for_an_unobstructed_contour(env, mode: str) -> None:
+    env.reset(seed=100)
+    homography = calibrate_from_mujoco_camera(env.model, env.data, cube_height_offset_m=2 * CUBE_HALF)
+    vision = HybridCubeVision(homography, mode=mode)
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    xy = (0.31, 0.02)
+    u, v = np.rint(homography.world_xy_to_pixel(*xy, height_offset_m=2 * CUBE_HALF)).astype(int)
+    bbox = [u - 3, v - 3, u + 4, v + 4]
+    frame[v - 3:v + 4, u - 3:u + 4] = [0, 170, 0]
 
-    backend = PureRLLoopbackBackend(dr_config=DRConfig.latency())
-    ctrl = PureRLRealController(
-        vision=backend.vision, policy_model=ZeroPolicy(), config=PureRLControllerConfig(max_time_s=1.0)
-    )
-    try:
-        spawn = backend.reset(100)
-        res = ctrl.run_episode(backend)
-        assert res.init_contour_area_px > 0.0, "cube must be detected by the stretched top camera"
-        assert res.n_steps == round(1.0 / DT) and not res.success
-        assert res.sim_metrics["spawn"][:2] == pytest.approx(spawn[:2])
-        assert res.rms_da == 0.0
-    finally:
-        ctrl.close()
-        backend.close()
+    detected = vision.detect(frame, yolo_detected=True, yolo_bbox=bbox)
+    assert 0 < detected.contour_area_px < 80  # Small positive contour admitted by YOLO.
+    observed, yaw, visible = vision.update_observation(detected)
+    assert visible and observed == pytest.approx(xy, abs=0.002)
+
+    occluded = vision.detect(frame, yolo_detected=False, yolo_bbox=bbox)
+    held, held_yaw, visible = vision.update_observation(occluded)
+    assert not visible and held_yaw == yaw
+    np.testing.assert_array_equal(held, observed)
+
+
+def test_ros_backend_retains_ordered_feedback_and_clears_yolo_bbox(monkeypatch) -> None:
+    backend = ROS2RobotBackend.__new__(ROS2RobotBackend)
+    backend._lock = threading.Lock()
+    backend._last_joint_time = None
+    backend._yolo_conf = 0.0
+    backend.comm_timeout_s = 0.5
+    clock = 10.0
+    monkeypatch.setattr("real_deploy.ros2_backend.time.monotonic", lambda: clock)
+    with pytest.raises(CommunicationTimeoutError, match="No joint state"):
+        backend.get_joint_positions()
+
+    positions = np.arange(len(JOINT_NAMES), dtype=float)
+    backend._on_joint_state(SimpleNamespace(name=JOINT_NAMES[::-1], position=positions[::-1]))
+    np.testing.assert_array_equal(backend.get_joint_positions(), positions)
+    clock += 1.0
+    with pytest.raises(CommunicationTimeoutError, match="stale"):
+        backend.get_joint_positions()
+
+    backend._on_yolo_detected(SimpleNamespace(data=True))
+    backend._on_yolo_bbox(SimpleNamespace(data=[12, 13, 24, 25]))
+    assert backend.get_yolo_detection() == (True, [12.0, 13.0, 24.0, 25.0], 0.0)
+    backend._on_yolo_detected(SimpleNamespace(data=False))
+    assert backend.get_yolo_detection() == (False, None, 0.0)
 
 
 def test_visualization_frames_and_video(env: PureRLPickPlace20HzEnv, tmp_path: Path) -> None:
@@ -394,6 +422,13 @@ def test_visualize_cli_refuses_official_seeds(monkeypatch) -> None:
     with pytest.raises(SystemExit) as exc:
         visualize_mod.main()
     assert exc.value.code == 2
+
+
+def test_visualize_cli_renders_a_dev_scene(monkeypatch, tmp_path) -> None:
+    image = tmp_path / "dev.png"
+    monkeypatch.setattr(sys, "argv", ["visualize", "--no-gui", "--seed", "100", "--save-png", str(image)])
+    visualize_mod.main()
+    assert cv2.imread(str(image)).shape == (480, 1920, 3)
 
 
 # =============================================================================

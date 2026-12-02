@@ -27,9 +27,11 @@ def _scripted_episode(outcome: str, actions: list[np.ndarray] | None = None):
         results = []
         done = False
         has_rested_inside = False
+        release_displacement_m = 0.0
+        grasp_depth_m = None
 
         def move(goal, steps=100, *, settle=False):
-            nonlocal done, has_rested_inside
+            nonlocal done, has_rested_inside, release_displacement_m, grasp_depth_m
             for _ in range(steps):
                 if done:
                     break
@@ -46,12 +48,18 @@ def _scripted_episode(outcome: str, actions: list[np.ndarray] | None = None):
                 cube_before = env._cube_pos()
                 _, reward, terminated, truncated, info = env.step(action)
                 terms = info["reward_terms"]
+                if info["reached_lift"] and grasp_depth_m is None:
+                    grasp_depth_m = np.linalg.norm(env._cube_pos() - env._moving_fingertip())
+                assert info["grasp_depth_m"] == pytest.approx(grasp_depth_m)
                 has_rested_inside |= info["resting_inside"]
                 if has_rested_inside:
                     travel = np.linalg.norm((env._cube_pos() - cube_before)[:2])
+                    release_displacement_m += travel
                     assert terms["release_displacement"] == pytest.approx(-DISTANCE_WEIGHT * travel / CUBE_HALF)
+                    assert info["release_displacement_m"] == pytest.approx(release_displacement_m)
                 else:
                     assert terms["release_displacement"] == 0.0
+                    assert info["release_displacement_m"] is None
                 if not (info["has_lifted"] and info["both_jaws"]):
                     assert terms["slip"] == 0.0
                 results.append((reward, info))
@@ -172,6 +180,7 @@ def test_latency_loopback_replays_successful_physics_trajectory(successful_traje
 
     class ReplayPolicy:
         def predict(self, observation, deterministic=True):
+            assert deterministic and observation.shape == backend.env.observation_space.shape
             return next(actions_remaining), None
 
     backend = PureRLLoopbackBackend(dr_config=DRConfig.latency())
@@ -183,6 +192,7 @@ def test_latency_loopback_replays_successful_physics_trajectory(successful_traje
         assert result.n_steps == len(steps)
         assert result.hold_steps == HOLD_STEPS_REQUIRED
         assert result.elapsed_time_s == pytest.approx(result.n_steps * DT)
+        assert result.init_contour_area_px > 0.0
         assert not result.sim_metrics["abnormal_collision"]
         assert result.sim_metrics["vision_latency_s"] > 0
     finally:

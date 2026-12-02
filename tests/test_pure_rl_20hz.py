@@ -23,10 +23,19 @@ from pure_rl.env import (
     load_config,
 )
 from pure_rl.evaluate import DEV_SEEDS, evaluate_policy_on_seeds, load_policy_cpu
+from pure_rl.inspect_environment import main as inspect_environment
 from pure_rl.observation import ACTOR_FRAME_DIM, ACTOR_OBS_SIZE, HISTORY_SNAP_DIM, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION
 from pure_rl.timing import DT, MAX_STEPS
 
 ENV_VERSION = "pure_rl_6dof_20hz_v3"
+
+
+def test_environment_inspection_reports_current_contract(capsys) -> None:
+    inspect_environment()
+    report = capsys.readouterr().out
+    assert ENV_VERSION in report
+    assert "episode horizon: 600" in report
+    assert "Gymnasium API OK" in report
 
 
 def test_check_env_and_1d_obs_space() -> None:
