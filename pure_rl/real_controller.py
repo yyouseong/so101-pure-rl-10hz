@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""10 Hz pure-RL real-robot controller + offline EGL loopback backend (design doc §6, Gate 4).
+"""10 Hz pure-RL real-robot controller + offline EGL loopback backend (docs/archive/pure_rl_10hz_design.md §6, Gate 4).
 
 Inference is the Week 11 standard pair only::
 
@@ -506,7 +506,7 @@ class PureRLEpisodeResult:
 
     @property
     def rms_da(self) -> float:
-        """Per-dimension RMS(Δa) (design doc §7.2)."""
+        """Per-dimension RMS(Δa) (docs/archive/pure_rl_10hz_design.md §7.2)."""
         a = np.asarray(self.actions, dtype=np.float64).reshape(-1, ACTION_DIM)
         if a.shape[0] < 2:
             return 0.0

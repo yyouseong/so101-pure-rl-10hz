@@ -1,4 +1,4 @@
-"""Single 1D 66D real-sensor-only observation builder (design doc §3.3).
+"""Single 1D 66D real-sensor-only observation builder (docs/archive/pure_rl_10hz_design.md §3.3).
 
 Mirrors Week 11's ``ObservationBuilder`` pattern so standard SB3 ``SAC("MlpPolicy", ...)``
 connects directly without Dict observations or custom feature extractors.
@@ -26,39 +26,27 @@ TEACHER_ENV_VERSION = "pure_rl_6dof_10hz_obs91_teacher_v1"
 PRIVILEGED_EXTRA_DIM = 25
 PRIVILEGED_OBS_SIZE = OBSERVATION_SIZE + PRIVILEGED_EXTRA_DIM  # 91
 
-# Vision-Honest 76D TEACHER = 66D actor obs + 10D contact/phase/height state. Deliberately carries
-# NO ground-truth cube xy, NO ground-truth cube yaw and NO target margin, so the teacher cannot
-# "see through" the vision latch / DR bias -> its behaviour is imitable by the 66D student.
-HONEST_EXTRA_DIM = 10
-HONEST_OBS_SIZE = OBSERVATION_SIZE + HONEST_EXTRA_DIM  # 76
-assert HONEST_OBS_SIZE == 76
-HONEST_TEACHER_ENV_VERSION = "pure_rl_6dof_10hz_obs76_honest_v1"
-
-OBS_MODES = ("actor_66d", "privileged", "privileged_honest")
-TEACHER_ENV_VERSIONS = (TEACHER_ENV_VERSION, HONEST_TEACHER_ENV_VERSION)
+OBS_MODES = ("actor_66d", "privileged")
 
 _OBS_MODE_TO_VERSION: dict[str, str] = {
     "actor_66d": ACTOR_ENV_VERSION,
     "privileged": TEACHER_ENV_VERSION,
-    "privileged_honest": HONEST_TEACHER_ENV_VERSION,
 }
 _OBS_MODE_TO_SIZE: dict[str, int] = {
     "actor_66d": OBSERVATION_SIZE,
     "privileged": PRIVILEGED_OBS_SIZE,
-    "privileged_honest": HONEST_OBS_SIZE,
 }
 
 
 def expected_version_for_obs_mode(obs_mode: str) -> str:
-    """``actor_66d -> ENV_VERSION``, ``privileged -> TEACHER_ENV_VERSION``,
-    ``privileged_honest -> HONEST_TEACHER_ENV_VERSION``."""
+    """``actor_66d -> ACTOR_ENV_VERSION``, ``privileged -> TEACHER_ENV_VERSION``."""
     if obs_mode not in _OBS_MODE_TO_VERSION:
         raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
     return _OBS_MODE_TO_VERSION[obs_mode]
 
 
 def obs_size_for_obs_mode(obs_mode: str) -> int:
-    """Flat observation size per ``obs_mode`` (66 / 91 / 76)."""
+    """Flat observation size per ``obs_mode`` (66 / 91)."""
     if obs_mode not in _OBS_MODE_TO_SIZE:
         raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
     return _OBS_MODE_TO_SIZE[obs_mode]
@@ -221,51 +209,6 @@ def build_privileged_extra_25d(
         ],
     ])
     assert extra.shape == (PRIVILEGED_EXTRA_DIM,)
-    extra = np.nan_to_num(extra, nan=0.0, posinf=1.0, neginf=-1.0)
-    return np.clip(extra, -1.0, 1.0).astype(np.float32)
-
-
-def build_honest_extra_10d(
-    *,
-    contact_fixed_jaw: bool,
-    contact_moving_jaw: bool,
-    contact_cube_floor: bool,
-    contact_robot_floor: bool,
-    h_bottom: float,
-    cube_vel: np.ndarray,
-    has_lifted: bool,
-    resting_inside: bool,
-    fully_released: bool,
-    hold_steps: int,
-) -> np.ndarray:
-    """Vision-Honest 10D extra state for the 76D TEACHER (indices 66:76 of the teacher obs).
-
-    Contains ZERO ground-truth cube xy, ZERO ground-truth cube yaw and ZERO target margin:
-    only contact flags, cube height / vertical velocity and judge phase flags.
-    Every element is clipped to ``[-1, 1]``; output shape ``(10,)``, ``float32``.
-    """
-    vel = np.asarray(cube_vel, dtype=np.float64).reshape(-1)
-    vz = float(vel[2]) if vel.size >= 3 else 0.0
-
-    def _flag(x: bool) -> float:
-        return 2.0 * float(bool(x)) - 1.0
-
-    extra = np.array(
-        [
-            _flag(contact_fixed_jaw),                                   # 0  (66)
-            _flag(contact_moving_jaw),                                  # 1  (67)
-            _flag(contact_cube_floor),                                  # 2  (68)
-            _flag(contact_robot_floor),                                 # 3  (69)
-            float(lin_norm(float(h_bottom), 0.0, 0.10)),                # 4  (70)
-            float(np.clip(vz / 0.50, -1.0, 1.0)),                       # 5  (71) vertical Z only
-            _flag(has_lifted),                                          # 6  (72)
-            _flag(resting_inside),                                      # 7  (73)
-            _flag(fully_released),                                      # 8  (74)
-            2.0 * float(np.clip(float(hold_steps) / 21.0, 0.0, 1.0)) - 1.0,  # 9 (75)
-        ],
-        dtype=np.float64,
-    )
-    assert extra.shape == (HONEST_EXTRA_DIM,)
     extra = np.nan_to_num(extra, nan=0.0, posinf=1.0, neginf=-1.0)
     return np.clip(extra, -1.0, 1.0).astype(np.float32)
 

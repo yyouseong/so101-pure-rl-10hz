@@ -37,17 +37,10 @@ task:
     release_dist_m: 0.035
     retreat_dxy_m: 0.090
     hold_steps_required: 21
-    # Training-only horizons per reset stage (eval_mode ALWAYS uses max_steps = 300 / 30.0 s;
+    # Training-only horizons (eval_mode ALWAYS uses max_steps = 300 / 30.0 s;
     # t_norm in the 66D observation is always normalized by time_limit_s = 30.0 s).
-    train_stage_max_steps:
-      ready: 150
-      ready_phase_c: 180        # ready horizon in Phase C / empty_grip_prob > 0 (recovery budget)
-      pre_grasp: 90
-      grasp_pocket: 90          # Phase 2C bridge: open jaws around the floor cube
-      grasp_closed: 90          # Phase 2C bridge: jaws closed on the floor cube (not lifted)
-      grasped_lifted: 90
-      above_target: 70
-      soft_drop_release: 50
+    train_max_steps: 150
+    train_max_steps_phase_c: 180  # horizon in Phase C / empty_grip_prob > 0 (recovery budget)
 
 reward:
   # Progress term: prog_scale * (prog_gamma * Phi' - Phi). prog_gamma = 1.0 -> exact telescoping
@@ -75,63 +68,27 @@ reward:
   out_of_ws_penalty: -3.0
 
 curriculum:
-  enabled: true
-  # gated: performance-gated 7-level chained reverse curriculum (Phase 2C, default)
-  # progress: legacy time-based schedule via env.set_curriculum_state(progress)
-  mode: gated
+  # Performance-gated DR curriculum; every episode starts from the empty-gripper ready pose.
+  # Level numbers L4..L6 are kept from the former 7-level reverse curriculum (L0..L3 removed).
   gated:
     window: 40                  # rolling per-reset-stage episodes
     min_episodes: 20            # per gating stage, collected in the current level/sub-step
     min_steps_per_level: 10000  # env steps spent in the current level before advancing
-    levels:                     # L0..L4 (phase_a, DR 0); unspecified stages -> 0.0
-      - name: ReleaseDrop       # L0
-        phase: phase_a
-        stage_probs: {soft_drop_release: 0.30, above_target: 0.40, grasped_lifted: 0.20, grasp_closed: 0.10}
-        advance_any:            # OR over clauses; each clause is AND over its thresholds
-          - success: {soft_drop_release: 0.85, above_target: 0.65}
-      - name: CarryLift         # L1
-        phase: phase_a
-        stage_probs: {soft_drop_release: 0.05, above_target: 0.20, grasped_lifted: 0.35, grasp_closed: 0.30, grasp_pocket: 0.10}
-        advance_any:
-          - success: {grasped_lifted: 0.70, grasp_closed: 0.65}
-      - name: GraspPocket       # L2
-        phase: phase_a
-        stage_probs: {soft_drop_release: 0.05, above_target: 0.10, grasped_lifted: 0.20, grasp_closed: 0.20, grasp_pocket: 0.35, pre_grasp: 0.10}
-        advance_any:
-          - success: {grasp_pocket: 0.65}
-          - success: {grasp_pocket: 0.55}
-            lift: {grasp_pocket: 0.75}
-      - name: PreGrasp          # L3
-        phase: phase_a
-        stage_probs: {soft_drop_release: 0.05, above_target: 0.05, grasped_lifted: 0.15, grasp_closed: 0.10, grasp_pocket: 0.15, pre_grasp: 0.35, ready: 0.15}
-        advance_any:
-          - success: {pre_grasp: 0.65}
-          - success: {pre_grasp: 0.55}
-            lift: {pre_grasp: 0.75}
+    levels:                     # exactly one static level (L4, phase_a, DR 0)
       - name: ReadyClean        # L4
         phase: phase_a
-        stage_probs: {soft_drop_release: 0.03, above_target: 0.04, grasped_lifted: 0.08, grasp_closed: 0.05, grasp_pocket: 0.05, pre_grasp: 0.15, ready: 0.60}
-        advance_any:
+        stage_probs: {ready: 1.0}
+        advance_any:            # OR over clauses; each clause is AND over its thresholds
           - success: {ready: 0.75}
     phase_b:                    # Level 5 (PhaseB_DR): DR ramp nominal -> Phase B Train DR
       name: PhaseB_DR
       dr_scales: [0.25, 0.50, 0.75, 1.00]
-      ready_probs: [0.75, 0.85, 0.92, 1.00]   # rest split proportionally to ReadyClean's non-ready probs
+      ready_probs: [1.00, 1.00, 1.00, 1.00]   # ready is the only reset stage
       ready_success: 0.70
       min_substep_steps: 25000
       max_substep_steps: 60000  # time-out advance so the DR ramp never hangs
-    phase_c:                    # Level 6 (PhaseC_ExtDR): ready 1.0 + Phase C extended DR
+    phase_c:                    # Level 6 (PhaseC_ExtDR): Phase C extended DR
       name: PhaseC_ExtDR
-  # ---- legacy time-based schedule (mode: progress) ----
-  update_interval_steps: 1000
-  phase_a_end: 0.25
-  phase_b_end: 0.60
-  phase_a_probs:
-    ready: 0.30
-    pre_grasp: 0.20
-    grasped_lifted: 0.20
-    above_target: 0.15
-    soft_drop_release: 0.15
   phase_c_zero_bias_deg: 0.75
   phase_c_empty_grip_prob: 0.15
   phase_c_rigid_q5_aug_prob: 0.50
@@ -151,7 +108,7 @@ training:
   tau: 0.005
   ent_coef: auto_0.2
   target_entropy: -3.0
-  min_ent_coef: 0.02          # entropy floor for curriculum Levels 0..5
+  min_ent_coef: 0.02          # entropy floor for curriculum Levels 4..5
   min_ent_coef_final: 0.005   # floor annealed linearly 0.02 -> 0.005 during Level 6 (Phase C)
   train_freq: 1
   gradient_steps: 24          # UTD = gradient_steps / n_envs = 0.5 (batch 1024 -> 2x samples/update)

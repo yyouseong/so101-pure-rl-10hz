@@ -1,4 +1,4 @@
-"""Acceptance gates 0..5 (design doc §7.2) with explicit PASS / FAIL judgement.
+"""Acceptance gates 0..5 (docs/archive/pure_rl_10hz_design.md §7.2) with explicit PASS / FAIL judgement.
 
 Every gate returns a ``GateResult`` holding the measured values next to their thresholds so the
 report shows *why* a gate passed or failed. ``passed=None`` marks a criterion that could not be

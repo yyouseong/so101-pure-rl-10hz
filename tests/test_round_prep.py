@@ -1,6 +1,6 @@
 """Round-prep features: eval provenance / failure buckets (logging only), DAgger lift-window weights +
-smoothness loss + collision-weighted selection, and SAC fine-tune guards (anchor floor, critic-plateau
-unfreeze, rollback). None of them may change a success / gate decision or the saved plain SAC .zip."""
+smoothness loss + collision-weighted selection. None of them may change a success / gate decision or
+the saved plain SAC .zip."""
 
 from __future__ import annotations
 
@@ -11,13 +11,12 @@ import numpy as np
 import pytest
 import torch
 from stable_baselines3 import SAC
-from stable_baselines3.common.logger import Logger
 
 from pure_rl.distill import DAggerDataset, dagger_selection_score, train_student_actor
 from pure_rl.env import PureRLPickPlace10HzEnv
 from pure_rl.evaluate import FAILURE_CATEGORIES, classify_failure, write_evaluation
 from pure_rl.observation import PRIVILEGED_OBS_SIZE
-from pure_rl.train import ActorAnchorCallback, ActorFreezeCallback, _compute_validation_score
+from pure_rl.train import _compute_validation_score
 
 
 def _row(**kw):
@@ -137,104 +136,6 @@ def test_dagger_selection_score_collision_weight() -> None:
     assert dagger_selection_score(c, s) == _compute_validation_score(c, s)  # legacy default
     hi = dagger_selection_score(c, s, 6.0)
     assert hi[0] == pytest.approx(1.7 - 0.6) and hi[1:] == _compute_validation_score(c, s)[1:]
-
-
-def _tiny_sac(env: PureRLPickPlace10HzEnv) -> SAC:
-    model = SAC("MlpPolicy", env, learning_starts=8, batch_size=8, buffer_size=400, gradient_steps=1,
-                policy_kwargs={"net_arch": [32, 32]}, device="cpu", seed=20124, verbose=0)
-    model.set_logger(Logger(folder=None, output_formats=[]))
-    return model
-
-
-def test_anchor_floor_keeps_lambda() -> None:
-    env = PureRLPickPlace10HzEnv(eval_mode=True)
-    try:
-        model = _tiny_sac(env)
-        cb = ActorAnchorCallback(100, lambda_floor=0.4)
-        cb.init_callback(model)
-        model.num_timesteps = 0
-        cb.on_training_start({}, {})
-        model.num_timesteps = 0
-        cb.on_step()
-        model.num_timesteps = 10_000  # far beyond anchor_steps
-        cb.on_step()
-        assert cb._last_lambda == pytest.approx(0.4)
-        with pytest.raises(ValueError):
-            ActorAnchorCallback(100, lambda_floor=1.5)
-    finally:
-        env.close()
-
-
-def test_actor_freeze_critic_plateau_unfreeze() -> None:
-    env = PureRLPickPlace10HzEnv(eval_mode=True)
-    try:
-        model = _tiny_sac(env)
-        model.learn(total_timesteps=40)  # fills the replay buffer (>= probe_size rows)
-        # Legacy default: unchanged fixed window.
-        assert not ActorFreezeCallback(10).plateau_enabled
-        cb = ActorFreezeCallback(10, max_freeze_steps=1000, plateau_tol=0.05, plateau_interval=5, probe_size=16)
-        assert cb.plateau_enabled
-        cb.init_callback(model)
-        model.num_timesteps = 0
-        cb.on_training_start({}, {})
-        # Critic never changes here -> the probe is perfectly stable; unfreeze only after the minimum.
-        for t in range(0, 10, 5):
-            model.num_timesteps = t
-            cb.on_step()
-            assert cb.frozen
-        for t in range(10, 60, 5):
-            model.num_timesteps = t
-            cb.on_step()
-            if not cb.frozen:
-                break
-        assert not cb.frozen and cb.unfreeze_reason == "critic_plateau" and cb.unfrozen_at >= 10
-        # Max cap wins when the probe never settles.
-        cb2 = ActorFreezeCallback(10, max_freeze_steps=30, plateau_tol=1e-12, plateau_interval=1, probe_size=16)
-        cb2.init_callback(model)
-        model.num_timesteps = 0
-        cb2.on_training_start({}, {})
-        for t in range(0, 31):
-            model.num_timesteps = t
-            with torch.no_grad():  # shift every critic head's output bias: the probe keeps moving
-                for q_net in model.policy.critic.q_networks:
-                    q_net[-1].bias.add_(0.5)
-            cb2.on_step()
-        assert not cb2.frozen and cb2.unfreeze_reason == "max_freeze" and cb2.unfrozen_at == 30
-    finally:
-        env.close()
-
-
-def test_qbc_actor_callback_moves_only_actor_after_start(tmp_path: Path) -> None:
-    from pure_rl.train import QBCActorCallback
-
-    env = PureRLPickPlace10HzEnv(eval_mode=True)
-    try:
-        model = _tiny_sac(env)
-        model.learn(total_timesteps=40)  # replay buffer >= batch
-        actor0 = [p.detach().clone() for p in model.policy.actor.parameters()]
-        critic0 = [p.detach().clone() for p in model.policy.critic.parameters()]
-        cb = QBCActorCallback(alpha=0.1, updates=3, lr=1e-3, batch_size=16, start_after=20)
-        cb.init_callback(model)
-        model.num_timesteps = 100
-        cb.on_training_start({}, {})
-        model.num_timesteps = 110  # before start_after: no update
-        cb.on_step()
-        assert cb.total_updates == 0
-        assert all(torch.equal(a, b) for a, b in zip(actor0, model.policy.actor.parameters()))
-        model.num_timesteps = 120
-        cb.on_step()
-        assert cb.started_at == 120 and cb.total_updates == 3
-        assert any(not torch.equal(a, b) for a, b in zip(actor0, model.policy.actor.parameters()))
-        assert all(torch.equal(a, b) for a, b in zip(critic0, model.policy.critic.parameters()))
-        assert all(p.grad is None for p in model.policy.actor.parameters())
-        assert all(p.requires_grad for p in model.policy.critic.parameters())
-        # Still a plain SB3 SAC .zip.
-        model.save(str(tmp_path / "m"))
-        SAC.load(str(tmp_path / "m.zip"), device="cpu")
-        with pytest.raises(ValueError):
-            QBCActorCallback(alpha=0.0)
-    finally:
-        env.close()
 
 
 def test_reward_v22_stage_shape():

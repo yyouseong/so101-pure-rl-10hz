@@ -1,4 +1,4 @@
-"""Top / Front / 3/4 camera overlay renderer for the 10 Hz Pick-and-Place env (design doc §7.1).
+"""Top / Front / 3/4 camera overlay renderer for the 10 Hz Pick-and-Place env (docs/archive/pure_rl_10hz_design.md §7.1).
 
 * ``top_view_bgr``    : top camera + spawn region, 50x50 mm target, GT cube box, latched (observed)
                         cube, TCP marker and HUD lines.

@@ -12,9 +12,9 @@ so101-pure-rl-10hz/
 ├── models_pick_place/          # Advanced Pick-and-Place MuJoCo 모델 (무수정)
 ├── week11_sac/                 # Week 11 기본 SAC 패키지 (기준선)
 └── docs/
-    ├── pure_rl_10hz_design.md  # Week 11 기준 100% 순수 연속 RL 설계서
-    ├── project_plan.md         # 텀프로젝트 계획서
+    ├── redesign_plan.md        # 현재 재설계 계획
     ├── TERM_PROJECT.pdf        # 텀프로젝트 규정
+    ├── archive/                # 이전 설계서·계획서 (pure_rl_10hz_design.md, project_plan.md 등)
     └── week11/                 # Week 11 수업·실습 문서 (lecture.md, practice.md)
 ```
 
@@ -27,4 +27,4 @@ python3 -m week11_sac.train --run-name smoke --steps 5200 --device cpu --threads
 python3 -m week11_sac.evaluate --run smoke --episodes-per-scenario 2
 ```
 
-상세 설계 및 향후 `pure_rl/` 구현·학습 절차는 [docs/pure_rl_10hz_design.md](docs/pure_rl_10hz_design.md)를 참고하세요.
+이전 `pure_rl/` 설계서는 [docs/archive/pure_rl_10hz_design.md](docs/archive/pure_rl_10hz_design.md), 현재 계획은 [docs/redesign_plan.md](docs/redesign_plan.md)를 참고하세요.

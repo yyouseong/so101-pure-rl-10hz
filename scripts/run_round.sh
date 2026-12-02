@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
 # One improvement round, phase by phase (each phase launches its runs in parallel and waits).
 #
+#   scripts/run_round.sh teacher R               # 91D privileged ready-start teachers (L4 -> L6), 2 seeds
 #   scripts/run_round.sh phase0                  # re-evaluate the current best students (Gate 0-4)
 #   scripts/run_round.sh phase1 R                # DAgger: 4 variants x 2 seeds (CPU-bound, 8 parallel)
 #   scripts/run_round.sh gates  RUN [RUN ...]    # Gate 0-4 of policy_best.zip of the given runs (2 parallel)
-#   scripts/run_round.sh phase2 R STUDENT_RUN    # QBC fine-tune: 2 alphas x 2 seeds (GPU-bound, 4 parallel)
-#   scripts/run_round.sh phase3 R                # teacher variants (only when Phase 1/2 stall)
 #
-# Budget (shared server: AMD EPYC 9554 128T, 1x RTX A6000): SAC is GPU-bound (3 runs -> ~82% GPU),
-# DAgger is CPU-bound (4 runs -> load ~29, GPU ~8%). Every run name is prefixed with the round (rN_).
+# Flow: teacher -> phase1 (DAgger students from $TEACHER) -> gates. Override the teacher with
+# TEACHER=outputs/<run>/policy_best.zip. Every run name is prefixed with the round (rN_).
 # Evaluation uses DEV seeds 100..129 only; sealed Seed 0..9 are never touched here.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 PY="${PY:-/home/yys_server/emb/so101-pick-place-rl/.venv/bin/python}"
-CFG="pure_rl/config_polish.yaml"
-TEACHER="outputs/planb_teacher_91d_polish/policy_final.zip"
+CFG="pure_rl/config.yaml"
+TEACHER="${TEACHER:-outputs/planb_teacher_91d_polish/policy_final.zip}"
 OUT="outputs"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
@@ -28,21 +27,19 @@ launch() {  # launch NAME CMD... -> background, log to outputs/NAME.log
   "$@" > "$OUT/$name.log" 2>&1 &
 }
 
+teacher() {  # teacher NAME SEED EXTRA...
+  local name="$1" seed="$2"; shift 2
+  launch "$name" "$PY" -m pure_rl.train --config "$CFG" --run-name "$name" --obs-mode privileged \
+    --steps 1000000 --n-envs 48 --eval-workers 15 --no-early-stop --seed "$seed" "$@"
+}
+
 dagger() {  # dagger NAME SEED EXTRA...
   local name="$1" seed="$2"; shift 2
   launch "$name" "$PY" -m pure_rl.distill --teacher "$TEACHER" --config "$CFG" --run-name "$name" \
     --iterations 12 --episodes-per-iter 200 --epochs-per-iter 40 --batch-size 512 --lr 3e-4 \
     --beta-start 0.9 --beta-end 0.2 --keep-failed-steps 100 --dr-mode polish_mix \
     --n-envs 24 --eval-workers 8 --net-arch 512,512 --max-steps 200 --max-dataset 600000 \
-    --critic-epochs 0 --collision-weight 4 --seed "$seed" "$@"
-}
-
-qbc() {  # qbc NAME SEED STUDENT_ZIP ALPHA
-  local name="$1" seed="$2" student="$3" alpha="$4"
-  launch "$name" "$PY" -m pure_rl.train --config "$CFG" --run-name "$name" --resume "$student" \
-    --steps 150000 --n-envs 28 --eval-workers 8 --start-level 6 --warmup-policy-steps 20000 \
-    --qbc-alpha "$alpha" --qbc-start 30000 --qbc-updates 8 --qbc-lr 3e-5 \
-    --rollback-drop 0.10 --max-rollbacks 3 --no-early-stop --seed "$seed"
+    --collision-weight 4 --seed "$seed" "$@"
 }
 
 gates() {  # gates RUN... (2 at a time; EGL loopback inside a process is sequential)
@@ -63,11 +60,22 @@ gates() {  # gates RUN... (2 at a time; EGL loopback inside a process is sequent
 
 phase="${1:-}"; shift || true
 case "$phase" in
+  teacher)
+    R="$1"
+    # train.py rewrites outputs/latest_run.txt at the end of every run: restore it afterwards.
+    saved="$(cat "$OUT/latest_run.txt" 2>/dev/null || true)"
+    for seed in 42 43; do
+      teacher "r${R}_teacher_91d_s${seed}" "$seed"
+    done
+    wait
+    [[ -n "$saved" ]] && printf '%s' "$saved" > "$OUT/latest_run.txt"
+    ;;
   phase0)
     gates student_66d_dagger_v2 student_66d_512_dagger_v1
     ;;
   phase1)
     R="$1"
+    [[ -f "$TEACHER" ]] || { echo "missing teacher $TEACHER" >&2; exit 2; }
     for seed in 42 43; do
       dagger "r${R}_dag_A_s${seed}" "$seed"
       dagger "r${R}_dag_B_s${seed}" "$seed" --lift-weight 3
@@ -76,33 +84,11 @@ case "$phase" in
     done
     wait
     ;;
-  phase2)
-    R="$1"; STU="$OUT/$2/policy_best.zip"
-    [[ -f "$STU" ]] || { echo "missing $STU" >&2; exit 2; }
-    # train.py rewrites outputs/latest_run.txt at the end of every run: restore it afterwards.
-    saved="$(cat "$OUT/latest_run.txt" 2>/dev/null || true)"
-    for seed in 1 2; do
-      qbc "r${R}_qbc_a005_s${seed}" "$seed" "$STU" 0.05
-      qbc "r${R}_qbc_a010_s${seed}" "$seed" "$STU" 0.10
-    done
-    wait
-    [[ -n "$saved" ]] && printf '%s' "$saved" > "$OUT/latest_run.txt"
-    ;;
-  phase3)
-    R="$1"
-    saved="$(cat "$OUT/latest_run.txt" 2>/dev/null || true)"
-    # Teacher variants from the PlanB teacher (91D): lift-height margin is a reward-side change and
-    # needs its own config; the honest-XY curriculum needs a masking-probability schedule. Both are
-    # prepared only when Phase 1/2 stall two rounds in a row (see the round plan).
-    echo "phase3 needs the teacher-side changes first (not implemented yet)" >&2
-    [[ -n "$saved" ]] && printf '%s' "$saved" > "$OUT/latest_run.txt"
-    exit 3
-    ;;
   gates)
     gates "$@"
     ;;
   *)
-    sed -n '2,13p' "$0"; exit 1
+    sed -n '2,11p' "$0"; exit 1
     ;;
 esac
 log "done: $phase"

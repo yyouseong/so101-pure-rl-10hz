@@ -1,7 +1,7 @@
 # 라운드 기반 개선 계획서 (DAgger, 학생 RL 미세조정, 빈 그리퍼 교사, 손목 관측)
 
 > **목적**은 66D 학생 정책의 Gate 2~4 실패 원인을 단계별로 줄이는 것이다. 기존 DAgger·QBC 라운드를 유지하면서 **중간 시작 상태를 없앤 교사**와 **손목 관측을 추가한 학생**을 개발 시드에서 각각 비교한다.
-> 실행 스크립트: [`scripts/run_round.sh`](../scripts/run_round.sh) · 상위 계획: [swarm_optimization_plan.md](swarm_optimization_plan.md)
+> 실행 스크립트: [`scripts/run_round.sh`](../../scripts/run_round.sh) · 상위 계획: [swarm_optimization_plan.md](swarm_optimization_plan.md)
 
 ---
 

@@ -74,8 +74,8 @@ def resolve_policy_path(
 def expected_version_for_env(environment: Any) -> str:
     """``environment_version`` a policy must carry to run on ``environment`` (per its ``obs_mode``).
 
-    ``actor_66d`` -> the env's (config-driven) deploy version; ``privileged`` / ``privileged_honest``
-    -> the fixed teacher versions from ``expected_version_for_obs_mode`` (cross-checked against the env).
+    ``actor_66d`` -> the env's (config-driven) deploy version; ``privileged`` -> the fixed teacher
+    version from ``expected_version_for_obs_mode`` (cross-checked against the env).
     """
     obs_mode = str(getattr(environment, "obs_mode", "actor_66d"))
     env_ver = getattr(environment, "environment_version", None)
@@ -95,8 +95,7 @@ def load_policy_cpu(
     """Load a standard SB3 SAC policy on CPU and verify ``environment_version``.
 
     ``expected_version`` defaults to ``expected_version_for_env(environment)``. A 91D teacher
-    (``pure_rl_6dof_10hz_obs91_teacher_v1``) or a 76D Vision-Honest teacher
-    (``pure_rl_6dof_10hz_obs76_honest_v1``) is therefore always rejected as a 66D deploy policy.
+    (``pure_rl_6dof_10hz_obs91_teacher_v1``) is therefore always rejected as a 66D deploy policy.
     """
     from stable_baselines3 import SAC
 
@@ -306,7 +305,6 @@ def _eval_worker_init(
     eval_mode: bool,
     allow_official_seeds: bool,
     obs_mode: str,
-    honest_privileged_xy: bool = False,
 ) -> None:
     """Worker initializer: 1 BLAS/torch thread + ONE env per worker process."""
     _limit_worker_threads()
@@ -316,7 +314,6 @@ def _eval_worker_init(
         eval_mode=bool(eval_mode),
         allow_official_seeds=bool(allow_official_seeds),
         obs_mode=str(obs_mode),
-        honest_privileged_xy=bool(honest_privileged_xy),
     )
     _WORKER_STATE["model_key"] = None
     _WORKER_STATE["model"] = None
@@ -377,18 +374,14 @@ class EvalWorkerPool:
         eval_mode: bool = True,
         allow_official_seeds: bool = False,
         obs_mode: str = "actor_66d",
-        honest_privileged_xy: bool = False,
     ) -> None:
         if obs_mode not in OBS_MODES:
             raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
-        if bool(honest_privileged_xy) and obs_mode != "privileged":
-            raise ValueError("honest_privileged_xy=True requires obs_mode='privileged'")
         self.n_workers = max(1, int(n_workers))
         self.config_path = None if config_path is None else str(Path(config_path).resolve())
         self.eval_mode = bool(eval_mode)
         self.allow_official_seeds = bool(allow_official_seeds)
         self.obs_mode = str(obs_mode)
-        self.honest_privileged_xy = bool(honest_privileged_xy)
         self._executor: Optional[ProcessPoolExecutor] = None
 
     def _ensure_executor(self) -> ProcessPoolExecutor:
@@ -397,13 +390,7 @@ class EvalWorkerPool:
                 max_workers=self.n_workers,
                 mp_context=mp.get_context("spawn"),
                 initializer=_eval_worker_init,
-                initargs=(
-                    self.config_path,
-                    self.eval_mode,
-                    self.allow_official_seeds,
-                    self.obs_mode,
-                    self.honest_privileged_xy,
-                ),
+                initargs=(self.config_path, self.eval_mode, self.allow_official_seeds, self.obs_mode),
             )
         return self._executor
 
@@ -442,13 +429,8 @@ def evaluate_policy_on_seeds(
     policy_path: Optional[Path | str] = None,
     eval_pool: Optional[EvalWorkerPool] = None,
     obs_mode: str = "actor_66d",
-    honest_privileged_xy: bool = False,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Run deterministic episodes on ``seeds`` (100% ``ready`` start) and return ``(summary, rows)``.
-
-    ``honest_privileged_xy``: the Vision-Honest 91D masking of the environment. Worker envs always
-    follow ``environment.honest_privileged_xy``; passing ``True`` for a non-masked environment (or a
-    ``eval_pool`` whose masking differs from the environment's) raises ``ValueError``.
 
     ``step_callback(trial_index, seed, action_or_None, info)`` is called after reset (action None)
     and after every step (used by the MP4 recorder); ``episode_callback(row)`` after each episode.
@@ -459,9 +441,6 @@ def evaluate_policy_on_seeds(
     is used whenever callbacks are given, ``model`` is a plain Python callable, an in-memory model
     has no ``policy_path``, there is at most one seed, or no pool / ``eval_workers <= 1``.
     """
-    env_honest_xy = bool(getattr(environment, "honest_privileged_xy", False))
-    if bool(honest_privileged_xy) and not env_honest_xy:
-        raise ValueError("honest_privileged_xy=True but environment.honest_privileged_xy is False")
     environment.set_dr_config(dr_config)
     seeds = [int(s) for s in seeds]
     is_custom_callable = model is not None and callable(model) and not hasattr(model, "predict")
@@ -506,15 +485,9 @@ def evaluate_policy_on_seeds(
             eval_mode=True,
             allow_official_seeds=bool(getattr(environment, "allow_official_seeds", False)),
             obs_mode=env_obs_mode,
-            honest_privileged_xy=env_honest_xy,
         )
     elif pool.obs_mode != env_obs_mode:
         raise ValueError(f"eval_pool.obs_mode={pool.obs_mode!r} != environment.obs_mode={env_obs_mode!r}")
-    elif bool(getattr(pool, "honest_privileged_xy", False)) != env_honest_xy:
-        raise ValueError(
-            f"eval_pool.honest_privileged_xy={bool(getattr(pool, 'honest_privileged_xy', False))} != "
-            f"environment.honest_privileged_xy={env_honest_xy}"
-        )
 
     path_str = None if model is None else str(Path(policy_path).resolve())  # type: ignore[arg-type]
     dr_dict = DRConfig.from_any(dr_config).to_dict()
@@ -666,21 +639,11 @@ def main() -> int:
         "--obs-mode",
         choices=OBS_MODES,
         default="actor_66d",
-        help="actor_66d (deployable), privileged (91D teacher) or privileged_honest (76D Vision-Honest "
-        "teacher); teachers: DEV-seed standalone eval only",
-    )
-    parser.add_argument(
-        "--honest-privileged-xy",
-        action="store_true",
-        default=False,
-        help="With --obs-mode privileged: Vision-Honest 91D masking (cube XY / XY vel / yaw / margin from "
-        "the vision latch or the jaw pocket, never ground truth); same obs91 teacher version",
+        help="actor_66d (deployable) or privileged (91D teacher; DEV-seed standalone eval only)",
     )
     args = parser.parse_args()
 
-    if args.honest_privileged_xy and args.obs_mode != "privileged":
-        parser.error("--honest-privileged-xy requires --obs-mode privileged")
-    # Teacher isolation: ANY teacher obs_mode (91D privileged / 76D privileged_honest) never touches
+    # Teacher isolation: the teacher obs_mode (91D privileged) never touches
     # Gate 0..5 or the sealed seeds. Checked before any env / model is created.
     if args.obs_mode != "actor_66d" and (args.official_seeds or args.gates is not None):
         parser.error(
@@ -719,8 +682,6 @@ def main() -> int:
     env_kwargs: Dict[str, Any] = {"eval_mode": True, "allow_official_seeds": bool(args.official_seeds)}
     if args.obs_mode != "actor_66d":
         env_kwargs["obs_mode"] = args.obs_mode
-    if args.honest_privileged_xy:
-        env_kwargs["honest_privileged_xy"] = True
     environment = PureRLPickPlace10HzEnv(**env_kwargs)
     recorder: Optional[SubmissionRecorder] = None
     pool: Optional[EvalWorkerPool] = None
@@ -750,7 +711,6 @@ def main() -> int:
                 eval_mode=True,
                 allow_official_seeds=bool(args.official_seeds),
                 obs_mode=args.obs_mode,
-                honest_privileged_xy=bool(args.honest_privileged_xy),
             )
             par_kwargs = {"eval_workers": eval_workers, "eval_pool": pool, "policy_path": policy_path}
         eval_fn: Callable[..., Any] = (
@@ -816,18 +776,13 @@ def main() -> int:
         print(
             f"Policy: {policy_path}"
             + (f" | obs_mode={args.obs_mode}" if args.obs_mode != "actor_66d" else "")
-            + (" | honest_privileged_xy=True" if args.honest_privileged_xy else "")
         )
         print_summary(summaries)
         G.print_gate_report(gate_results)
         if args.official_seeds:
             out_subdir = "evaluation_official"
-        elif args.obs_mode == "privileged" and args.honest_privileged_xy:
-            out_subdir = "evaluation_teacher_honest_xy"
         elif args.obs_mode == "privileged":
             out_subdir = "evaluation_teacher"
-        elif args.obs_mode == "privileged_honest":
-            out_subdir = "evaluation_teacher_honest"
         else:
             out_subdir = "evaluation_final"
         p_stat = policy_path.stat()
@@ -845,7 +800,6 @@ def main() -> int:
                 "gates": sorted(gate_set) if gate_set else None,
                 "seeds": [int(seeds[0]), int(seeds[-1])] if seeds else None,
                 "obs_mode": args.obs_mode,
-                "honest_privileged_xy": bool(args.honest_privileged_xy),
                 "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             },
         )

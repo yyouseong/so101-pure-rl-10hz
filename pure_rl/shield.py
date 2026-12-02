@@ -1,4 +1,4 @@
-"""Shared sim/real safety shield for the 10 Hz pure-RL controller (design doc §3.2, steps 1-6).
+"""Shared sim/real safety shield for the 10 Hz pure-RL controller (docs/archive/pure_rl_10hz_design.md §3.2, steps 1-6).
 
 Equipment protection only (zero task logic). The same ``SafetyShield.step`` runs inside
 ``PureRLPickPlace10HzEnv`` and the real ROS 2 controller so sim and hardware commands match 1:1.
