@@ -161,12 +161,23 @@ GRASP_CLOSED_MAX_D_POCKET_M = 0.015
 BRIDGE_MAX_H_BOTTOM_M = 0.004  # cube must stay on the floor (no tilt / pre-lift at reset)
 PRE_GRASP_BACKOFF_RANGE_M = (0.018, 0.034)
 PRE_GRASP_GRIP_RANGE = (0.40, 0.52)
-# ``pre_grasp`` continuous bridge (training-only): with prob 0.5 the (tcp, pitch, q4, grip) pose is
-# linearly interpolated from the tight pre_grasp pose (alpha = 0) toward the nominal ready pose
-# (alpha = 1), covering the mid-approach gap between ``ready`` and the near-cube ``pre_grasp``.
-# Any IK / clearance / contact / cube-disturbance failure falls back to the tight pose.
-PRE_GRASP_BRIDGE_PROB = 0.5
-PRE_GRASP_BRIDGE_ALPHA_RANGE = (0.20, 0.85)
+# ``pre_grasp`` 3-band continuous overlap bridge (training-only). The pose is interpolated from the
+# tight pre_grasp pose (alpha = 0) toward the nominal ready pose (alpha = 1); one draw
+# ``u ~ U(0, 1)`` from ``self._rng`` selects the band:
+#   u <  0.30 : tight pre_grasp     alpha = 0,                alpha_ori = 0          (d ~ 20-40 mm)
+#   u <  0.70 : near-mid overlap    alpha ~ U(0.05, 0.35),    alpha_ori = 0.3*alpha  (d ~ 35-75 mm)
+#   u >= 0.70 : far-mid bridge      alpha ~ U(0.35, 0.90),    alpha_ori = alpha      (d ~ 75-140 mm)
+# ``alpha`` moves the TCP; ``alpha_ori`` moves (pitch, q4, grip). The near-mid band keeps the
+# orientation / jaw opening ~70% grasp-aligned, closing the 43-82 mm gap between the tight and the
+# far bridge poses. Any IK / clearance / contact / cube-disturbance failure falls back to tight.
+PRE_GRASP_BAND_CUTS = (0.30, 0.70)  # cumulative u thresholds: tight | near_mid | far_mid
+PRE_GRASP_NEAR_MID_ALPHA_RANGE = (0.05, 0.35)
+PRE_GRASP_NEAR_MID_ORI_SCALE = 0.3  # alpha_ori = 0.3 * alpha (pitch / q4 / grip 70% grasp-aligned)
+PRE_GRASP_FAR_MID_ALPHA_RANGE = (0.35, 0.90)
+PRE_GRASP_BRIDGE_BANDS = ("tight", "near_mid", "far_mid")
+# Backward-compatible aggregates (total bridge probability / union of both bridge alpha ranges).
+PRE_GRASP_BRIDGE_PROB = 1.0 - PRE_GRASP_BAND_CUTS[0]
+PRE_GRASP_BRIDGE_ALPHA_RANGE = (PRE_GRASP_NEAR_MID_ALPHA_RANGE[0], PRE_GRASP_FAR_MID_ALPHA_RANGE[1])
 PRE_GRASP_SETTLE_SUBSTEPS = 25
 PRE_GRASP_BRIDGE_MAX_CUBE_DISP_M = 0.002  # cube must stay untouched on the floor
 
@@ -662,6 +673,8 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._spawn = (0.30, 0.0, 0.0)
         self._reset_stage = "ready"
         self._pre_grasp_bridge_alpha = 0.0  # diagnostics: 0.0 = tight pre_grasp (or other stage)
+        self._pre_grasp_bridge_alpha_ori = 0.0  # diagnostics: orientation / grip interpolation
+        self._pre_grasp_bridge_band = "tight"  # diagnostics: one of PRE_GRASP_BRIDGE_BANDS
         self._xy_bias = np.zeros(2, dtype=np.float64)
         self._yaw_bias = 0.0
         self._friction_scale = 1.0
@@ -871,11 +884,17 @@ class PureRLPickPlace10HzEnv(gym.Env):
         return bool(WS_LO[0] <= cube[0] <= WS_HI[0] and WS_LO[1] <= cube[1] <= WS_HI[1])
 
     def _pre_grasp_bridge_cmd(
-        self, q_tight: np.ndarray, pitch_tight: float, alpha: float
+        self,
+        q_tight: np.ndarray,
+        pitch_tight: float,
+        alpha: float,
+        alpha_ori: Optional[float] = None,
     ) -> Optional[np.ndarray]:
-        """Linear ``(tcp, pitch, q4, grip)`` interpolation from the tight pre_grasp pose
-        (``alpha = 0``) toward the nominal ready pose (``alpha = 1``); ``None`` if infeasible."""
+        """Linear interpolation from the tight pre_grasp pose (``0``) toward the nominal ready
+        pose (``1``): the TCP moves by ``alpha``; ``(pitch, q4, grip)`` move by ``alpha_ori``
+        (defaults to ``alpha``). Returns ``None`` if IK / monitor clearance is infeasible."""
         a = float(np.clip(alpha, 0.0, 1.0))
+        a_ori = a if alpha_ori is None else float(np.clip(alpha_ori, 0.0, 1.0))
         ready = self.shield.make_ready_state()  # FK(q_ready): the configured nominal ready pose
         tcp_tight = self.shield.fk_tcp(q_tight)
         tcp = (1.0 - a) * tcp_tight + a * ready.tcp_cmd
@@ -883,9 +902,10 @@ class PureRLPickPlace10HzEnv(gym.Env):
         tcp_hi = np.minimum(WS_HI, self.shield.tcp_bounds_hi)
         tcp = np.clip(tcp, tcp_lo, tcp_hi)
         tcp[2] = max(float(tcp[2]), BRIDGE_MIN_TCP_Z)
-        pitch = float(np.clip((1.0 - a) * float(pitch_tight) + a * ready.pitch_cmd, *self.shield.pitch_bounds_rad))
-        q4 = float(np.clip((1.0 - a) * float(q_tight[4]) + a * ready.q4_cmd, *self.shield.q4_bounds_rad))
-        grip = float(np.clip((1.0 - a) * float(q_tight[5]) + a * ready.grip_cmd, *self.shield.grip_bounds_rad))
+        b = a_ori
+        pitch = float(np.clip((1.0 - b) * float(pitch_tight) + b * ready.pitch_cmd, *self.shield.pitch_bounds_rad))
+        q4 = float(np.clip((1.0 - b) * float(q_tight[4]) + b * ready.q4_cmd, *self.shield.q4_bounds_rad))
+        grip = float(np.clip((1.0 - b) * float(q_tight[5]) + b * ready.grip_cmd, *self.shield.grip_bounds_rad))
 
         q5 = solve_nearest(self.ik, tcp, pitch, q4, self.q_ready)  # same IK helper / seed as tight
         if q5 is None:
@@ -928,10 +948,18 @@ class PureRLPickPlace10HzEnv(gym.Env):
         """Open jaws pulled back along ``-a_axis`` from the exact pocket center (Phase 2C aligned):
         a straight descent along ``+a_axis`` lands directly inside ``grasp_pocket``.
 
-        With probability ``PRE_GRASP_BRIDGE_PROB`` the pose is instead a continuous bridge sample
-        ``alpha ~ U(0.20, 0.85)`` interpolated from this tight pose toward the nominal ready pose
-        (mid-approach coverage). A failed bridge sample falls back to the tight pose. The bridge
-        draws use ``self._rng`` so the tight ``_curr_rng`` stream is unchanged.
+        3-band continuous overlap bridge (training-only; one draw ``u ~ U(0, 1)``):
+
+        - ``u < 0.30``  tight: this exact pose (``alpha = alpha_ori = 0``, d ~ 20-40 mm).
+        - ``u < 0.70``  near-mid overlap: ``alpha ~ U(0.05, 0.35)``, ``alpha_ori = 0.3 * alpha``
+          (TCP pulled toward ready, pitch / q4 / grip kept ~70% grasp-aligned; d ~ 35-75 mm).
+        - ``u >= 0.70`` far-mid bridge: ``alpha ~ U(0.35, 0.90)``, ``alpha_ori = alpha``
+          (d ~ 75-140 mm).
+
+        Bridge poses are clamped to the workspace / shield bounds, solved with ``solve_nearest`` and
+        accepted only if the strict settle sees no robot<->obstacle / robot<->cube / jaw contact and
+        the cube moves < 2 mm; otherwise the tight pose is used. The bridge draws use ``self._rng``
+        so the tight ``_curr_rng`` stream is unchanged.
         """
         r = self._curr_rng
         pitch_deg = float(np.clip(75.0 + r.uniform(-4.0, 3.0), 55.0, 80.0))
@@ -954,12 +982,20 @@ class PureRLPickPlace10HzEnv(gym.Env):
             return None
 
         q_out: Optional[np.ndarray] = None
-        alpha_out = 0.0
-        if self._rng.random() < PRE_GRASP_BRIDGE_PROB:
-            alpha = float(self._rng.uniform(*PRE_GRASP_BRIDGE_ALPHA_RANGE))
-            q_bridge = self._pre_grasp_bridge_cmd(q_cmd, pitch_rad, alpha)
+        alpha_out, alpha_ori_out, band_out = 0.0, 0.0, "tight"
+        u = float(self._rng.random())
+        if u >= PRE_GRASP_BAND_CUTS[0]:
+            if u < PRE_GRASP_BAND_CUTS[1]:
+                band = "near_mid"
+                alpha = float(self._rng.uniform(*PRE_GRASP_NEAR_MID_ALPHA_RANGE))
+                alpha_ori = PRE_GRASP_NEAR_MID_ORI_SCALE * alpha
+            else:
+                band = "far_mid"
+                alpha = float(self._rng.uniform(*PRE_GRASP_FAR_MID_ALPHA_RANGE))
+                alpha_ori = alpha
+            q_bridge = self._pre_grasp_bridge_cmd(q_cmd, pitch_rad, alpha, alpha_ori)
             if q_bridge is not None and self._settle_pre_grasp_pose(q_bridge, sx, sy, syaw, strict=True):
-                q_out, alpha_out = q_bridge, alpha
+                q_out, alpha_out, alpha_ori_out, band_out = q_bridge, alpha, alpha_ori, band
         if q_out is None:
             # Tight pre_grasp (also the clean fallback for a rejected bridge sample).
             if not self._settle_pre_grasp_pose(q_cmd, sx, sy, syaw, strict=False):
@@ -970,6 +1006,8 @@ class PureRLPickPlace10HzEnv(gym.Env):
         self._lift_milestone_paid = False
         self._reset_stage = "pre_grasp"
         self._pre_grasp_bridge_alpha = float(alpha_out)
+        self._pre_grasp_bridge_alpha_ori = float(alpha_ori_out)
+        self._pre_grasp_bridge_band = str(band_out)
         return q_out
 
     def _try_reset_grasp_pocket(self, sx: float, sy: float, syaw: float) -> Optional[np.ndarray]:

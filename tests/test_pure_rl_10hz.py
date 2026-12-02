@@ -19,7 +19,12 @@ from pure_rl import gates as G
 from pure_rl.curriculum import N_LEVELS, PHASE_B_LEVEL, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
 from pure_rl.env import (
     DRConfig,
+    PRE_GRASP_BAND_CUTS,
     PRE_GRASP_BRIDGE_ALPHA_RANGE,
+    PRE_GRASP_BRIDGE_BANDS,
+    PRE_GRASP_FAR_MID_ALPHA_RANGE,
+    PRE_GRASP_NEAR_MID_ALPHA_RANGE,
+    PRE_GRASP_NEAR_MID_ORI_SCALE,
     PureRLPickPlace10HzEnv,
     READY_UNLATCH_X_MAX,
     READY_UNLATCH_Z_MIN,
@@ -456,16 +461,32 @@ def test_reward_return_ordering_invariant() -> None:
     assert cycle_sum < 0.0 and cycle_sum < hold_sum
 
     # Stage 0: C^0-continuous in d_pocket and q_grip, bounded in [0, 0.95] < 1.0 <= Stage 1.
-    ds = np.linspace(0.0, 0.20, 401)
+    # Grid spans the far linear-ramp cut-off at d_pocket = 0.22 m (step 0.5 mm).
+    ds = np.linspace(0.0, 0.30, 601)
     qs = np.linspace(0.0, 0.65, 131)
     grid = np.array(
         [[_phi(d_pocket=float(d), d3_eef_cube=0.05, q_grip=float(q), psi_ee=0.0) for q in qs] for d in ds]
     )
     assert grid.min() >= 0.0 and grid.max() <= 0.95 + 1e-12 and grid.max() < 1.0
-    assert float(np.max(np.abs(np.diff(grid, axis=0)))) < 0.015  # Lipschitz in d_pocket (<= 22.5 / m)
+    assert grid.max() == pytest.approx(0.95)  # attained at d = 0 with closed jaws (upper bound is tight)
+    assert float(np.max(np.abs(np.diff(grid, axis=0)))) < 0.015  # Lipschitz in d_pocket (<= 30 / m)
     assert float(np.max(np.abs(np.diff(grid, axis=1)))) < 0.006  # Lipschitz in q_grip (<= 0.96 / rad)
+
+    # Multi-scale far-approach distance term: exact formula, in [0, 0.50], strictly decreasing.
+    def dist_term(d: float) -> float:
+        return 0.25 * (1.0 - min(1.0, max(0.0, d / 0.22))) + 0.25 * float(np.exp(-12.0 * d))
+
+    assert dist_term(0.0) == pytest.approx(0.50) and 0.0 < dist_term(1.0) < 1e-5
+    far_ds = np.linspace(0.028, 0.30, 545)  # in_pocket == 0: grip term == 0.10 at q_grip = 0.50
+    far = np.array([_phi(d_pocket=float(d), q_grip=0.50, psi_ee=0.0) for d in far_ds])
+    np.testing.assert_allclose(far, [dist_term(float(d)) + 0.20 + 0.10 for d in far_ds], rtol=0.0, atol=1e-12)
+    assert np.all(np.diff(far) < 0.0)  # strictly decreasing in d_pocket over the whole far range
+    # Stronger far gradient than the former 0.50 * exp(-10 d) between 100 mm and 200 mm.
+    old_drop = 0.50 * (np.exp(-1.0) - np.exp(-2.0))
+    new_drop = _phi(d_pocket=0.10, psi_ee=0.0) - _phi(d_pocket=0.20, psi_ee=0.0)
+    assert new_drop == pytest.approx(dist_term(0.10) - dist_term(0.20)) and new_drop > 1.25 * old_drop
     eps = 1e-9
-    for d0 in (0.008, 0.028):
+    for d0 in (0.008, 0.028, 0.22):
         for q in (0.05, 0.30, 0.50):
             assert abs(_phi(d_pocket=d0 - eps, q_grip=q) - _phi(d_pocket=d0 + eps, q_grip=q)) < 1e-6
     for q0 in (0.05, 0.15, 0.45):
@@ -635,16 +656,24 @@ def test_bridge_resets_grasp_pocket_and_closed() -> None:
 
 
 def test_pre_grasp_bridge_spans_near_and_mid_approach() -> None:
-    seeds = [int(s) for s in DEV_SEEDS[:16]]
-    assert len(seeds) == 16 and all(100 <= s < 130 for s in seeds)  # Seed 0..9 stays sealed
-    a_lo, a_hi = PRE_GRASP_BRIDGE_ALPHA_RANGE
+    seeds = [int(s) for s in DEV_SEEDS]
+    assert seeds == list(range(100, 130))  # all 30 DEV seeds; Seed 0..9 stays sealed
+    # 3-band continuous overlap bridge constants (30% tight | 40% near-mid | 30% far-mid).
+    assert PRE_GRASP_BAND_CUTS == (0.30, 0.70)
+    assert PRE_GRASP_NEAR_MID_ALPHA_RANGE == (0.05, 0.35) and PRE_GRASP_NEAR_MID_ORI_SCALE == 0.3
+    assert PRE_GRASP_FAR_MID_ALPHA_RANGE == (0.35, 0.90)
+    assert PRE_GRASP_BRIDGE_ALPHA_RANGE == (0.05, 0.90)
+    assert PRE_GRASP_BRIDGE_BANDS == ("tight", "near_mid", "far_mid")
+    n_lo, n_hi = PRE_GRASP_NEAR_MID_ALPHA_RANGE
+    f_lo, f_hi = PRE_GRASP_FAR_MID_ALPHA_RANGE
     train = PureRLPickPlace10HzEnv(
         eval_mode=False, curriculum_enabled=True, seed_offset=28500, dr_config=DRConfig.clean()
     )
+    ev = PureRLPickPlace10HzEnv(eval_mode=True)
     try:
         hits = 0
         d_pockets: list[float] = []
-        alphas: list[float] = []
+        bands: list[str] = []
         for seed in seeds:
             obs, info = train.reset(seed=seed, options={"reset_stage": "pre_grasp"})
             assert obs.shape == (66,) and np.all(np.isfinite(obs))
@@ -656,8 +685,17 @@ def test_pre_grasp_bridge_spans_near_and_mid_approach() -> None:
             assert train._episode_max_steps == info["episode_max_steps"] == 90
             assert not train._has_lifted and not train._lift_milestone_paid
             alpha = float(train._pre_grasp_bridge_alpha)
-            assert alpha == 0.0 or a_lo <= alpha <= a_hi, (seed, alpha)
-            alphas.append(alpha)
+            alpha_ori = float(train._pre_grasp_bridge_alpha_ori)
+            band = str(train._pre_grasp_bridge_band)
+            assert band in PRE_GRASP_BRIDGE_BANDS, (seed, band)
+            if band == "tight":
+                assert alpha == 0.0 and alpha_ori == 0.0, (seed, alpha, alpha_ori)
+            elif band == "near_mid":
+                assert n_lo <= alpha <= n_hi, (seed, alpha)
+                assert alpha_ori == pytest.approx(PRE_GRASP_NEAR_MID_ORI_SCALE * alpha), (seed, alpha_ori)
+            else:
+                assert f_lo <= alpha <= f_hi and alpha_ori == alpha, (seed, alpha, alpha_ori)
+            bands.append(band)
             d_pockets.append(float(np.linalg.norm(train._pocket_point() - train._cube_pos())))
             # Vision init follows the real latch rule (unlatched iff d_xy >= 90 mm or in the ready box).
             tcp_m = train.shield.fk_tcp(train.get_q_meas())
@@ -671,12 +709,22 @@ def test_pre_grasp_bridge_spans_near_and_mid_approach() -> None:
             assert not step_info["has_lifted"]
             assert abs(sum(step_info["reward_terms"].values()) - rew) < 1e-12
             assert not term and not trunc
-        assert hits >= 15, f"pre_grasp reset succeeded only {hits}/16 DEV seeds"
+        assert hits >= 29, f"pre_grasp reset succeeded only {hits}/30 DEV seeds"
         d = np.asarray(d_pockets)
-        assert np.any(d < 0.050) and np.any(d >= 0.050), np.round(d, 4)  # near AND mid-approach
-        assert any(a == 0.0 for a in alphas) and any(a > 0.0 for a in alphas), alphas
+        diag = list(zip(bands, np.round(d, 4).tolist()))
+        # Initial d_pocket covers ALL 3 bands (the near-mid overlap closes the 43-82 mm moat).
+        assert np.any(d < 0.045), diag  # tight
+        assert np.any((d >= 0.045) & (d < 0.080)), diag  # near-mid overlap
+        assert np.any(d >= 0.080), diag  # far-mid bridge
+
+        # eval_mode stays untouched: always ready with the full 300-step horizon.
+        for seed in seeds[:3]:
+            _, info = ev.reset(seed=seed)
+            assert info["reset_stage"] == "ready"
+            assert ev._episode_max_steps == info["episode_max_steps"] == 300
     finally:
         train.close()
+        ev.close()
 
 
 # =============================================================================

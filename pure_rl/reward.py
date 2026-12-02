@@ -14,6 +14,8 @@ Phase 2 changes (v2.0):
   robot<->other obstacle (-1.5). Legacy callers that only set ``any_robot_obstacle_in_step`` get
   ``obstacle_collision_penalty``.
 - Stage 0 potential is pocket-centered and C^0-continuous, bounded in ``[0, 0.95] < 1.0``.
+  Its distance term is multi-scale: ``0.25 * (1 - clip(d / 0.22)) + 0.25 * exp(-12 d)`` (in
+  ``[0, 0.50]``), giving a stronger far-approach gradient than the former ``0.50 * exp(-10 d)``.
 
 Phase 2C exploration balance (weights only; potential, terms and collision penalties unchanged):
 ``prog_scale 3.0 -> 4.0``, ``smooth_diff_coef 0.02 -> 0.005``, ``smooth_mag_coef 0.003 -> 0.001``.
@@ -174,13 +176,17 @@ def compute_potential(inp: PotentialInput) -> tuple[float, int]:
         return float(1.0 + 0.90 * _clip01(inp.h_bottom / 0.030)), 1
     else:
         # Pocket-centered, C^0-continuous approach potential in [0, 0.95].
+        # Multi-scale distance term in [0, 0.50]: a linear ramp (zero beyond 220 mm) keeps a constant
+        # far-approach gradient (1.14 / m) where the exponential has flattened, plus a sharper
+        # exp(-12 d) near the cube. dist (0.50) + yaw (0.20) + grip (<= 0.25) <= 0.95 < 1.0.
         d_pocket = float(inp.d3_eef_cube if inp.d_pocket is None else inp.d_pocket)
+        dist_term = 0.25 * (1.0 - _clip01(d_pocket / 0.22)) + 0.25 * float(np.exp(-12.0 * d_pocket))
         open_frac = _clip01((inp.q_grip - 0.15) / 0.30)
         close_frac = _clip01((0.45 - inp.q_grip) / 0.40)
         in_pocket = _clip01((0.028 - d_pocket) / 0.020)  # 0 at >=28 mm, 1 at <=8 mm
         grip_term = 0.10 * (1.0 - in_pocket) * open_frac + 0.25 * in_pocket * close_frac
         phi = (
-            0.50 * float(np.exp(-10.0 * d_pocket))
+            dist_term
             + 0.20 * 0.5 * (1.0 + float(np.cos(4.0 * (inp.psi_ee - inp.psi_cube))))
             + grip_term
         )
