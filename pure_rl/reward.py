@@ -92,6 +92,7 @@ class GraspOutcomePenalties:
         self.prev_xy = cube[:2].copy()
         self.prev_relative = cube_in_gripperframe.copy()
         self.has_rested_inside = False
+        self.release_displacement_m: float | None = None
 
     def observe(
         self,
@@ -107,7 +108,9 @@ class GraspOutcomePenalties:
         if judge.lifted and both_jaws:
             slip = -DISTANCE_WEIGHT * float(np.linalg.norm(cube_in_gripperframe - self.prev_relative)) / CUBE_HALF
         if self.has_rested_inside:
-            release_displacement = -DISTANCE_WEIGHT * float(np.linalg.norm(cube[:2] - self.prev_xy)) / CUBE_HALF
+            displacement_m = float(np.linalg.norm(cube[:2] - self.prev_xy))
+            self.release_displacement_m = (self.release_displacement_m or 0.0) + displacement_m
+            release_displacement = -DISTANCE_WEIGHT * displacement_m / CUBE_HALF
 
         self.prev_xy[:] = cube[:2]
         self.prev_relative[:] = cube_in_gripperframe

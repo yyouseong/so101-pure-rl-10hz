@@ -142,7 +142,8 @@ def test_standard_sb3_sac_save_and_cpu_load(tmp_path: Path) -> None:
         training = load_config()["training"]
         assert training["network_architecture"] == [128, 128]
         assert training["ent_coef"] == "auto_0.1"
-        assert training["gradient_steps"] == training["train_freq"] == 1
+        assert training["train_freq"] == 1
+        assert training["learning_starts"] == 5000
         assert training["batch_size"] == 256 and training["learning_rate"] == 0.0003
         assert training["gamma"] == env.gamma == 0.99
         assert training["tau"] == 0.005
@@ -171,7 +172,7 @@ def test_standard_sb3_sac_save_and_cpu_load(tmp_path: Path) -> None:
         assert loaded.environment_version == ENV_VERSION
         assert loaded.observation_space.shape == (ACTOR_OBS_SIZE,)
         assert loaded.action_space.shape == (6,)
-        assert loaded.policy.critic.n_critics == model.policy.critic.n_critics
+        assert loaded.policy.critic.n_critics == model.policy.critic.n_critics == 2
         assert float(loaded.target_entropy) == -float(env.action_space.shape[0])
         assert abs(float(torch.exp(loaded.log_ent_coef.detach()).item()) - 0.1) < 1e-6
         loaded_v = load_policy_cpu(zip_path, env)  # version-checked deploy loader

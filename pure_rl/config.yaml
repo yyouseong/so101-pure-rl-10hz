@@ -2,28 +2,25 @@ task:
   model_xml: models_pick_place/pick_place_scene.xml
 
 training:
-  total_timesteps: 800000  # Existing compute ceiling; validation can stop on a plateau
-  seed: 42
-  train_seed_base: 20000
+  total_timesteps: 3000000  # Redesign plan E2, per teacher seed
+  seed: 20000  # Redesign plan E4, training seeds start at 20000
+  teacher_runs: 3  # Redesign plan E2, number of baseline teacher seeds
   device: auto
-  n_envs: 48
+  n_envs: 24  # Redesign plan E4, environments per run
   threads: 1
   learning_rate: 0.0003  # week11 config.yaml training.learning_rate
-  buffer_size: 1000000    # Existing replay capacity for the full compute ceiling
-  learning_starts: 5000
+  learning_starts: 5000  # week11 config.yaml training.learning_starts
   batch_size: 256        # week11 config.yaml training.batch_size
   gamma: 0.99            # week11 config.yaml training.gamma, also used by the potential
   tau: 0.005             # week11 config.yaml training.tau
   ent_coef: auto_0.1      # week11 config.yaml training.ent_coef
   train_freq: 1          # week11 config.yaml training.train_freq
-  gradient_steps: 1      # week11 updates per environment transition
   network_architecture: [128, 128]  # week11 config.yaml training.network_architecture
-  eval_workers: 15            # persistent spawn-context [VAL] worker pool (1 = sequential)
+  eval_workers: 4        # Redesign plan E4, validation workers per run
   log_interval: 20
   progress_interval: 10000
   checkpoint_frequency: 50000
-  validation_interval: 25000
-  validation_seeds: [100, 130]
+  validation_interval: 100000  # Redesign plan E4, DEV validation cadence
 
 evaluation:
   dev_seeds: [100, 130]

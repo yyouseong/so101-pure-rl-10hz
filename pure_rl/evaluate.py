@@ -27,7 +27,7 @@ from .timing import DT
 from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
 from .observation import OBS_MODES, expected_version_for_obs_mode
 
-DEV_SEEDS: list[int] = list(range(100, 130))
+DEV_SEEDS: list[int] = list(range(100, 130))  # Redesign plan E4, DEV seeds 100–129
 OFFICIAL_SEEDS: list[int] = list(range(0, 10))
 GATE3_SEEDS: list[int] = [100, 103, 106, 109, 112, 115, 118, 121, 124]
 
@@ -209,6 +209,8 @@ def _run_episode(
         "max_stage_reached": int(info.get("max_stage_reached", 0)),
         "reached_grasp": bool(info.get("reached_grasp", False)),
         "reached_lift": bool(info.get("reached_lift", False)),
+        "grasp_depth_m": info.get("grasp_depth_m"),
+        "release_displacement_m": info.get("release_displacement_m"),
         "reached_place": bool(info.get("reached_place", False)),
         "reached_release": bool(info.get("reached_release", False)),
         "ik_rejected_rate": float(ik_rejected_steps / max(1, steps)),
@@ -256,6 +258,8 @@ def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     n = max(1, len(rows))
     succ = [r for r in rows if r["is_success"]]
     valid = [r for r in rows if r["margin_mm"] > -50.0]
+    grasp_depths = [r["grasp_depth_m"] for r in rows if r["grasp_depth_m"] is not None]
+    displacements = [r["release_displacement_m"] for r in rows if r["release_displacement_m"] is not None]
     return {
         "mode": mode_name,
         "episodes": len(rows),
@@ -274,6 +278,8 @@ def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "mean_max_stage": float(np.mean([r["max_stage_reached"] for r in rows])),
         "grasp_rate": sum(r["reached_grasp"] for r in rows) / n,
         "lift_rate": sum(r["reached_lift"] for r in rows) / n,
+        "mean_grasp_depth_m": float(np.mean(grasp_depths)) if grasp_depths else None,
+        "mean_release_displacement_m": float(np.mean(displacements)) if displacements else None,
         "place_rate": sum(r["reached_place"] for r in rows) / n,
         "release_rate": sum(r["reached_release"] for r in rows) / n,
         "mean_ik_rejected_rate": float(np.mean([r["ik_rejected_rate"] for r in rows])),

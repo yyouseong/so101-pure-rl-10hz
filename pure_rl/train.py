@@ -24,9 +24,12 @@ import yaml
 from . import PROJECT_ROOT
 from .reward import REWARD_VERSION
 from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
-from .gates import PASS_FRAC
-from .evaluate import EvalWorkerPool, evaluate_policy_on_seeds
+from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
 from .observation import OBS_MODES, expected_version_for_obs_mode
+
+TRAIN_SEED_MIN = 20000  # Redesign plan E4, first training seed
+GO_NO_GO_STEP = 1_000_000  # Redesign plan E2, teacher lift review
+GO_NO_GO_LIFT_RATE = 0.10  # Redesign plan E2, minimum lift rate for the review
 
 
 def _format_seconds(seconds: float) -> str:
@@ -78,6 +81,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--device", default=None)
     parser.add_argument("--n-envs", type=int, default=None)
+    parser.add_argument("--val-offset", type=int, metavar="STEPS",
+                        help="First validation target in env steps (default: one validation interval).")
     parser.add_argument(
         "--gradient-steps",
         type=int,
@@ -104,14 +109,7 @@ def main() -> None:
         default=None,
         help="Initial value of the auto entropy coefficient (ent_coef='auto_<v>').",
     )
-    parser.add_argument(
-        "--target-entropy",
-        type=float,
-        default=None,
-        help="SAC target entropy. Default: config training.target_entropy.",
-    )
     parser.add_argument("--threads", type=int, default=None)
-    parser.add_argument("--no-early-stop", action="store_true")
     args = parser.parse_args()
 
     if args.steps is not None and args.steps <= 0:
@@ -130,8 +128,6 @@ def main() -> None:
         parser.error("--eval-workers must be positive")
     if args.init_ent_coef is not None and not (math.isfinite(args.init_ent_coef) and args.init_ent_coef > 0.0):
         parser.error("--init-ent-coef must be a positive finite float")
-    if args.target_entropy is not None and not math.isfinite(args.target_entropy):
-        parser.error("--target-entropy must be a finite float")
     if args.run_name and Path(args.run_name).name != args.run_name:
         parser.error("--run-name must be a directory name")
     config = load_config(args.config)
@@ -141,19 +137,21 @@ def main() -> None:
 
     total_steps = int(args.steps or training["total_timesteps"])
     seed = int(training["seed"] if args.seed is None else args.seed)
+    if seed < TRAIN_SEED_MIN:
+        parser.error(f"training seeds must be >= {TRAIN_SEED_MIN}")
+    val_interval = int(training["validation_interval"])
+    val_offset = val_interval if args.val_offset is None else args.val_offset
+    if val_interval <= 0 or val_offset <= 0:
+        parser.error("validation interval and --val-offset must be positive")
     device = str(args.device or training.get("device", "auto"))
-    n_envs = int(args.n_envs if args.n_envs is not None else training.get("n_envs", 48))
+    n_envs = int(args.n_envs if args.n_envs is not None else training["n_envs"])
     threads = int(args.threads if args.threads is not None else training.get("threads", 1))
     batch_size = int(args.batch_size if args.batch_size is not None else training["batch_size"])
-    learning_rate = float(args.lr if args.lr is not None else training.get("learning_rate", 3e-4))
-    eval_workers = int(args.eval_workers if args.eval_workers is not None else training.get("eval_workers", 1))
+    learning_rate = float(args.lr if args.lr is not None else training["learning_rate"])
+    eval_workers = int(args.eval_workers if args.eval_workers is not None else training["eval_workers"])
     # Week11 uses one gradient step per transition with one environment.
-    gradient_steps = args.gradient_steps or n_envs * int(training["gradient_steps"])
+    gradient_steps = args.gradient_steps or n_envs
     learning_starts = int(training["learning_starts"])
-    target_entropy_raw = training.get("target_entropy", "auto")
-    target_entropy: Any = target_entropy_raw if str(target_entropy_raw) == "auto" else float(target_entropy_raw)
-    if args.target_entropy is not None:
-        target_entropy = float(args.target_entropy)
     ent_coef_cfg: Any = training["ent_coef"]
     if args.init_ent_coef is not None:
         ent_coef_cfg = (
@@ -177,13 +175,6 @@ def main() -> None:
     checkpoints.mkdir()
     tensorboard.mkdir()
 
-    train_seed_base = int(training.get("train_seed_base", 20000)) + (seed % 1000) * 64
-    assert train_seed_base >= 20000, "Training seeds must be >= 20000 (Seed 0..9 sealed)"
-
-    val_lo, val_hi = training.get("validation_seeds", [100, 130])
-    val_seeds = list(range(int(val_lo), int(val_hi)))
-    assert len(val_seeds) > 0 and all(s >= 100 for s in val_seeds), "Seed 0..9 forbidden in validation"
-
     (run_directory / "run_config.yaml").write_text(
         yaml.safe_dump(
             {
@@ -193,8 +184,8 @@ def main() -> None:
                 "training": training,
                 "effective": {
                     "total_timesteps": total_steps,
+                    "buffer_size": total_steps,  # week11 config.yaml buffer size / training steps = 1
                     "seed": seed,
-                    "train_seed_base": train_seed_base,
                     "device": device,
                     "n_envs": n_envs,
                     "gradient_steps": gradient_steps,
@@ -203,14 +194,12 @@ def main() -> None:
                     "learning_rate": learning_rate,
                     "lr_override": args.lr is not None,
                     "eval_workers": eval_workers,
+                    "val_offset": val_offset,
                     "obs_mode": obs_mode,
                     "environment_version": env_version,
                     "init_ent_coef": None if args.init_ent_coef is None else float(args.init_ent_coef),
-                    "target_entropy": target_entropy if isinstance(target_entropy, float) else str(target_entropy),
-                    "target_entropy_override": args.target_entropy is not None,
                     "gamma": effective_gamma,
                     "threads": threads,
-                    "early_stop": not args.no_early_stop,
                 },
             },
             sort_keys=False,
@@ -234,7 +223,7 @@ def main() -> None:
         raw_env = PureRLPickPlace20HzEnv(
             config_path=args.config,
             eval_mode=False,
-            seed_offset=train_seed_base,
+            seed_offset=seed,
             obs_mode=obs_mode,
         )
         environment: Any = Monitor(
@@ -244,11 +233,10 @@ def main() -> None:
         )
     else:
         fns = [
-            _make_worker(args.config, train_seed_base + rank * 1000, obs_mode)
+            _make_worker(args.config, seed + rank, obs_mode)
             for rank in range(n_envs)
         ]
         vec_raw = SubprocVecEnv(fns)
-        vec_raw.seed(train_seed_base)
         environment = VecMonitor(
             vec_raw,
             filename=str(run_directory / "training.monitor.csv"),
@@ -334,151 +322,119 @@ def main() -> None:
             return True
 
     class ValidationCallback(BaseCallback):
+        modes = {"clean": DRConfig.clean(), "latency": DRConfig.latency()}
+        metrics = {
+            "success": "success_rate",
+            "lift_rate": "lift_rate",
+            "collision": "collision_rate",
+            "grasp_depth_m": "mean_grasp_depth_m",
+            "release_displacement_m": "mean_release_displacement_m",
+            "margin_mm": "mean_margin_mm",
+            "max_stage": "mean_max_stage",
+            "rms_da": "mean_rms_da",
+        }
+
         def __init__(self) -> None:
             super().__init__()
-            self.val_interval = max(1, int(training.get("validation_interval", 25000)))
-            self._last_step = 0
+            self.next_validation = val_offset
+            self.go_no_go_pending = True
             self.best_score: tuple[float, float, float] = (-math.inf, -math.inf, -math.inf)
             self.best_step: int | None = None
-            self.stopped_early = False
             self.stop_step: int | None = None
             self.excluded_validation_seconds = 0.0
-            self.early_stop_enabled = not args.no_early_stop
             self.csv_path = run_directory / "evaluations" / "history.csv"
             self.csv_path.parent.mkdir(parents=True, exist_ok=True)
             with self.csv_path.open("w", newline="", encoding="utf-8") as stream:
-                csv.writer(stream).writerow(
-                    [
-                        "timesteps",
-                        "clean_success",
-                        "clean_collision",
-                        "clean_margin_mm",
-                        "clean_max_stage",
-                        "clean_lift_rate",
-                        "stress_success",
-                        "stress_collision",
-                        "stress_margin_mm",
-                        "stress_max_stage",
-                        "stress_lift_rate",
-                        "score_0",
-                        "score_2",
-                        "saved_best",
-                    ]
-                )
+                csv.writer(stream).writerow([
+                    "timesteps", "validation_target", "go_no_go_check",
+                    *(f"{mode}_{metric}" for mode in self.modes for metric in self.metrics),
+                    "saved_best",
+                ])
 
-        def _on_training_start(self) -> None:
-            self._last_step = self.num_timesteps
-
-        def run_validation(self) -> bool:
+        def run_validation(self, target: int, go_no_go: bool) -> bool:
             t0 = time.monotonic()
-            pool = eval_pool
-            par: Dict[str, Any] = {}
-            tmp_zip = run_directory / "evaluations" / "_val_tmp.zip"
+            tmp_zip = self.csv_path.with_name("_val_tmp.zip")
+            parallel = {}
             try:
-                if pool is not None:
-                    # Workers reload the CPU policy once per [VAL] (cache key: path, mtime_ns, size).
+                if eval_pool is not None:
+                    # The workers share the same policy snapshot across both conditions.
                     self.model.save(str(tmp_zip))
-                    par = {"eval_workers": eval_workers, "eval_pool": pool, "policy_path": tmp_zip}
-                c_res, _ = evaluate_policy_on_seeds(
-                    model=self.model,
-                    environment=evaluation_environment,
-                    seeds=val_seeds,
-                    mode_name="clean",
-                    dr_config=DRConfig.clean(),
-                    **par,
-                )
-                s_res, _ = evaluate_policy_on_seeds(
-                    model=self.model,
-                    environment=evaluation_environment,
-                    seeds=val_seeds,
-                    mode_name="latency",
-                    dr_config=DRConfig.latency(),
-                    **par,
-                )
+                    parallel = {"eval_workers": eval_workers, "eval_pool": eval_pool, "policy_path": tmp_zip}
+                results = {
+                    mode: evaluate_policy_on_seeds(
+                        model=self.model, environment=evaluation_environment, seeds=DEV_SEEDS,
+                        mode_name=mode, dr_config=dr_config, **parallel,
+                    )[0]
+                    for mode, dr_config in self.modes.items()
+                }
             finally:
-                if pool is not None:
-                    tmp_zip.unlink(missing_ok=True)
-            score = _compute_validation_score(c_res, s_res)
+                tmp_zip.unlink(missing_ok=True)
+
+            score = _compute_validation_score(results["clean"], results["latency"])
             improved = score > self.best_score
             if improved:
                 self.best_score = score
-                self.best_step = int(self.num_timesteps)
+                self.best_step = self.num_timesteps
                 self.model.save(str(run_directory / "policy_best"))
 
-            with self.csv_path.open("a", newline="", encoding="utf-8") as stream:
-                csv.writer(stream).writerow(
-                    [
-                        int(self.num_timesteps),
-                        c_res["success_rate"],
-                        c_res["collision_rate"],
-                        c_res["mean_margin_mm"],
-                        c_res["mean_max_stage"],
-                        c_res["lift_rate"],
-                        s_res["success_rate"],
-                        s_res["collision_rate"],
-                        s_res["mean_margin_mm"],
-                        s_res["mean_max_stage"],
-                        s_res["lift_rate"],
-                        score[0],
-                        score[2],
-                        int(improved),
-                    ]
+            values = []
+            descriptions = []
+            for mode, result in results.items():
+                for name, key in self.metrics.items():
+                    value = result[key]
+                    values.append(value)
+                    if value is not None:
+                        self.logger.record(f"eval/{mode}_{name}", value)
+                descriptions.append(
+                    f"{mode} success={result['successes']}/{result['episodes']} "
+                    f"lift={result['lift_rate']:.1%} collision={result['collision_rate']:.1%}"
                 )
+            with self.csv_path.open("a", newline="", encoding="utf-8") as stream:
+                csv.writer(stream).writerow([self.num_timesteps, target, int(go_no_go), *values, int(improved)])
+            self.logger.dump(self.num_timesteps)
 
-            for tag, res in (("clean", c_res), ("stress", s_res)):
-                self.logger.record(f"eval/{tag}_success", float(res["success_rate"]))
-                self.logger.record(f"eval/{tag}_collision", float(res["collision_rate"]))
-                self.logger.record(f"eval/{tag}_margin_mm", float(res["mean_margin_mm"]))
-                self.logger.record(f"eval/{tag}_max_stage", float(res["mean_max_stage"]))
-                self.logger.record(f"eval/{tag}_lift_rate", float(res["lift_rate"]))
-                self.logger.record(f"eval/{tag}_rms_da", float(res["mean_rms_da"]))
-            self.logger.record("eval/score_0", float(score[0]))
-            self.logger.record("eval/score_2", float(score[2]))
-            self.logger.dump(int(self.num_timesteps))
+            elapsed = time.monotonic() - t0
+            self.excluded_validation_seconds += elapsed
+            print(f"  [VAL @{self.num_timesteps} target={target}] {' | '.join(descriptions)} ({elapsed:.1f}s)",
+                  flush=True)
+            if go_no_go and any(result["lift_rate"] < GO_NO_GO_LIFT_RATE for result in results.values()):
+                flag = (f"[GO/NO-GO @{self.num_timesteps}] lift below {GO_NO_GO_LIFT_RATE:.0%}: "
+                        f"{' | '.join(descriptions)}")
+                self.csv_path.with_name("go_no_go.flag").write_text(flag + "\n", encoding="utf-8")
+                print(f"  {flag}", flush=True)
 
-            dt_val = time.monotonic() - t0
-            self.excluded_validation_seconds += dt_val
-            print(
-                f"  [VAL @{self.num_timesteps:7d}] "
-                f"Clean={100*c_res['success_rate']:5.1f}% col={100*c_res['collision_rate']:4.1f}% "
-                f"M={c_res['mean_margin_mm']:+5.2f} stg={c_res['mean_max_stage']:.2f} lift={100*c_res['lift_rate']:4.1f}% | "
-                f"Latency={100*s_res['success_rate']:5.1f}% col={100*s_res['collision_rate']:4.1f}% "
-                f"M={s_res['mean_margin_mm']:+5.2f} stg={s_res['mean_max_stage']:.2f} lift={100*s_res['lift_rate']:4.1f}% | "
-                f"score={score} ({dt_val:.1f}s){' *NEW BEST*' if improved else ''}",
-                flush=True,
-            )
-
-            # Stop on a validation plateau once both modes reach the PDF's full-credit band.
-            should_stop = self.early_stop_enabled and not improved and all(
-                result["success_rate"] >= PASS_FRAC and result["collision_rate"] == 0.0
-                for result in (c_res, s_res)
-            )
-            if should_stop:
-                self.stopped_early = True
-                self.stop_step = int(self.num_timesteps)
+            if all(result["successes"] == result["episodes"] == len(DEV_SEEDS) for result in results.values()):
+                self.stop_step = self.num_timesteps
                 self.model.save(str(run_directory / "policy_converged"))
-                print(f"  [EARLY STOP] Converged at {self.num_timesteps} steps!", flush=True)
+                print(f"  [EARLY STOP] Both conditions passed {len(DEV_SEEDS)}/{len(DEV_SEEDS)}.", flush=True)
                 return False
             return True
 
         def _on_step(self) -> bool:
-            if self.num_timesteps - self._last_step < self.val_interval:
+            scheduled = self.num_timesteps >= self.next_validation
+            go_no_go = self.go_no_go_pending and self.num_timesteps >= GO_NO_GO_STEP
+            if not (scheduled or go_no_go):
                 return True
-            self._last_step = self.num_timesteps
-            return self.run_validation()
+            target = self.next_validation if scheduled else GO_NO_GO_STEP
+            if scheduled:
+                # Anchor future validations to the requested targets, even when vector steps overshoot.
+                passed_intervals = (self.num_timesteps - self.next_validation) // val_interval
+                self.next_validation += (passed_intervals + 1) * val_interval
+            if go_no_go:
+                self.go_no_go_pending = False
+            return self.run_validation(target, go_no_go)
 
     # Standard SB3 SAC("MlpPolicy", ...) — Week 11 5-API pattern
     model = SAC(
         "MlpPolicy",
         environment,
         learning_rate=learning_rate,
-        buffer_size=int(training["buffer_size"]),
+        buffer_size=total_steps,  # week11 config.yaml, one slot per training step
         learning_starts=learning_starts,
         batch_size=batch_size,
         gamma=effective_gamma,
         tau=float(training["tau"]),
         ent_coef=ent_coef_cfg,
-        target_entropy=target_entropy,
         train_freq=int(training["train_freq"]),
         gradient_steps=gradient_steps,
         policy_kwargs={"net_arch": net_arch},
@@ -488,8 +444,6 @@ def main() -> None:
         verbose=1,
     )
     model.environment_version = env_version
-    # Ensure worker seeds stay >= 20000 after SAC(seed=...) (Seed 0..9 sealed).
-    model.get_env().seed(train_seed_base)
 
     validation_callback = ValidationCallback()
     callbacks = CallbackList([
@@ -501,7 +455,7 @@ def main() -> None:
 
     if eval_workers > 1:
         eval_pool = EvalWorkerPool(
-            n_workers=min(eval_workers, len(val_seeds)),
+            n_workers=min(eval_workers, len(DEV_SEEDS)),
             config_path=args.config,
             eval_mode=True,
             allow_official_seeds=False,
@@ -514,7 +468,7 @@ def main() -> None:
             f"Run: {run_name} | Device: {model.device} | n_envs={n_envs} | "
             f"steps={total_steps} | batch={batch_size} | grad_steps={gradient_steps} "
             f"(UTD={gradient_steps / max(1, n_envs):.2f}) | lr={learning_rate:g} | "
-            f"obs_mode={obs_mode} | val_workers={eval_workers}",
+            f"obs_mode={obs_mode} | val_workers={eval_workers} | val_offset={val_offset}",
             flush=True,
         )
         model.learn(
@@ -537,7 +491,7 @@ def main() -> None:
             "validation_seconds": validation_callback.excluded_validation_seconds,
             "steps_per_second": int(model.num_timesteps) / max(elapsed, 1.0e-9),
             "gradient_updates": int(model._n_updates),
-            "stopped_early": validation_callback.stopped_early,
+            "stopped_early": validation_callback.stop_step is not None,
             "stop_step": validation_callback.stop_step,
             "best_step": validation_callback.best_step,
             "best_score": list(validation_callback.best_score) if validation_callback.best_step is not None else None,

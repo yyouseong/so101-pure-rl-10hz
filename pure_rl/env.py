@@ -201,6 +201,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             self.action_interface.ranges[-1, 1],
         )
         self._grasp_penalties = GraspOutcomePenalties(cube, self._cube_in_gripperframe(cube))
+        self._grasp_depth_m: float | None = None
         self._phi = 0.0
 
         facts = StepFacts(
@@ -336,11 +337,14 @@ class PureRLPickPlace20HzEnv(gym.Env):
         obs = self._observation(q_obs_prev, facts)
 
         cube = self._cube_pos()
+        moving_fingertip = self._moving_fingertip()
+        if j.lifted and self._grasp_depth_m is None:
+            self._grasp_depth_m = float(np.linalg.norm(cube - moving_fingertip))
         potential = self._potential.observe(
             j,
             both_jaws=facts.both_jaws,
             cube=cube,
-            moving_fingertip=self._moving_fingertip(),
+            moving_fingertip=moving_fingertip,
             grip=self.data.qpos[interface.qadr[-1]],
             n_visible=self.n_visible,
         )
@@ -391,6 +395,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "max_stage_reached": self._max_stage,
             "reached_grasp": self._reached_grasp,
             "reached_lift": j.ever_lifted,
+            "grasp_depth_m": self._grasp_depth_m,
+            "release_displacement_m": self._grasp_penalties.release_displacement_m,
             "reached_place": self._reached_place,
             "reached_release": self._reached_release,
             "phi_prev": prev_phi,
