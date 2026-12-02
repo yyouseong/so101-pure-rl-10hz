@@ -43,6 +43,7 @@ from stable_baselines3.common.callbacks import BaseCallback
 
 from . import PROJECT_ROOT
 from .curriculum import FIRST_LEVEL, LEVELS, PHASE_B_LEVEL, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
+from .reward import REWARD_VERSION
 from .env import RESET_STAGES, DRConfig, PureRLPickPlace20HzEnv, load_config
 from .evaluate import EvalWorkerPool, evaluate_policy_on_seeds
 from .observation import OBS_MODES, TEACHER_ENV_VERSION, expected_version_for_obs_mode  # noqa: F401
@@ -265,12 +266,6 @@ def main() -> None:
         help="Upper clamp of the auto entropy coefficient (EntropyFloorCallback: log_ent_coef <= log(m)). "
         "Default: config training.max_ent_coef, else no ceiling. Must be >= min_ent_coef.",
     )
-    parser.add_argument(
-        "--gamma",
-        type=float,
-        default=None,
-        help="Discount factor override (0 < gamma <= 1). Default: config training.gamma.",
-    )
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--no-early-stop", action="store_true")
     parser.add_argument(
@@ -303,8 +298,6 @@ def main() -> None:
         parser.error("--target-entropy must be a finite float")
     if args.max_ent_coef is not None and not (math.isfinite(args.max_ent_coef) and args.max_ent_coef > 0.0):
         parser.error("--max-ent-coef must be a positive finite float")
-    if args.gamma is not None and not (math.isfinite(args.gamma) and 0.0 < args.gamma <= 1.0):
-        parser.error("--gamma must be in (0, 1]")
     if args.run_name and Path(args.run_name).name != args.run_name:
         parser.error("--run-name must be a directory name")
     config = load_config(args.config)
@@ -345,8 +338,7 @@ def main() -> None:
             if str(ent_coef_cfg).startswith("auto")
             else float(args.init_ent_coef)
         )
-    gamma_override: Optional[float] = None if args.gamma is None else float(args.gamma)
-    effective_gamma = float(gamma_override if gamma_override is not None else training["gamma"])
+    effective_gamma = float(training["gamma"])  # Same discount as the environment reward
     net_arch =[int(size) for size in training["network_architecture"]]
     n_critics = int(training.get("n_critics", 3))
 
@@ -375,7 +367,7 @@ def main() -> None:
             {
                 "environment_version": env_version,
                 "task": config["task"],
-                "reward": config["reward"],
+                "reward_version": REWARD_VERSION,
                 "curriculum": curriculum_cfg,
                 "training": training,
                 "effective": {
@@ -399,7 +391,6 @@ def main() -> None:
                     "min_ent_coef_final": min_ent_coef_final,
                     "max_ent_coef": max_ent_coef,
                     "gamma": effective_gamma,
-                    "gamma_override": gamma_override is not None,
                     "threads": threads,
                     "start_level": int(args.start_level),
                     "early_stop": not args.no_early_stop,
@@ -867,8 +858,7 @@ def main() -> None:
             f"steps={total_steps} | batch={batch_size} | grad_steps={gradient_steps} "
             f"(UTD={gradient_steps / max(1, n_envs):.2f}) | lr={learning_rate:g} | "
             f"curriculum start=L{gated.level} {gated.level_name} | obs_mode={obs_mode} | val_workers={eval_workers}"
-            + (f" | max_ent_coef={max_ent_coef:g}" if max_ent_coef is not None else "")
-            + (f" | gamma={float(model.gamma):g}" if gamma_override is not None else ""),
+            + (f" | max_ent_coef={max_ent_coef:g}" if max_ent_coef is not None else ""),
             flush=True,
         )
         model.learn(
@@ -899,7 +889,6 @@ def main() -> None:
             "eval_workers": eval_workers,
             "max_ent_coef": max_ent_coef,
             "gamma": float(model.gamma),
-            "gamma_override": gamma_override,
             "curriculum_final_level": int(gated.level),
             "curriculum_final_substep": int(gated.substep),
             "curriculum_history": [list(h) for h in gated.history],

@@ -10,31 +10,6 @@ task:
     xy_m: [0.390, 0.000]
     half_size_m: 0.025
 
-reward:
-  # Progress term: prog_scale * (prog_gamma * Phi' - Phi). prog_gamma = 1.0 -> exact telescoping
-  # (no potential-decay bleed). SAC's Bellman discount stays in training.gamma (0.99).
-  prog_gamma: 1.0
-  prog_scale: 4.0               # Phase 2C exploration balance (was 3.0)
-  lift_milestone: 3.0
-  lift_reset_penalty: -1.5
-  quality_margin_coef: 0.20
-  quality_margin_cap_mm: 12.5
-  quality_yaw_coef: 0.80
-  floor_collision_penalty: -0.20
-  monitor_collision_penalty: -1.5
-  obstacle_collision_penalty: -1.5
-  monitor_soft_mm: 25.0
-  monitor_soft_coef: 0.5
-  push_coef: 0.02
-  push_deadzone_mm: 2.0
-  shield_hard_penalty: 0.05
-  shield_vel_coef: 0.03
-  time_penalty: -0.02
-  smooth_diff_coef: 0.005       # Phase 2C exploration balance (was 0.02)
-  smooth_mag_coef: 0.001        # Phase 2C exploration balance (was 0.003)
-  success_bonus: 20.0
-  out_of_ws_penalty: -3.0
-
 curriculum:
   # Performance-gated DR curriculum; every episode starts from the empty-gripper ready pose.
   # Level numbers L4..L6 are kept from the former 7-level reverse curriculum (L0..L3 removed).

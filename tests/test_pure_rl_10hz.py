@@ -27,31 +27,11 @@ from pure_rl.env import (
 )
 from pure_rl.evaluate import DEV_SEEDS, evaluate_policy_on_seeds, load_policy_cpu
 from pure_rl.observation import ACTOR_FRAME_DIM, ACTOR_OBS_SIZE, HISTORY_SNAP_DIM, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION
-from pure_rl.reward import (
-    PotentialInput,
-    RewardStepInput,
-    RewardWeights,
-    compute_potential,
-    compute_step_reward,
-)
 from pure_rl.timing import DT, MAX_STEPS
 from pure_rl.train import resolve_gradient_steps
 
 ENV_VERSION = "pure_rl_6dof_20hz_v3"
-TERM_KEYS = [
-    "prog",
-    "milestone",
-    "quality",
-    "collision",
-    "monitor",
-    "push",
-    "shield",
-    "time",
-    "smooth_diff",
-    "smooth_mag",
-    "terminal",
-    "release_touch",
-]
+TERM_KEYS = ["potential", "success", "failure"]
 
 
 def test_check_env_and_1d_obs_space() -> None:
@@ -141,56 +121,7 @@ def test_action_collision_rejection_keeps_previous_target(monkeypatch) -> None:
         env.close()
 
 
-def test_reward_potential_monotonicity_and_sum_invariant() -> None:
-    base = dict(
-        has_lifted=False,
-        resting_inside=False,
-        fully_released=False,
-        both_jaws=False,
-        hold_steps=0,
-        q_grip=0.50,
-        d3_eef_cube=0.02,
-        dxy_eef_cube=0.02,
-        dxy_cube_tgt=0.05,
-        h_bottom=0.0,
-        psi_ee=0.0,
-        psi_cube=0.0,
-    )
-    p0, s0 = compute_potential(PotentialInput(**base))
-    p1, s1 = compute_potential(PotentialInput(**{**base, "both_jaws": True, "h_bottom": 0.01}))
-    p2, s2 = compute_potential(PotentialInput(**{**base, "has_lifted": True, "h_bottom": 0.04}))
-    p3, s3 = compute_potential(PotentialInput(**{**base, "has_lifted": True, "dxy_cube_tgt": 0.0, "h_bottom": 0.02}))
-    p4, s4 = compute_potential(PotentialInput(**{**base, "has_lifted": True, "resting_inside": True, "q_grip": 0.15}))
-    p5, s5 = compute_potential(PotentialInput(**{**base, "has_lifted": True, "resting_inside": True, "fully_released": True, "dxy_eef_cube": 0.09, "hold_steps": 21}))
-    assert [s0, s1, s2, s3, s4, s5] == [0, 1, 2, 3, 4, 5]
-    assert p0 < p1 < p2 < p3 < p4 < p5 <= 7.0 + 1e-9
-
-    rew, terms, paid = compute_step_reward(
-        RewardStepInput(
-            phi_prev=p2,
-            phi_next=p3,
-            is_success=False,
-            out_of_workspace=False,
-            prev_has_lifted=True,
-            has_lifted=True,
-            lift_milestone_paid=True,
-            both_jaws=True,
-            margin_mm=5.0,
-            final_yaw=0.0,
-            any_robot_obstacle_in_step=False,
-            step_min_mon_clr_mm=40.0,
-            cube_xy_disp_mm=0.0,
-            shield_hard=False,
-            shield_vel_scale=1.0,
-            action=np.zeros(6),
-            prev_action=np.zeros(6),
-        )
-    )
-    assert paid is True
-    assert abs(sum(terms.values()) - rew) < 1e-12
-
-
-def test_ready_only_reset_and_anti_free_milestone() -> None:
+def test_ready_only_reset() -> None:
     assert RESET_STAGES == ("ready",)
     env = PureRLPickPlace20HzEnv(eval_mode=False, curriculum_enabled=True, seed_offset=25000)
     try:
@@ -198,9 +129,8 @@ def test_ready_only_reset_and_anti_free_milestone() -> None:
             obs, info = env.reset(seed=200 + k, options={"reset_stage": "ready"})
             assert obs.shape == (ACTOR_OBS_SIZE,) and np.all(np.isfinite(obs))
             assert info["reset_stage"] == "ready"
-            # Take a ZeroAction step: must NOT pay free +2.0 lift milestone
             _, rew, _, _, step_info = env.step(np.zeros(6, dtype=np.float32))
-            assert step_info["reward_terms"]["milestone"] <= 0.0
+            assert step_info["reward_terms"]["success"] == 0.0
             assert abs(sum(step_info["reward_terms"].values()) - rew) < 1e-12
         _, info = env.reset(seed=210)
         assert info["reset_stage"] == "ready"
@@ -268,251 +198,6 @@ def test_standard_sb3_sac_save_and_cpu_load(tmp_path: Path) -> None:
         env.close()
 
 
-# =============================================================================
-# Phase 2: reward ordering / anti-farming / Stage 0 continuity / collision split
-# =============================================================================
-_W = RewardWeights()
-
-
-def _phi(**overrides: Any) -> float:
-    return _pot(**overrides)[0]
-
-
-def _pot(**overrides: Any) -> tuple[float, int]:
-    base: dict[str, Any] = dict(
-        has_lifted=False,
-        resting_inside=False,
-        fully_released=False,
-        both_jaws=False,
-        hold_steps=0,
-        q_grip=0.50,
-        d3_eef_cube=0.15,
-        dxy_eef_cube=0.15,
-        dxy_cube_tgt=0.09,
-        h_bottom=0.0,
-        psi_ee=0.3,
-        psi_cube=0.0,
-    )
-    base.update(overrides)
-    return compute_potential(PotentialInput(**base))
-
-
-def _rsi(
-    phi_prev: float,
-    phi_next: float,
-    *,
-    prev_lifted: bool = False,
-    lifted: bool = False,
-    paid: bool = False,
-    jaws: bool = False,
-    success: bool = False,
-    oow: bool = False,
-    margin: float = 0.0,
-    legacy_obstacle: bool = False,
-    floor: bool = False,
-    monitor: bool = False,
-    other: bool = False,
-) -> RewardStepInput:
-    return RewardStepInput(
-        phi_prev=phi_prev,
-        phi_next=phi_next,
-        is_success=success,
-        out_of_workspace=oow,
-        prev_has_lifted=prev_lifted,
-        has_lifted=lifted,
-        lift_milestone_paid=paid,
-        both_jaws=jaws,
-        margin_mm=margin,
-        final_yaw=0.0,
-        any_robot_obstacle_in_step=legacy_obstacle,
-        step_min_mon_clr_mm=999.0,
-        cube_xy_disp_mm=0.0,
-        shield_hard=False,
-        shield_vel_scale=1.0,
-        action=np.zeros(6),
-        prev_action=np.zeros(6),
-        any_robot_floor_in_step=floor,
-        any_monitor_hit_in_step=monitor,
-        any_other_obstacle_in_step=other,
-    )
-
-
-def _episode_return(
-    states: list[dict[str, Any]],
-    phi0: float,
-    horizon: int,
-    gamma: float = 1.0,
-    weights: RewardWeights = _W,
-) -> float:
-    """Roll per-step judge states through the reward (the last state is held until ``horizon``)."""
-    total, phi_prev, prev_lifted, paid = 0.0, phi0, False, False
-    for t in range(horizon):
-        s = states[min(t, len(states) - 1)]
-        rew, terms, paid = compute_step_reward(
-            _rsi(
-                phi_prev,
-                s["phi"],
-                prev_lifted=prev_lifted,
-                lifted=bool(s.get("lifted", False)),
-                paid=paid,
-                jaws=bool(s.get("jaws", False)),
-                success=bool(s.get("success", False)),
-                oow=bool(s.get("oow", False)),
-                margin=float(s.get("margin", 0.0)),
-            ),
-            weights,
-        )
-        assert list(terms) == TERM_KEYS and abs(sum(terms.values()) - rew) < 1e-12
-        total += gamma**t * rew
-        if s.get("success") or s.get("oow"):
-            break
-        phi_prev, prev_lifted = s["phi"], bool(s.get("lifted", False))
-    return total
-
-
-def test_reward_return_ordering_invariant() -> None:
-    # Config <-> dataclass defaults stay in sync; SAC's Bellman gamma is separate from prog_gamma.
-    cfg = load_config()
-    assert RewardWeights.from_config(cfg["reward"]) == _W
-    assert _W.prog_gamma == 1.0 and float(cfg["training"]["gamma"]) == 0.99
-    assert RewardWeights.from_config({"gamma": 0.99, "collision_penalty": -2.0}).obstacle_collision_penalty == -2.0
-    with pytest.raises(KeyError):
-        RewardWeights.from_config({"not_a_weight": 1.0})
-    # Phase 2C exploration balance (config + dataclass defaults).
-    assert (_W.prog_scale, _W.smooth_diff_coef, _W.smooth_mag_coef) == (4.0, 0.005, 0.001)
-    assert float(cfg["reward"]["prog_scale"]) == 4.0 and float(cfg["reward"]["prog_gamma"]) == 1.0
-    assert float(cfg["reward"]["smooth_diff_coef"]) == 0.005 and float(cfg["reward"]["smooth_mag_coef"]) == 0.001
-    assert (_W.lift_milestone, _W.success_bonus, _W.time_penalty, _W.out_of_ws_penalty) == (3.0, 20.0, -0.02, -3.0)
-    rsi = _rsi(0.5, 0.75)
-    rsi.action = np.ones(6)
-    rew_s, terms_s, _ = compute_step_reward(rsi, _W)
-    assert list(terms_s) == TERM_KEYS and abs(sum(terms_s.values()) - rew_s) < 1e-12
-    assert terms_s["prog"] == pytest.approx(4.0 * 0.25)
-    assert terms_s["smooth_diff"] == pytest.approx(-0.005 * 6.0)
-    assert terms_s["smooth_mag"] == pytest.approx(-0.001 * 6.0)
-
-    phi_ready = _phi()
-    phi_approach = _phi(d3_eef_cube=0.03, psi_ee=0.0)
-    phi_grasp = _phi(both_jaws=True, h_bottom=0.005, d3_eef_cube=0.015, q_grip=0.10, psi_ee=0.0)
-    phi_lift = _phi(has_lifted=True, both_jaws=True, h_bottom=0.04, psi_ee=0.0, psi_cube=0.1)
-    phi_place = _phi(has_lifted=True, h_bottom=0.005, dxy_cube_tgt=0.0)
-    phi_rest = _phi(
-        has_lifted=True, resting_inside=True, q_grip=0.30, d3_eef_cube=0.04
-    )
-
-    def phi_hold(k: int) -> float:
-        return _phi(
-            has_lifted=True,
-            resting_inside=True,
-            fully_released=True,
-            q_grip=0.40,
-            dxy_eef_cube=0.09,
-            hold_steps=k,
-        )
-
-    assert phi_ready < phi_approach < 1.0 <= phi_grasp < 2.0 <= phi_lift < 3.0 < 4.0 <= phi_place < 5.0 <= phi_rest < 6.0
-    A = {"phi": phi_approach}
-    G = {"phi": phi_grasp, "jaws": True}
-    L = {"phi": phi_lift, "lifted": True, "jaws": True}
-    P = {"phi": phi_place, "lifted": True, "jaws": True}
-    R = {"phi": phi_rest, "lifted": True}
-    H = [{"phi": phi_hold(k), "lifted": True, "success": k == 21, "margin": 8.0} for k in range(1, 22)]
-    episodes = {
-        "success": [A] * 10 + [G] * 5 + [L] * 15 + [P] * 10 + [R] * 5 + H,
-        "lifted_fail": [A] * 10 + [G] * 5 + [L],  # carries the cube until the horizon
-        "grasp_no_lift": [A] * 10 + [G],
-        "approach": [A],
-        "idle": [{"phi": phi_ready}],
-        "out_of_ws": [A] * 10 + [{"phi": phi_ready, "oow": True}],
-    }
-    # Undiscounted over the training ``ready`` horizon (150) and gamma=0.99 over the eval horizon (300).
-    for horizon, gamma in ((150, 1.0), (300, 0.99)):
-        r = {k: _episode_return(v, phi_ready, horizon, gamma) for k, v in episodes.items()}
-        assert r["success"] > 2.0 * r["lifted_fail"] and r["success"] - r["lifted_fail"] > 10.0, r
-        assert r["lifted_fail"] > r["grasp_no_lift"] > r["approach"] > r["idle"] > r["out_of_ws"], r
-
-    # Anti-lift-farming: drop -> re-grasp -> re-lift is net negative (milestone pays only once).
-    phi_drop = _phi(d3_eef_cube=0.02, d_pocket=0.012, q_grip=0.10, psi_ee=0.0)
-    cycle = [
-        (phi_lift, phi_drop, True, False, False),
-        (phi_drop, phi_grasp, False, False, True),
-        (phi_grasp, phi_lift, False, True, True),
-    ]
-    cycle_sum, milestone_sum, paid = 0.0, 0.0, True
-    for p_prev, p_next, prev_l, l, jaws in cycle:
-        rew, terms, paid = compute_step_reward(
-            _rsi(p_prev, p_next, prev_lifted=prev_l, lifted=l, paid=paid, jaws=jaws), _W
-        )
-        cycle_sum += rew
-        milestone_sum += terms["milestone"]
-    assert milestone_sum == pytest.approx(_W.lift_reset_penalty)
-    hold_sum = 3 * compute_step_reward(_rsi(phi_lift, phi_lift, prev_lifted=True, lifted=True, paid=True, jaws=True), _W)[0]
-    assert cycle_sum < 0.0 and cycle_sum < hold_sum
-
-    # Stage 0: C^0-continuous in d_pocket and q_grip, bounded in [0, 0.90] < 1.0 <= Stage 1.
-    # Grid spans the far linear-ramp cut-off at d_pocket = 0.22 m (step 0.5 mm).
-    ds = np.linspace(0.0, 0.30, 601)
-    qs = np.linspace(0.0, 0.65, 131)
-    grid = np.array(
-        [[_phi(d_pocket=float(d), d3_eef_cube=0.05, q_grip=float(q), psi_ee=0.0) for q in qs] for d in ds]
-    )
-    assert grid.min() >= 0.0 and grid.max() <= 0.90 + 1e-12 and grid.max() < 1.0
-    assert grid.max() == pytest.approx(0.90)  # attained at d = 0 with closed jaws (upper bound is tight)
-    assert float(np.max(np.abs(np.diff(grid, axis=0)))) < 0.015  # Lipschitz in d_pocket (<= 30 / m)
-    assert float(np.max(np.abs(np.diff(grid, axis=1)))) < 0.006  # Lipschitz in q_grip (<= 0.96 / rad)
-
-    # Multi-scale far-approach distance term: exact formula, in [0, 0.50], strictly decreasing.
-    def dist_term(d: float) -> float:
-        return 0.25 * (1.0 - min(1.0, max(0.0, d / 0.22))) + 0.25 * float(np.exp(-12.0 * d))
-
-    assert dist_term(0.0) == pytest.approx(0.50) and 0.0 < dist_term(1.0) < 1e-5
-    far_ds = np.linspace(0.040, 0.30, 521)  # in_pocket == 0: grip term == 0.05 at q_grip = 0.50
-    far = np.array([_phi(d_pocket=float(d), q_grip=0.50, psi_ee=0.0) for d in far_ds])
-    np.testing.assert_allclose(far, [dist_term(float(d)) + 0.20 + 0.05 for d in far_ds], rtol=0.0, atol=1e-12)
-    assert np.all(np.diff(far) < 0.0)  # strictly decreasing in d_pocket over the whole far range
-    # Stronger far gradient than the former 0.50 * exp(-10 d) between 100 mm and 200 mm.
-    old_drop = 0.50 * (np.exp(-1.0) - np.exp(-2.0))
-    new_drop = _phi(d_pocket=0.10, psi_ee=0.0) - _phi(d_pocket=0.20, psi_ee=0.0)
-    assert new_drop == pytest.approx(dist_term(0.10) - dist_term(0.20)) and new_drop > 1.25 * old_drop
-    eps = 1e-9
-    for d0 in (0.008, 0.040, 0.22):
-        for q in (0.05, 0.30, 0.50):
-            assert abs(_phi(d_pocket=d0 - eps, q_grip=q) - _phi(d_pocket=d0 + eps, q_grip=q)) < 1e-6
-    for q0 in (0.05, 0.15, 0.45):
-        for d in (0.005, 0.018, 0.05):
-            assert abs(_phi(d_pocket=d, q_grip=q0 - eps) - _phi(d_pocket=d, q_grip=q0 + eps)) < 1e-6
-    stage1_min, s1 = _pot(both_jaws=True, h_bottom=0.0, d3_eef_cube=0.05, q_grip=0.0)  # no depth bonus
-    assert s1 == 1 and grid.max() < stage1_min == 1.0
-    assert _phi(d3_eef_cube=0.02) == _phi(d3_eef_cube=0.02, d_pocket=0.02)  # legacy fallback
-
-    # Collision split: floor (-0.20) vs monitor (-1.5) vs other obstacle (-1.5) + legacy fallback.
-    assert (_W.floor_collision_penalty, _W.monitor_collision_penalty, _W.obstacle_collision_penalty) == (
-        -0.20,
-        -1.5,
-        -1.5,
-    )
-    cases = [
-        ({}, 0.0),
-        ({"floor": True}, -0.20),
-        ({"monitor": True}, -1.5),
-        ({"other": True}, -1.5),
-        ({"floor": True, "legacy_obstacle": True}, -0.20),
-        ({"monitor": True, "legacy_obstacle": True}, -1.5),
-        ({"floor": True, "other": True, "legacy_obstacle": True}, -1.70),
-        ({"floor": True, "monitor": True, "other": True}, -3.20),
-        ({"legacy_obstacle": True}, -1.5),  # legacy callers: obstacle_collision_penalty
-    ]
-    for flags, expected in cases:
-        for cfg_arg in (None, _W, cfg["reward"]):
-            rew, terms, _ = compute_step_reward(_rsi(0.5, 0.5, **flags), cfg_arg)
-            assert list(terms) == TERM_KEYS
-            assert terms["collision"] == pytest.approx(expected, abs=1e-12), flags
-            assert abs(sum(terms.values()) - rew) < 1e-12
-
-
-# =============================================================================
-# Phase 2: training-only horizons (eval always 300 steps / 30.0 s)
-# =============================================================================
 @pytest.mark.parametrize("eval_mode", [True, False])
 def test_episode_horizon_is_thirty_physical_seconds(eval_mode: bool) -> None:
     env = PureRLPickPlace20HzEnv(eval_mode=eval_mode, dr_config=DRConfig.clean())

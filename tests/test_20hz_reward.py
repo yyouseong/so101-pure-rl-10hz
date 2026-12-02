@@ -1,0 +1,127 @@
+"""Closed-loop physics trajectories exercising the redesigned reward."""
+
+import mujoco
+import numpy as np
+import pytest
+
+from pure_rl.action import ACTION_SCALE_XYZ_M, DRIVER_MAX_VEL_RAD_S, MAX_JOINT_DELTA_RAD, READY_QPOS
+from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv
+from pure_rl.kinematics import CUBE_HALF, SURFACE_Z, TARGET_XY
+from pure_rl.reward import DISTANCE_WEIGHT, FAILURE_PENALTY, INNER_WIDTH, SUCCESS_BONUS, Potential, compute_step_reward
+from pure_rl.timing import DT, HOLD_STEPS_REQUIRED
+
+
+def _scripted_episode(outcome: str):
+    env = PureRLPickPlace20HzEnv(dr_config=DRConfig.clean(), obs_mode="privileged")
+    try:
+        # Simulator search found this seed gives a nearly axis-aligned cube near X = 0.28 m.
+        env.reset(seed=955)
+        arm = env.action_interface
+        scratch = mujoco.MjData(env.model)
+        results = []
+        done = False
+
+        def move(goal, steps=100, *, settle=False):
+            nonlocal done
+            for _ in range(steps):
+                if done:
+                    break
+                q = env.get_q_meas()
+                if not settle and np.max(np.abs((q - goal)[:5])) < .012 and abs(q[-1] - goal[-1]) < .03:
+                    break
+                # Test controller overdrives the driver by 30% to track a joint waypoint.
+                rate = DRIVER_MAX_VEL_RAD_S * DT * 1.3
+                delta = np.clip(goal - q, -rate, rate)
+                xyz = arm.eef_for_joints(q + delta) - arm.eef_for_joints(q)
+                action = np.r_[xyz / ACTION_SCALE_XYZ_M, delta[3:] / MAX_JOINT_DELTA_RAD]
+                _, reward, terminated, truncated, info = env.step(action)
+                results.append((reward, info))
+                done = terminated or truncated
+                assert not info["episode_collision"]
+
+        # Simulator contact search identified a shallow grip at these test-only site coordinates.
+        def waypoint(cube, grip):
+            def residual(q):
+                scratch.qpos[arm.qadr[:5]] = q
+                mujoco.mj_kinematics(env.model, scratch)
+                rotation = scratch.site_xmat[arm.sid_eef].reshape(3, 3)
+                point = scratch.site_xpos[arm.sid_eef] + rotation @ [-.012, .015, .010]
+                return np.r_[(point - cube) * 10, rotation[2, 0] - np.sin(-.3), rotation[2, 2]]
+
+            q = np.array([0.0, -.8, 1.4, -.7, np.pi / 2])
+            # Numerical test IK, including wrist orientation. The policy still uses ActionInterface.
+            for _ in range(45):
+                error = residual(q)
+                if np.linalg.norm(error) < 1e-8:
+                    break
+                jac = np.column_stack([(residual(q + axis * 1e-5) - error) * 1e5 for axis in np.eye(5)])
+                delta = np.linalg.solve(jac.T @ jac + np.eye(5) * 1e-4, -jac.T @ error)
+                q = np.clip(q + np.clip(delta, -.1, .1), *arm.ranges[:5].T)
+            assert np.linalg.norm(residual(q)) < 1e-6
+            return np.r_[q, grip]
+
+        # Waypoints, grip angles and dwell lengths were checked in this simulator trajectory.
+        spawn = env._cube_pos()
+        approach_open, pinch, release_open = .6, .055, .95
+        lift = 2 * CUBE_HALF
+        move(READY_QPOS + [0, -.3, -.2, 0, 0, approach_open - READY_QPOS[-1]])
+        move(waypoint(spawn + [0, 0, lift], approach_open))
+        move(waypoint(spawn, approach_open))
+        if outcome == "push":
+            move(waypoint(spawn + [CUBE_HALF, 0, 0], approach_open), HOLD_STEPS_REQUIRED, settle=True)
+            assert np.linalg.norm(env._cube_pos()[:2] - spawn[:2]) > 1e-6
+            assert not env.judge.ever_lifted
+            move(env.get_q_meas(), env.max_steps, settle=True)
+            assert done
+            return results
+
+        move(waypoint(spawn, pinch), 20, settle=True)
+        move(waypoint(spawn + [0, 0, lift], pinch), 60, settle=True)
+        assert env.judge.lifted
+        if outcome == "hold":
+            assert all(not info["fully_released"] for _, info in results[-HOLD_STEPS_REQUIRED:])
+            move(waypoint(spawn + [0, 0, lift], pinch), env.max_steps, settle=True)
+            assert done
+            return results
+        destination = np.r_[TARGET_XY - [.7 * CUBE_HALF, 0], SURFACE_Z + CUBE_HALF]
+        for x in np.linspace(spawn[0], destination[0], 5)[1:]:
+            move(waypoint([x, destination[1], destination[2] + lift], pinch), 30, settle=True)
+        hover = destination + [0, 0, lift - CUBE_HALF / 5]
+        move(waypoint(hover, pinch), 12, settle=True)
+        move(waypoint(hover, release_open), 28, settle=True)
+        move(waypoint(hover + [0, -.018, 0], release_open), 15, settle=True)
+        move(waypoint(destination + [0, -.018, lift], release_open), 15, settle=True)
+        move(waypoint(destination + [-.08, -.018, lift], release_open), 60)
+        assert env.judge.success and done
+        return results
+    finally:
+        env.close()
+
+
+def test_scripted_trajectory_potential_and_return() -> None:
+    success = _scripted_episode("success")
+    assert success[-1][1]["reward_terms"]["success"] == SUCCESS_BONUS
+    assert success[-1][1]["hold_steps"] == HOLD_STEPS_REQUIRED
+    assert success[-1][1]["is_success"]
+    stages = [info["stage_idx"] for _, info in success]
+    assert stages[0] == 0 and {1, 2, 4}.issubset(stages)
+    for (_, prev), (reward, info) in zip(success, success[1:]):
+        if info["stage_idx"] != prev["stage_idx"]:
+            assert info["phi"] > prev["phi"]
+        assert reward == pytest.approx(sum(info["reward_terms"].values()))
+
+    gamma = 0.99  # week11 config.yaml training.gamma
+    success_return = sum(gamma**i * r for i, (r, _) in enumerate(success))
+    for scenario in ("push", "hold"):
+        failure = _scripted_episode(scenario)
+        assert not any(info["is_success"] for _, info in failure)
+        assert sum(gamma**i * r for i, (r, _) in enumerate(failure)) < success_return
+    for stage in range(5):
+        low = Potential(stage, {"term": 0}).value
+        high = Potential(stage, {"term": 1}).value
+        assert 0 <= low == stage <= high == stage + INNER_WIDTH < stage + 1 <= 5
+    assert all(0 <= info["phi"] < 5 for _, info in success)
+
+    reward, terms = compute_step_reward(1.0, 2.0, gamma=gamma, success=False, failed=True)
+    assert terms["failure"] == -FAILURE_PENALTY
+    assert reward == pytest.approx(DISTANCE_WEIGHT * (gamma * 2 - 1) - FAILURE_PENALTY)

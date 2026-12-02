@@ -20,7 +20,7 @@ def main() -> None:
         print("environment_version:", environment.environment_version)
         print("observation:", environment.observation_space)
         print("action:", environment.action_space)
-        print("reward version:", REWARD_VERSION, "| weights:", environment.reward_weights.as_dict())
+        print("reward version:", REWARD_VERSION)
         print("episode horizon:", environment.max_steps)
         assert environment._episode_max_steps == MAX_STEPS
         assert obs.shape == (ACTOR_OBS_SIZE,) and obs.dtype == np.float32
@@ -66,9 +66,9 @@ def main() -> None:
             assert info["reset_stage"] == "ready"
             assert info["episode_max_steps"] == train_env.max_steps
             _, rew, _, _, step_info = train_env.step(np.zeros(6, dtype=np.float32))
-            assert step_info["reward_terms"]["milestone"] <= 0.0, "free lift milestone"
+            assert step_info["reward_terms"]["success"] == 0.0, "unexpected success"
             assert abs(sum(step_info["reward_terms"].values()) - rew) < 1e-12
-        print(f"train reset ready: 4/4 DEV seeds (horizon {train_env.max_steps}, ZeroAction milestone <= 0 OK)")
+        print(f"train reset ready: 4/4 DEV seeds (horizon {train_env.max_steps}, ZeroAction success term = 0 OK)")
     finally:
         train_env.close()
 

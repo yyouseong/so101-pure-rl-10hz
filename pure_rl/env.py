@@ -31,7 +31,6 @@ from .kinematics import (
     SPAWN_X,
     SPAWN_Y,
     SURFACE_Z,
-    TARGET_XY,
     SceneMonitor,
 )
 from .observation import (
@@ -44,13 +43,7 @@ from .observation import (
 from .judge import PickPlaceJudge, SimStepContacts
 from .pocket import find_grip_reference
 from .pocket import find_grip_reference
-from .reward import (
-    PotentialInput,
-    RewardStepInput,
-    RewardWeights,
-    compute_potential,
-    compute_step_reward,
-)
+from .reward import PickPlacePotential, compute_step_reward
 OFFICIAL_SEED_RANGE = (0, 10)
 
 # Empty-grip perturbation (Phase C DR / Gate 3)
@@ -282,8 +275,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.config_path = None if config_path is None else str(Path(config_path).resolve())
         self.full_config = load_config(config_path)
         self.config = self.full_config["task"]
-        self.reward_config = self.full_config["reward"]
-        self.reward_weights = RewardWeights.from_config(self.reward_config)
+        self.gamma = float(self.full_config["training"]["gamma"])
         self.environment_version = expected_version_for_obs_mode(self.obs_mode)
 
         xml_rel = self.config.get("model_xml", "models_pick_place/pick_place_scene.xml")
@@ -419,8 +411,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._cmd_queue: deque[np.ndarray] = deque([self.q_ready.copy()])
         self.judge = PickPlaceJudge()
         self._step_contacts.clear()
-        self._released_once = False
-        self._lift_milestone_paid = False
         self._episode_robot_floor = False
         self._episode_monitor_hit = False
         self._min_monitor_clear_mm = float("inf")
@@ -549,7 +539,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
             mujoco.mj_step(self.model, self.data)
         self._set_robot_pose(self.q_ready)
         mujoco.mj_forward(self.model, self.data)
-        self._lift_milestone_paid = False
         self._reset_stage = "ready"
         return self.q_ready.copy()
 
@@ -601,21 +590,17 @@ class PureRLPickPlace20HzEnv(gym.Env):
         obs = self._build_obs(q_obs, None)
         self._q_obs_last = q_obs
 
-        geo = self._judge_geometry(c)
-        geo["resting_inside"] = bool(geo["margin_mm"] >= 0 and c["cube_floor"])
-        geo["fully_released"] = not c["robot_cube"]
         obs = self._compose_obs(
             obs,
             contacts=c,
-            resting_inside=bool(geo["resting_inside"]),
-            fully_released=bool(geo["fully_released"]),
+            resting_inside=c["cube_floor"] and self.mon.target_margin_mm(self.data) >= 0.0,
+            fully_released=not c["robot_cube"],
         )
-        self._phi_prev, self._stage_idx = compute_potential(self._potential_input(geo, both_jaws), self.reward_weights)
-        self._max_stage_reached = int(self._stage_idx)
-        self._reached_grasp = bool(self._stage_idx >= 1 or both_jaws)
-        self._reached_lift = bool(self.judge.lifted)
-        self._reached_place = bool(self._stage_idx >= 3)
-        self._reached_release = bool(self._stage_idx >= 5)
+        self._potential = PickPlacePotential(
+            float(np.linalg.norm(self._cube_pos() - self._pocket_point())),
+            self._step_contacts.board_top,
+            self.action_interface.ranges[-1, 1],
+        )
 
         info = {
             "spawn_xy": (sx, sy),
@@ -687,44 +672,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         rotation = self.data.site_xmat[site].reshape(3, 3)
         return self.data.site_xpos[site] + rotation @ self.grip_reference_offset
 
-    def _judge_geometry(self, c_end: dict[str, bool]) -> dict[str, Any]:
-        tcp = self._tcp_gt()
-        cube = self._cube_pos()
-        rotation = self.data.site_xmat[self.action_interface.sid_eef].reshape(3, 3)
-        c_unit = rotation[:, 2]
-        # Reward-only grasp pocket point between the jaws (zero change to the 57D observation).
-        p_pocket = self._pocket_point()
-        return {
-            "d_pocket": float(np.linalg.norm(p_pocket - cube)),
-            "d3_eef_cube": float(np.linalg.norm(tcp - cube)),
-            "dxy_eef_cube": float(np.linalg.norm(tcp[:2] - cube[:2])),
-            "dxy_cube_tgt": float(np.linalg.norm(cube[:2] - TARGET_XY)),
-            "h_bottom": float(self.mon.cube_bottom_above_surface(self.data)),
-            "margin_mm": float(self.mon.target_margin_mm(self.data)),
-            "psi_ee": float(np.arctan2(c_unit[1], c_unit[0])),
-            "psi_cube": float(self.mon.cube_yaw(self.data)),
-            "q_grip": float(self.data.qpos[self._qadr_grip]),
-            "resting_inside": False,
-            "fully_released": False,
-        }
-
-    def _potential_input(self, geo: dict[str, Any], both_jaws: bool) -> PotentialInput:
-        return PotentialInput(
-            has_lifted=bool(self.judge.lifted),
-            resting_inside=bool(geo["resting_inside"]),
-            fully_released=bool(geo["fully_released"]),
-            both_jaws=bool(both_jaws),
-            hold_steps=int(self.judge.hold_steps),
-            q_grip=float(geo["q_grip"]),
-            d3_eef_cube=float(geo["d3_eef_cube"]),
-            dxy_eef_cube=float(geo["dxy_eef_cube"]),
-            dxy_cube_tgt=float(geo["dxy_cube_tgt"]),
-            h_bottom=float(geo["h_bottom"]),
-            psi_ee=float(geo["psi_ee"]),
-            psi_cube=float(geo["psi_cube"]),
-            d_pocket=(None if geo.get("d_pocket") is None else float(geo["d_pocket"])),
-        )
-
     def inject_cube_displacement(self, disp_m: float, rng: Optional[np.random.Generator] = None) -> bool:
         r = rng if rng is not None else self._dr_rng
         q_adr = self.mon.cube_qadr
@@ -758,8 +705,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         snap_t = self._obs_builder.make_snap(self._q_obs_last, self._prev_action)
         self._history = [snap_t, self._history[0]]
         q_obs_prev = self._q_obs_last.copy()
-        prev_action = self._prev_action.copy()
-        prev_has_lifted = bool(self.judge.lifted)
 
         q_meas = self.get_q_meas()
         res = self.action_interface.compute_target(
@@ -796,7 +741,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.judge.advance(facts)
         self._episode_robot_floor |= facts.robot_floor
         self._episode_monitor_hit |= facts.robot_monitor
-        any_robot_cube = facts.robot_cube
         any_obstacle = facts.robot_obstacle
         any_floor = facts.robot_floor
         any_monitor = facts.robot_monitor
@@ -808,7 +752,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             if (
                 self._is_latched
                 and tcp_m[2] <= EMPTY_GRIP_Z_MAX
-                and not any_robot_cube
+                and not facts.robot_cube
                 and q_m[5] >= EMPTY_GRIP_GRIP_MIN
             ):
                 disp = float(self._dr_rng.uniform(*EMPTY_GRIP_DISP_RANGE_M))
@@ -819,11 +763,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         resting_inside = self.judge.resting_inside
         fully_released = self.judge.released
         retreated = self.judge.retreated
-        geo = self._judge_geometry(c_end)
-        geo["resting_inside"] = resting_inside
-        geo["fully_released"] = fully_released
-        released_before = self._released_once
-        self._released_once |= self.judge.lifted and resting_inside and fully_released
         is_success = self.judge.success
         out_of_ws = self.judge.out_of_workspace
 
@@ -836,37 +775,24 @@ class PureRLPickPlace20HzEnv(gym.Env):
             obs, contacts=c_end, resting_inside=resting_inside, fully_released=fully_released
         )
 
-        phi_next, stage_idx = compute_potential(self._potential_input(geo, both_jaws), self.reward_weights)
-        final_yaw = float(geo["psi_cube"])
-        reward, terms, paid = compute_step_reward(
-            RewardStepInput(
-                phi_prev=self._phi_prev,
-                phi_next=phi_next,
-                is_success=is_success,
-                out_of_workspace=out_of_ws,
-                prev_has_lifted=prev_has_lifted,
-                has_lifted=bool(self.judge.lifted),
-                lift_milestone_paid=self._lift_milestone_paid,
-                both_jaws=both_jaws,
-                margin_mm=float(geo["margin_mm"]),
-                final_yaw=final_yaw,
-                any_robot_obstacle_in_step=any_obstacle,
-                step_min_mon_clr_mm=step_min_clr,
-                cube_xy_disp_mm=cube_xy_disp_mm,
-                shield_hard=res.collision_rejected,
-                shield_vel_scale=1.0,
-                action=a,
-                prev_action=prev_action,
-                any_robot_floor_in_step=bool(any_floor),
-                any_monitor_hit_in_step=bool(any_monitor),
-                any_other_obstacle_in_step=bool(any_other),
-                released_once=released_before,
-                robot_cube_contact_in_step=bool(any_robot_cube),
-            ),
-            config=self.reward_weights,
+        potential = self._potential.observe(
+            self.judge,
+            both_jaws=both_jaws,
+            cube=self._cube_pos(),
+            pocket=self._pocket_point(),
+            grip=float(self.data.qpos[self._qadr_grip]),
+            n_visible=self.n_visible,
         )
-        phi_prev_val = float(self._phi_prev)
-        self._lift_milestone_paid = paid
+        phi_next, stage_idx = potential.value, potential.stage
+        final_yaw = self.mon.cube_yaw(self.data)
+        phi_prev_val = self._phi_prev
+        reward, terms = compute_step_reward(
+            phi_prev_val,
+            phi_next,
+            gamma=self.gamma,
+            success=is_success,
+            failed=bool(self.judge.failure_reason),
+        )
         self._phi_prev = phi_next
         self._stage_idx = stage_idx
         self._max_stage_reached = max(self._max_stage_reached, int(stage_idx))
@@ -895,7 +821,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "fully_released": fully_released,
             "retreated": retreated,
             "both_jaws": both_jaws,
-            "margin_mm": float(geo["margin_mm"]),
+            "margin_mm": facts.margin_mm,
             "final_yaw_deg": float(np.degrees(final_yaw)),
             "elapsed_time_s": float(self.data.time),
             "elapsed_steps": int(self._step_count),
@@ -929,6 +855,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "spawn_yaw_rad": float(self._spawn[2]),
             "cube_xy_disp_mm": cube_xy_disp_mm,
             "reward_terms": terms,
+            "potential_terms": potential.terms,
         }
         return obs, float(reward), terminated, truncated, info
 
