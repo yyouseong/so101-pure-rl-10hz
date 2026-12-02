@@ -88,7 +88,8 @@ class PickPlacePotential:
 class GraspOutcomePenalties:
     """Compare consecutive step endpoints and latch the first placement."""
 
-    def __init__(self, cube: np.ndarray, cube_in_gripperframe: np.ndarray) -> None:
+    def __init__(self, cube: np.ndarray, cube_in_gripperframe: np.ndarray, weight: float = DISTANCE_WEIGHT) -> None:
+        self.weight = float(weight)  # default week11 distance_weight; config reward.outcome_penalty_weight for sweeps
         self.prev_xy = cube[:2].copy()
         self.prev_relative = cube_in_gripperframe.copy()
         self.has_rested_inside = False
@@ -106,11 +107,11 @@ class GraspOutcomePenalties:
         slip = 0.0
         release_displacement = 0.0
         if judge.lifted and both_jaws:
-            slip = -DISTANCE_WEIGHT * float(np.linalg.norm(cube_in_gripperframe - self.prev_relative)) / CUBE_HALF
+            slip = -self.weight * float(np.linalg.norm(cube_in_gripperframe - self.prev_relative)) / CUBE_HALF
         if self.has_rested_inside:
             displacement_m = float(np.linalg.norm(cube[:2] - self.prev_xy))
             self.release_displacement_m = (self.release_displacement_m or 0.0) + displacement_m
-            release_displacement = -DISTANCE_WEIGHT * displacement_m / CUBE_HALF
+            release_displacement = -self.weight * displacement_m / CUBE_HALF
 
         self.prev_xy[:] = cube[:2]
         self.prev_relative[:] = cube_in_gripperframe

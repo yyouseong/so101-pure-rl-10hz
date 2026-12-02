@@ -17,7 +17,7 @@ from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_worksp
 from .kinematics import SPAWN_X, SPAWN_Y, SceneMonitor
 from .latency import DRConfig
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
-from .reward import GraspOutcomePenalties, PickPlacePotential, compute_step_reward
+from .reward import DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward
 from .timing import CONTROL_HZ, DT, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -200,7 +200,11 @@ class PureRLPickPlace20HzEnv(gym.Env):
             self._step_contacts.board_top,
             self.action_interface.ranges[-1, 1],
         )
-        self._grasp_penalties = GraspOutcomePenalties(cube, self._cube_in_gripperframe(cube))
+        self._grasp_penalties = GraspOutcomePenalties(
+            cube,
+            self._cube_in_gripperframe(cube),
+            float(self.full_config.get("reward", {}).get("outcome_penalty_weight", DISTANCE_WEIGHT)),
+        )
         self._grasp_depth_m: float | None = None
         self._phi = 0.0
 
