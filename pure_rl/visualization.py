@@ -142,7 +142,7 @@ class SceneRenderer:
         cv2.drawMarker(frame, tuple(int(round(v)) for v in luv), LATCH_COLOR, cv2.MARKER_TILTED_CROSS, 14, 2)
 
         # TCP (ground truth gripper frame)
-        tcp = data.site_xpos[self.env.ik.sid_tcp].copy()
+        tcp = data.site_xpos[self.env.action_interface.sid_eef].copy()
         tuv = self._top.project(data, tcp[None, :])[0]
         cv2.drawMarker(frame, tuple(int(round(v)) for v in tuv), TCP_COLOR, cv2.MARKER_DIAMOND, 12, 2)
 

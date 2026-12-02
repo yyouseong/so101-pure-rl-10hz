@@ -87,6 +87,13 @@ class ActionInterface:
         p, r = self._base_pose(data, self.sid_base)
         return r.T @ (data.site_xpos[self.sid_eef] - p)
 
+    def eef_for_joints(self, q_meas: np.ndarray) -> np.ndarray:
+        """Reconstruct the measured gripperframe from joint feedback."""
+        d = self._ik_data
+        d.qpos[self.qadr] = q_meas
+        mujoco.mj_kinematics(self.model, d)
+        return self.eef_base(d)
+
     # ---- IK (week11 _solve_ik, generalised to the current wrist joints) -------------------
     def _solve_ik(self, qpos: np.ndarray, target_base: np.ndarray) -> tuple[np.ndarray, float]:
         d = self._ik_data

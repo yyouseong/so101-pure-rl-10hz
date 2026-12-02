@@ -23,7 +23,7 @@ import yaml
 from gymnasium import spaces
 
 from . import DEFAULT_CONFIG_PATH, PROJECT_ROOT
-from .action import DRIVER_CONTROL_HZ, FRAME_SKIP, driver_rate_limit
+from .action import ACTION_DIM, DRIVER_CONTROL_HZ, FRAME_SKIP, JOINT_NAMES, READY_QPOS, ActionInterface, driver_rate_limit
 from .timing import CONTROL_HZ, DT, EPISODE_TIME_LIMIT_S, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .kinematics import (
     CUBE_CENTER_Z,
@@ -32,7 +32,6 @@ from .kinematics import (
     SURFACE_Z,
     TARGET_XY,
     SceneMonitor,
-    SO101AnalyticalIK,
 )
 from .observation import (
     OBS_MODES,
@@ -51,25 +50,6 @@ from .reward import (
     compute_potential,
     compute_step_reward,
 )
-from .shield import (
-    ACTION_SCALE,
-    GRIP_BOUNDS_RAD,
-    MAX_TCP_LEAD_M,
-    MAX_VEL_NOMINAL,
-    MIN_MONITOR_CLEARANCE_MM,
-    PITCH_BOUNDS_RAD,
-    Q4_BOUNDS_RAD,
-    READY_GRIP_RAD,
-    READY_PITCH_RAD,
-    READY_Q4_RAD,
-    READY_TCP,
-    TCP_BOUNDS_HI,
-    TCP_BOUNDS_LO,
-    CommandState,
-    SafetyShield,
-)
-
-ACTION_DIM = 6
 OFFICIAL_SEED_RANGE = (0, 10)
 
 # Judge thresholds (§2.3)
@@ -345,43 +325,18 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.fixed_latency_ms = None if fixed_latency_ms is None else float(fixed_latency_ms)
         self.fixed_vel_scale = None if fixed_vel_scale is None else float(fixed_vel_scale)
 
-        ctrl = self.config["control"]
-        ready = self.config["ready_pose"]
-
         self.max_steps = MAX_STEPS
         self._frame_skip = FRAME_SKIP
         self._dt = DT
 
         self.model = mujoco.MjModel.from_xml_path(str(self.model_xml_path))
         self.data = mujoco.MjData(self.model)
-        self.ik = SO101AnalyticalIK(self.model)
+        self.action_interface = ActionInterface(self.model)
         self.mon = SceneMonitor(self.model)
-        self.shield = SafetyShield(
-            self.model,
-            ik=self.ik,
-            mon=self.mon,
-            dt=self._dt,
-            action_scale=np.asarray(ctrl.get("action_scale", ACTION_SCALE), dtype=np.float64),
-            max_vel=np.asarray(ctrl.get("max_vel_nominal_rad_s", MAX_VEL_NOMINAL), dtype=np.float64),
-            tcp_bounds_lo=np.asarray(ctrl.get("tcp_bounds_lo", TCP_BOUNDS_LO), dtype=np.float64),
-            tcp_bounds_hi=np.asarray(ctrl.get("tcp_bounds_hi", TCP_BOUNDS_HI), dtype=np.float64),
-            pitch_bounds_rad=(
-                float(np.radians(ctrl.get("pitch_bounds_deg", [30.0, 82.0])[0])),
-                float(np.radians(ctrl.get("pitch_bounds_deg", [30.0, 82.0])[1])),
-            ),
-            q4_bounds_rad=tuple(float(v) for v in ctrl.get("q4_bounds_rad", Q4_BOUNDS_RAD)),
-            grip_bounds_rad=tuple(float(v) for v in ctrl.get("grip_bounds_rad", GRIP_BOUNDS_RAD)),
-            max_tcp_lead_m=float(ctrl.get("max_tcp_lead_m", MAX_TCP_LEAD_M)),
-            min_monitor_clearance_mm=float(ctrl.get("min_monitor_clearance_mm", MIN_MONITOR_CLEARANCE_MM)),
-            ready_tcp=np.asarray(ready.get("tcp_m", READY_TCP), dtype=np.float64),
-            ready_pitch_rad=float(np.radians(ready.get("pitch_deg", np.degrees(READY_PITCH_RAD)))),
-            ready_q4_rad=float(ready.get("q4_rad", READY_Q4_RAD)),
-            ready_grip_rad=float(ready.get("grip_rad", READY_GRIP_RAD)),
-        )
-        self.q_ready = self.shield.q_ready.copy()
-        self._qadr_grip = int(self.ik.qadrs[5])
-        self._q_lo = self.ik.ranges[:, 0].copy()
-        self._q_hi = self.ik.ranges[:, 1].copy()
+        self.act_ids = np.array([self.model.actuator(name).id for name in JOINT_NAMES])
+        self.q_ready = READY_QPOS.copy()
+        self._qadr_grip = int(self.action_interface.qadr[-1])
+        self._q_lo, self._q_hi = self.action_interface.ranges.T
         self._timestep = float(self.model.opt.timestep)
         self._driver_dt = 1.0 / DRIVER_CONTROL_HZ
         self._driver_substeps = round(self._driver_dt / self._timestep)
@@ -392,7 +347,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._default_cube_mass = float(self.model.body_mass[self.mon.cube_bid])
         self._default_cube_inertia = self.model.body_inertia[self.mon.cube_bid].copy()
 
-        self._obs_builder = ObservationBuilder(self.ik, dt=self._dt)
+        self._obs_builder = ObservationBuilder(self.action_interface, dt=self._dt)
         if self.obs_mode == "privileged":
             self.observation_space = spaces.Box(-1.0, 1.0, shape=(PRIVILEGED_OBS_SIZE,), dtype=np.float32)
         else:
@@ -409,7 +364,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._stage_probs: dict[str, float] = {k: (1.0 if k == "ready" else 0.0) for k in RESET_STAGES}
 
         self._renderer: Optional[mujoco.Renderer] = None
-        self.cmd_state: CommandState = self.shield.make_ready_state()
         self._init_episode_state()
 
     # ------------------------------------------------------------ curriculum & DR API
@@ -480,6 +434,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._empty_grip_triggered = False
         self._rigid_q5_active = False
         self._rigid_q5_stop = 0.0
+        self.q_target = self.q_ready.copy()
         self._driver_cmd = self.q_ready.copy()
         self._cmd_queue: deque[np.ndarray] = deque([self.q_ready.copy()])
         # Judge
@@ -513,7 +468,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
 
     # --------------------------------------------------------------- sensors
     def get_q_meas(self) -> np.ndarray:
-        return (self.data.qpos[self.ik.qadrs] - self._joint_zero_bias).astype(np.float64)
+        return (self.data.qpos[self.action_interface.qadr] - self._joint_zero_bias).astype(np.float64)
 
     def _observed_q(self, q_meas: np.ndarray, both_jaws: bool) -> np.ndarray:
         q_obs = q_meas.copy()
@@ -522,13 +477,13 @@ class PureRLPickPlace20HzEnv(gym.Env):
         return q_obs
 
     def _tcp_gt(self) -> np.ndarray:
-        return self.data.site_xpos[self.ik.sid_tcp].copy()
+        return self.data.site_xpos[self.action_interface.sid_eef].copy()
 
     def _cube_pos(self) -> np.ndarray:
         return self.data.xpos[self.mon.cube_bid].copy()
 
     def _update_vision(self, *, force: bool = False) -> None:
-        tcp_meas = self.shield.fk_tcp(self.get_q_meas())
+        tcp_meas = self.action_interface.eef_for_joints(self.get_q_meas())
         gt_xy = self.data.xpos[self.mon.cube_bid][:2].copy()
         d_xy = float(np.linalg.norm(tcp_meas[:2] - gt_xy))
         in_ready = bool(tcp_meas[0] <= READY_UNLATCH_X_MAX and tcp_meas[2] >= READY_UNLATCH_Z_MIN)
@@ -610,9 +565,9 @@ class PureRLPickPlace20HzEnv(gym.Env):
 
     def _set_robot_pose(self, q_cmd: np.ndarray) -> np.ndarray:
         q_phys = np.clip(q_cmd + self._joint_zero_bias, self._q_lo, self._q_hi)
-        self.data.qpos[self.ik.qadrs] = q_phys
-        self.data.qvel[self.ik.qadrs] = 0.0
-        self.data.ctrl[self.ik.act_ids] = q_phys
+        self.data.qpos[self.action_interface.qadr] = q_phys
+        self.data.qvel[self.action_interface.dadr] = 0.0
+        self.data.ctrl[self.act_ids] = q_phys
         return q_phys
 
     def _reset_ready(self, sx: float, sy: float, syaw: float) -> np.ndarray:
@@ -624,6 +579,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             raise AssertionError("robot-cube contact at reset (ready pose must be contact-free)")
         for _ in range(self._frame_skip):
             mujoco.mj_step(self.model, self.data)
+        self._set_robot_pose(self.q_ready)
         mujoco.mj_forward(self.model, self.data)
         self._has_lifted = False
         self._lift_milestone_paid = False
@@ -659,7 +615,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._episode_max_steps = self.max_steps
 
         self.data.time = 0.0
-        self.cmd_state = self.shield.make_command_state(q_cmd_init)
+        self.q_target = q_cmd_init.copy()
         self._driver_cmd = q_cmd_init.copy()
         self._cmd_queue = deque([q_cmd_init.copy() for _ in range(max(1, self._delay_steps))])
         self._min_monitor_clear_mm = float(self.mon.min_monitor_clearance_mm(self.data))
@@ -671,7 +627,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         both_jaws = bool(c["fixed"] and c["moving"])
         q_meas = self.get_q_meas()
         q_obs = self._observed_q(q_meas, both_jaws)
-        snap0 = self._obs_builder.make_snap(q_obs, self.cmd_state.grip_cmd, self._prev_action)
+        snap0 = self._obs_builder.make_snap(q_obs, self.q_target[-1], self._prev_action)
         self._history = [snap0, snap0.copy()]  # replicate padding
         obs = self._build_obs(q_obs, None, is_first_step=True)
         self._q_obs_last = q_obs
@@ -718,13 +674,13 @@ class PureRLPickPlace20HzEnv(gym.Env):
     def _build_obs(
         self, q_obs: np.ndarray, q_obs_prev: Optional[np.ndarray], *, is_first_step: bool
     ) -> np.ndarray:
-        tcp_meas = self.shield.fk_tcp(q_obs)
+        tcp_meas = self.action_interface.eef_for_joints(q_obs)
         obs = self._obs_builder.build(
             q_meas=q_obs,
             q_meas_prev=q_obs_prev,
             tcp_meas=tcp_meas,
-            tcp_cmd=self.cmd_state.tcp_cmd,
-            grip_cmd=self.cmd_state.grip_cmd,
+            tcp_cmd=self.action_interface.eef_for_joints(self.q_target),
+            grip_cmd=self.q_target[-1],
             latched_xy=self._latched_xy,
             latched_yaw=self._latched_yaw,
             is_latched=self._is_latched,
@@ -786,23 +742,15 @@ class PureRLPickPlace20HzEnv(gym.Env):
     def _pocket_point(self) -> np.ndarray:
         """Grasp pocket point between the jaws (reward geometry / privileged teacher state only)."""
         tcp = self._tcp_gt()
-        q = self.data.qpos[self.ik.qadrs]
-        pitch = float(q[1] + q[2] + q[3])
-        c_axis = self.ik.closing_axis_world(float(q[0]), pitch, float(q[4]))
-        a_axis = self.ik.approach_axis_world(float(q[0]), pitch)
-        c_unit = c_axis / max(float(np.linalg.norm(c_axis)), 1e-9)
-        a_unit = a_axis / max(float(np.linalg.norm(a_axis)), 1e-9)
+        rotation = self.data.site_xmat[self.action_interface.sid_eef].reshape(3, 3)
+        a_unit, _, c_unit = rotation.T
         return tcp + POCKET_C_OFFSET_M * c_unit + POCKET_A_OFFSET_M * a_unit
 
     def _judge_geometry(self, c_end: dict[str, bool]) -> dict[str, Any]:
         tcp = self._tcp_gt()
         cube = self._cube_pos()
-        q = self.data.qpos[self.ik.qadrs]
-        pitch = float(q[1] + q[2] + q[3])
-        c_axis = self.ik.closing_axis_world(float(q[0]), pitch, float(q[4]))
-        a_axis = self.ik.approach_axis_world(float(q[0]), pitch)
-        c_unit = c_axis / max(float(np.linalg.norm(c_axis)), 1e-9)
-        a_unit = a_axis / max(float(np.linalg.norm(a_axis)), 1e-9)
+        rotation = self.data.site_xmat[self.action_interface.sid_eef].reshape(3, 3)
+        a_unit, _, c_unit = rotation.T
         # Reward-only grasp pocket point between the jaws (zero change to the 66D observation).
         p_pocket = tcp + POCKET_C_OFFSET_M * c_unit + POCKET_A_OFFSET_M * a_unit
         return {
@@ -812,7 +760,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "dxy_cube_tgt": float(np.linalg.norm(cube[:2] - TARGET_XY)),
             "h_bottom": float(self.mon.cube_bottom_above_surface(self.data)),
             "margin_mm": float(self.mon.target_margin_mm(self.data)),
-            "psi_ee": float(np.arctan2(c_axis[1], c_axis[0])),
+            "psi_ee": float(np.arctan2(c_unit[1], c_unit[0])),
             "psi_cube": float(self.mon.cube_yaw(self.data)),
             "q_grip": float(self.data.qpos[self._qadr_grip]),
             "resting_inside": False,
@@ -866,15 +814,17 @@ class PureRLPickPlace20HzEnv(gym.Env):
             raise ValueError("action contains NaN or infinity")
         a = np.clip(a, -1.0, 1.0)
 
-        snap_t = self._obs_builder.make_snap(self._q_obs_last, self.cmd_state.grip_cmd, self._prev_action)
+        snap_t = self._obs_builder.make_snap(self._q_obs_last, self.q_target[-1], self._prev_action)
         self._history = [snap_t, self._history[0]]
         q_obs_prev = self._q_obs_last.copy()
         prev_action = self._prev_action.copy()
         prev_has_lifted = bool(self._has_lifted)
 
-        res = self.shield.step(self.cmd_state, a, self.get_q_meas())
-        q_to = res.q_next.copy()
-        self.cmd_state = res.state
+        q_meas = self.get_q_meas()
+        res = self.action_interface.compute_target(
+            self.data.qpos, a, q_meas, self.action_interface.eef_for_joints(q_meas), self.q_target
+        )
+        self.q_target = res.q_target
 
         cube_xy_before = self.data.xpos[self.mon.cube_bid][:2].copy()
         any_robot_cube = False
@@ -886,16 +836,16 @@ class PureRLPickPlace20HzEnv(gym.Env):
 
         for k in range(1, self._frame_skip + 1):
             if self._delay_steps <= 0:
-                delayed = q_to
+                delayed = self.q_target
             else:
-                self._cmd_queue.append(q_to.copy())
+                self._cmd_queue.append(self.q_target.copy())
                 if len(self._cmd_queue) > self._delay_steps:
                     delayed = self._cmd_queue.popleft()
                 else:
                     delayed = self._cmd_queue[0]
             if (k - 1) % self._driver_substeps == 0:
                 self._driver_cmd = driver_rate_limit(self._driver_cmd, delayed, self._driver_dt)
-                self.data.ctrl[self.ik.act_ids] = np.clip(
+                self.data.ctrl[self.act_ids] = np.clip(
                     self._driver_cmd + self._joint_zero_bias, self._q_lo, self._q_hi
                 )
             mujoco.mj_step(self.model, self.data)
@@ -934,7 +884,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
 
         if self._empty_grip_armed and not self._empty_grip_triggered and not self._has_lifted:
             q_m = self.get_q_meas()
-            tcp_m = self.shield.fk_tcp(q_m)
+            tcp_m = self.action_interface.eef_for_joints(q_m)
             if (
                 self._is_latched
                 and tcp_m[2] <= EMPTY_GRIP_Z_MAX
@@ -1010,8 +960,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
                 any_robot_obstacle_in_step=any_obstacle,
                 step_min_mon_clr_mm=step_min_clr,
                 cube_xy_disp_mm=cube_xy_disp_mm,
-                shield_hard=res.shield_hard,
-                shield_vel_scale=res.shield_vel_scale,
+                shield_hard=res.collision_rejected,
+                shield_vel_scale=1.0,
                 action=a,
                 prev_action=prev_action,
                 any_robot_floor_in_step=bool(any_floor),
@@ -1065,11 +1015,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "episode_monitor_hit": bool(self._episode_monitor_hit),
             "min_monitor_clear_mm": float(self._min_monitor_clear_mm),
             "step_min_monitor_clear_mm": float(step_min_clr),
-            "shield_hard": bool(res.shield_hard),
-            "shield_vel_scale": float(res.shield_vel_scale),
-            "shield_ik_projected": bool(res.ik_projected),
-            "shield_monitor_clamped": bool(res.monitor_clamped),
-            "shield_max_vel_ratio": float(res.max_vel_ratio),
+            "ik_rejected": res.ik_rejected,
+            "collision_rejected": res.collision_rejected,
             "is_latched": bool(self._is_latched),
             "latched_xy": self._latched_xy.copy(),
             "latched_yaw": float(self._latched_yaw),

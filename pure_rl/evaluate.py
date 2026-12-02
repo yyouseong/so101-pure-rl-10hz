@@ -151,13 +151,13 @@ def _run_episode(
     obs, info = environment.reset(seed=int(seed), options={"reset_stage": "ready"})
     if step_callback is not None:
         step_callback(trial_index, int(seed), None, info)
-    q_cmd0 = environment.cmd_state.q_cmd.copy()
+    q_cmd0 = environment.q_target.copy()
     max_abs_dq_cmd = 0.0
     prev_a: Optional[np.ndarray] = None
     sq_diffs: list[float] = []
     total_reward = 0.0
-    ik_proj_steps = 0
-    mon_clamp_steps = 0
+    ik_rejected_steps = 0
+    collision_rejected_steps = 0
     injected = False
     inj_rng = np.random.default_rng([int(seed), 303])
     terminated = truncated = False
@@ -170,15 +170,15 @@ def _run_episode(
         obs, reward, terminated, truncated, info = environment.step(action)
         total_reward += float(reward)
         steps += 1
-        max_abs_dq_cmd = max(max_abs_dq_cmd, float(np.max(np.abs(environment.cmd_state.q_cmd - q_cmd0))))
+        max_abs_dq_cmd = max(max_abs_dq_cmd, float(np.max(np.abs(environment.q_target - q_cmd0))))
         if step_callback is not None:
             step_callback(trial_index, int(seed), action, info)
-        ik_proj_steps += int(bool(info.get("shield_ik_projected", False)))
-        mon_clamp_steps += int(bool(info.get("shield_monitor_clamped", False)))
+        ik_rejected_steps += int(bool(info.get("ik_rejected", False)))
+        collision_rejected_steps += int(bool(info.get("collision_rejected", False)))
 
         if empty_grip_disp_m is not None and not injected and not info.get("has_lifted", False):
             q_m = environment.get_q_meas()
-            tcp_m = environment.shield.fk_tcp(q_m)
+            tcp_m = environment.action_interface.eef_for_joints(q_m)
             if (
                 bool(info.get("is_latched", False))
                 and tcp_m[2] <= _INJECT_Z_MAX
@@ -215,8 +215,8 @@ def _run_episode(
         "reached_lift": bool(info.get("reached_lift", False)),
         "reached_place": bool(info.get("reached_place", False)),
         "reached_release": bool(info.get("reached_release", False)),
-        "ik_projected_rate": float(ik_proj_steps / max(1, steps)),
-        "monitor_clamped_steps": int(mon_clamp_steps),
+        "ik_rejected_rate": float(ik_rejected_steps / max(1, steps)),
+        "collision_rejected_steps": int(collision_rejected_steps),
         "rms_da": float(rms_da),
         "total_reward": float(total_reward),
         "empty_grip_injected": bool(injected),
@@ -280,7 +280,7 @@ def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "lift_rate": sum(r["reached_lift"] for r in rows) / n,
         "place_rate": sum(r["reached_place"] for r in rows) / n,
         "release_rate": sum(r["reached_release"] for r in rows) / n,
-        "mean_ik_projected_rate": float(np.mean([r["ik_projected_rate"] for r in rows])),
+        "mean_ik_rejected_rate": float(np.mean([r["ik_rejected_rate"] for r in rows])),
         "mean_rms_da": float(np.mean([r["rms_da"] for r in rows])),
         "mean_total_reward": float(np.mean([r["total_reward"] for r in rows])),
     }

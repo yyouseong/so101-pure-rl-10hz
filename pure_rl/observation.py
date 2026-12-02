@@ -11,9 +11,9 @@ from typing import Optional
 import numpy as np
 from gymnasium import spaces
 
-from .kinematics import SURFACE_Z, TARGET_XY, SO101AnalyticalIK
+from .action import DRIVER_MAX_VEL_RAD_S, ActionInterface
+from .kinematics import SURFACE_Z, TARGET_XY
 from .timing import DT, EPISODE_TIME_LIMIT_S, HOLD_STEPS_REQUIRED
-from .shield import GRIP_BOUNDS_RAD, MAX_TCP_LEAD_M, MAX_VEL_NOMINAL, PITCH_BOUNDS_RAD
 
 ACTOR_FRAME_DIM = 40
 HISTORY_SNAP_DIM = 13
@@ -73,7 +73,7 @@ def build_actor_frame_40d(
     is_latched: bool,
     prev_action: np.ndarray,
     elapsed_time_s: float,
-    ik: SO101AnalyticalIK,
+    ik: ActionInterface,
     dt: float = DT,
     is_first_step: bool = False,
 ) -> np.ndarray:
@@ -87,16 +87,15 @@ def build_actor_frame_40d(
         dq_norm = np.zeros(6, dtype=np.float64)
     else:
         q_prev = np.asarray(q_meas_prev, dtype=np.float64).reshape(6)
-        dq_norm = np.clip(((q - q_prev) / float(dt)) / MAX_VEL_NOMINAL, -1.0, 1.0)
+        dq_norm = np.clip(((q - q_prev) / float(dt)) / DRIVER_MAX_VEL_RAD_S, -1.0, 1.0)
     tcp_norm = lin_norm(tcp, WS_LO, WS_HI)
 
     pitch_meas = float(q[1] + q[2] + q[3])
-    pitch_norm = float(lin_norm(pitch_meas, PITCH_BOUNDS_RAD[0], PITCH_BOUNDS_RAD[1]))
-    c = ik.closing_axis_world(float(q[0]), pitch_meas, float(q[4]))
-    psi_ee = float(np.arctan2(c[1], c[0]))
+    pitch_norm = float(np.sin(pitch_meas))
+    psi_ee = float(q[0] + q[4])
 
-    track = np.clip((np.asarray(tcp_cmd, dtype=np.float64).reshape(3) - tcp) / MAX_TCP_LEAD_M, -1.0, 1.0)
-    grip_norm = float(lin_norm(grip_cmd, GRIP_BOUNDS_RAD[0], GRIP_BOUNDS_RAD[1]))
+    track = np.clip((np.asarray(tcp_cmd, dtype=np.float64).reshape(3) - tcp) / (WS_HI - WS_LO), -1.0, 1.0)
+    grip_norm = float(lin_norm(grip_cmd, *ik.ranges[-1]))
     lxy_norm = lin_norm(lxy, WS_LO[:2], WS_HI[:2])
     yaw4 = [np.cos(4.0 * latched_yaw), np.sin(4.0 * latched_yaw)]
     rel_cube_tcp = np.clip((lxy - tcp[:2]) / 0.20, -1.0, 1.0)
@@ -127,13 +126,13 @@ def build_actor_frame_40d(
 
 
 def build_history_snap_13d(
-    q_meas: np.ndarray, grip_cmd: float, prev_action: np.ndarray, ik: SO101AnalyticalIK
+    q_meas: np.ndarray, grip_cmd: float, prev_action: np.ndarray, ik: ActionInterface
 ) -> np.ndarray:
     """``snap(k) = [q_meas_norm(k) (6), grip_cmd_norm(k) (1), a_{k-1} (6)]``."""
     q = np.asarray(q_meas, dtype=np.float64).reshape(6)
     snap = np.concatenate([
         lin_norm(q, ik.ranges[:, 0], ik.ranges[:, 1]),
-        [float(lin_norm(grip_cmd, GRIP_BOUNDS_RAD[0], GRIP_BOUNDS_RAD[1]))],
+        [float(lin_norm(grip_cmd, *ik.ranges[-1]))],
         np.clip(np.asarray(prev_action, dtype=np.float64).reshape(6), -1.0, 1.0),
     ])
     assert snap.shape == (HISTORY_SNAP_DIM,)
@@ -216,7 +215,7 @@ def build_privileged_extra_25d(
 class ObservationBuilder:
     """Week-11-style builder producing a single 1D 66D ``float32`` observation vector."""
 
-    def __init__(self, ik: SO101AnalyticalIK, dt: float = DT) -> None:
+    def __init__(self, ik: ActionInterface, dt: float = DT) -> None:
         self.ik = ik
         self.dt = float(dt)
         self.space = spaces.Box(-1.0, 1.0, shape=(OBSERVATION_SIZE,), dtype=np.float32)

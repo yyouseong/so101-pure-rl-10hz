@@ -14,8 +14,8 @@ Loop (deadline-locked 20 Hz, max 30 s):
     2. vision: ``vision.update_latch(det, tcp_meas[:2], force=(in_ready and area_ok))``
     3. 66D observation with the *same* ``ObservationBuilder`` as ``PureRLPickPlace20HzEnv``
     4. ``model.predict(obs_66d, deterministic=True)``
-    5. shared ``SafetyShield.step`` (the env's own shield instance -> identical parameters)
-    6. 5-tick (100 Hz) LINEAR interpolation q_cmd_prev -> q_next (min-jerk forbidden)
+    5. shared ``ActionInterface``
+    6. publish the joint target to the 100 Hz driver
     7. vision termination: released & retreated & cube in target & frame jump < 3 mm,
        ``hold_steps >= 21`` (2.00 s) with 1-frame jitter pause, or 30 s timeout
 
@@ -67,11 +67,10 @@ from .env import (
     DRConfig,
     PureRLPickPlace20HzEnv,
 )
-from .kinematics import SURFACE_Z, SceneMonitor, SO101AnalyticalIK
+from .kinematics import SURFACE_Z, SceneMonitor
 from .observation import OBSERVATION_SIZE, WS_HI, WS_LO
-from .action import DRIVER_CONTROL_HZ
+from .action import DRIVER_CONTROL_HZ, DRIVER_MAX_VEL_RAD_S, ActionInterface, driver_rate_limit
 from .timing import CONTROL_HZ, DT
-from .shield import MAX_VEL_NOMINAL, CommandState
 
 from real_deploy.homography_calib import (  # noqa: E402
     HSV_COLOR_PRESETS,
@@ -149,7 +148,7 @@ class PureRLControllerConfig:
                 raise ValueError("override_max_vel_rad_s must have 6 entries")
             self.override_max_vel_rad_s = v
         eff = self.effective_max_vel_rad_s
-        if self.driver_mode == "arm_io" and bool(np.any(eff < MAX_VEL_NOMINAL - 1e-9)):
+        if self.driver_mode == "arm_io" and bool(np.any(eff < DRIVER_MAX_VEL_RAD_S - 1e-9)):
             raise ValueError(
                 "arm_io is only allowed with max_vel_rad_s >= [1.0, 1.0, 1.0, 1.5, 2.0, 2.0] rad/s "
                 f"(got {eff.tolist()}); the 20 Hz policy was trained for the arm_driver speed profile."
@@ -176,11 +175,11 @@ class PureRLControllerConfig:
 class ZeroLoopholeJudge:
     """Per-substep accumulation, push/drag lift reset, 2-step lift streak, 21-step hold."""
 
-    def __init__(self, model: mujoco.MjModel, ik: SO101AnalyticalIK, mon: SceneMonitor) -> None:
+    def __init__(self, model: mujoco.MjModel, ik: ActionInterface, mon: SceneMonitor) -> None:
         self.model = model
         self.ik = ik
         self.mon = mon
-        self._qadr_grip = int(ik.qadrs[5])
+        self._qadr_grip = int(ik.qadr[5])
         self.reset()
 
     def reset(self) -> None:
@@ -246,7 +245,7 @@ class ZeroLoopholeJudge:
             self.has_lifted = True
             self.ever_lifted = True
 
-        tcp = data.site_xpos[self.ik.sid_tcp].copy()
+        tcp = data.site_xpos[self.ik.sid_eef].copy()
         cube = data.xpos[self.mon.cube_bid].copy()
         self.margin_mm = float(self.mon.target_margin_mm(data))
         resting_inside = bool(self.margin_mm >= 0.0 and self.mon.resting_on_floor(data))
@@ -287,7 +286,7 @@ class PureRLLoopbackBackend:
 
     * physics/model/spawn: an internal Clean ``PureRLPickPlace20HzEnv`` (nominal scene)
     * driver chain per 2 ms substep: latency queue (``round(latency_ms / 2 ms)``) ->
-      ``vel_scale * MAX_VEL_NOMINAL`` rate limiter -> ``data.ctrl``
+      ``vel_scale * DRIVER_MAX_VEL_RAD_S`` rate limiter -> ``data.ctrl``
     * camera: ``MuJoCoStretchedTopCam`` 1280x720 -> 640x480 + lighting +-20 % + noise sigma 8
     * judge: ``ZeroLoopholeJudge`` (identical rules to the env)
     * optional rigid-cube encoder stop: ``q_meas[5] = max(q_meas[5], rigid_q5_fixed_rad)``
@@ -317,7 +316,7 @@ class PureRLLoopbackBackend:
         )
         self.model = self.env.model
         self.data = self.env.data
-        self.ik = self.env.ik
+        self.ik = self.env.action_interface
         self.mon = self.env.mon
         self.q_ready = self.env.q_ready.copy()
         self.timestep = float(self.model.opt.timestep)
@@ -326,7 +325,7 @@ class PureRLLoopbackBackend:
         self.vel_scale = float(vel_scale)
         self.rigid_q5_fixed_rad = None if rigid_q5_fixed_rad is None else float(rigid_q5_fixed_rad)
         self._delay_steps = int(round((self.latency_ms * 1e-3) / self.timestep))
-        self._max_step = self.vel_scale * self.env.shield.max_vel * self.timestep
+        self._driver_phase = 0
 
         mujoco.mj_forward(self.model, self.data)
         self.homography: HomographyCalibrator = calibrate_from_mujoco_camera(
@@ -367,6 +366,7 @@ class PureRLLoopbackBackend:
         self._last_target = self.q_ready.copy()
         self._t0 = float(self.data.time)
         self._settle_extra_s = 0.0
+        self._driver_phase = 0
         self.judge.reset()
         self.torque_enabled = True
         return self._spawn
@@ -382,7 +382,7 @@ class PureRLLoopbackBackend:
 
     # ------------------------------------------------------------- RobotBackend
     def get_joint_positions(self) -> np.ndarray:
-        q = self.data.qpos[self.ik.qadrs].astype(np.float64).copy()
+        q = self.data.qpos[self.ik.qadr].astype(np.float64).copy()
         if self.rigid_q5_fixed_rad is not None:
             c = self.mon.contacts(self.data)
             if c["fixed"] and c["moving"]:
@@ -408,8 +408,10 @@ class PureRLLoopbackBackend:
                     delayed = self._cmd_queue.popleft()
                 else:
                     delayed = self._cmd_queue[0]
-            self._driver_cmd = self._driver_cmd + np.clip(delayed - self._driver_cmd, -self._max_step, self._max_step)
-            self.data.ctrl[self.ik.act_ids] = np.clip(self._driver_cmd, self.ik.ranges[:, 0], self.ik.ranges[:, 1])
+            if self._driver_phase == 0:
+                self._driver_cmd = driver_rate_limit(self._driver_cmd, delayed, self.env._driver_dt)
+                self.data.ctrl[self.env.act_ids] = self._driver_cmd
+            self._driver_phase = (self._driver_phase + 1) % self.env._driver_substeps
             mujoco.mj_step(self.model, self.data)
             self.judge.substep(self.data, self.get_time_s())
 
@@ -499,8 +501,8 @@ class PureRLEpisodeResult:
     hold_steps: int
     effective_min_area_px: float
     init_contour_area_px: float
-    shield_hard_steps: int = 0
-    shield_vel_scaled_steps: int = 0
+    collision_rejected_steps: int = 0
+    ik_rejected_steps: int = 0
     deadline_overruns: int = 0
     vision_margin_mm: float = -99.0
     sim_metrics: dict[str, Any] = field(default_factory=dict)
@@ -532,12 +534,10 @@ class PureRLRealController:
         self.vision = vision
         self.log = logger or (lambda _msg: None)
 
-        # Reference env: borrow its shield / IK / observation builder so the controller uses the
-        # exact same parameters as training (config.yaml), not a hand-copied duplicate.
+        # Share the model, action interface and observation builder with the environment.
         self._ref_env = PureRLPickPlace20HzEnv(config_path=config_path, eval_mode=True)
         self.environment_version = self._ref_env.environment_version
-        self.ik = self._ref_env.ik
-        self.shield = self._ref_env.shield
+        self.ik = self._ref_env.action_interface
         self.obs_builder = self._ref_env._obs_builder
         self.q_ready = self._ref_env.q_ready.copy()
         self._lo = self.ik.ranges[:, 0].copy()
@@ -578,14 +578,14 @@ class PureRLRealController:
 
     def _check_target(self, q: np.ndarray) -> None:
         if not np.all(np.isfinite(q)):
-            raise SafetyViolationError("Non-finite joint target from shield")
+            raise SafetyViolationError("Non-finite joint target")
         if np.any(q < self._lo - 1e-6) or np.any(q > self._hi + 1e-6):
             raise SafetyViolationError(f"Joint target out of range: {np.round(q, 4).tolist()}")
 
     def _move_to_ready(self, backend: Any, q_from: np.ndarray, *, is_dry: bool) -> None:
         """Setup-only linear move (half nominal speed) to the trained ready pose."""
         dq = np.abs(self.q_ready - q_from)
-        vmax = self.config.move_to_ready_speed_frac * np.minimum(MAX_VEL_NOMINAL, self.config.effective_max_vel_rad_s)
+        vmax = self.config.move_to_ready_speed_frac * np.minimum(DRIVER_MAX_VEL_RAD_S, self.config.effective_max_vel_rad_s)
         dur = max(1.0, float(np.max(dq / np.maximum(vmax, 1e-6))))
         n = max(1, int(math.ceil(dur * self.config.publish_hz)))
         t_start = time.monotonic()
@@ -628,8 +628,8 @@ class PureRLRealController:
         hold_steps = 0
         eff_area = ADAPTIVE_AREA_CLIP_PX[1]
         init_area = 0.0
-        shield_hard_steps = 0
-        shield_vel_steps = 0
+        collision_rejected_steps = 0
+        ik_rejected_steps = 0
         overruns = 0
         vision_margin = -99.0
         t = 0
@@ -644,8 +644,8 @@ class PureRLRealController:
                 hold_steps=hold_steps,
                 effective_min_area_px=float(eff_area),
                 init_contour_area_px=float(init_area),
-                shield_hard_steps=shield_hard_steps,
-                shield_vel_scaled_steps=shield_vel_steps,
+                collision_rejected_steps=collision_rejected_steps,
+                ik_rejected_steps=ik_rejected_steps,
                 deadline_overruns=overruns,
                 vision_margin_mm=float(vision_margin),
                 step_log=step_log,
@@ -658,13 +658,11 @@ class PureRLRealController:
             if far_from_ready and cfg.move_to_ready_first and not is_dry:
                 self._move_to_ready(backend, q_init, is_dry=is_dry)
                 far_from_ready = False
-            cmd: CommandState = (
-                self.shield.make_command_state(q_init) if (far_from_ready and is_dry) else self.shield.make_ready_state()
-            )
+            q_target = q_init.copy() if far_from_ready and is_dry else self.q_ready.copy()
 
             # ---- init observation + adaptive area threshold ----
             self.vision.reset_latch()
-            init_det = self._init_observation(backend, cmd.q_cmd, is_dry=is_dry)
+            init_det = self._init_observation(backend, q_target, is_dry=is_dry)
             if not init_det.detected:
                 return _result(False, "initial_cube_not_detected", backend.get_time_s())
             init_area = float(init_det.contour_area_px)
@@ -672,7 +670,7 @@ class PureRLRealController:
             self.vision.latch.min_area_px = eff_area
             q0 = np.asarray(backend.get_joint_positions(), dtype=np.float64)
             # == env.reset() forced latch: obs_0 uses exactly this (5-frame median, is_latched=False)
-            init_latch = self.vision.update_latch(init_det, self.shield.fk_tcp(q0)[:2], force=True)
+            init_latch = self.vision.update_latch(init_det, self.ik.eef_for_joints(q0)[:2], force=True)
             self.log(
                 f"[Init] cube=({init_det.x_m * 1000:.1f}, {init_det.y_m * 1000:.1f}) mm "
                 f"area={init_area:.1f}px -> effective_min_area_px={eff_area:.1f}"
@@ -692,12 +690,12 @@ class PureRLRealController:
                 step_t0 = loop_t0 + t * DT
                 backend.check_watchdog()
                 q_meas = np.asarray(backend.get_joint_positions(), dtype=np.float64).reshape(6)
-                tcp_meas = self.shield.fk_tcp(q_meas)
+                tcp_meas = self.ik.eef_for_joints(q_meas)
                 if float(backend.get_time_s()) >= cfg.max_time_s:
                     break
                 if not hist:
                     # replicate padding (identical to env.reset)
-                    snap0 = self.obs_builder.make_snap(q_meas, cmd.grip_cmd, prev_action)
+                    snap0 = self.obs_builder.make_snap(q_meas, q_target[-1], prev_action)
                     hist = [snap0, snap0.copy()]
 
                 # ---- 2. vision latch update ----
@@ -758,8 +756,8 @@ class PureRLRealController:
                     q_meas=q_meas,
                     q_meas_prev=q_prev,
                     tcp_meas=tcp_meas,
-                    tcp_cmd=cmd.tcp_cmd,
-                    grip_cmd=cmd.grip_cmd,
+                    tcp_cmd=self.ik.eef_for_joints(q_target),
+                    grip_cmd=q_target[-1],
                     latched_xy=np.asarray(lat_xy, dtype=np.float64),
                     latched_yaw=float(lat_yaw),
                     is_latched=bool(is_latched),
@@ -774,23 +772,19 @@ class PureRLRealController:
                 a = self._predict(obs66)
 
                 # history push: snap(t) with a_{t-1} (env.step order)
-                snap_t = self.obs_builder.make_snap(q_meas, cmd.grip_cmd, prev_action)
+                snap_t = self.obs_builder.make_snap(q_meas, q_target[-1], prev_action)
                 hist = [snap_t, hist[0]]
 
-                # ---- 5. shared safety shield ----
-                res = self.shield.step(cmd, a, q_meas)
-                q_from = cmd.q_cmd.copy()
-                q_to = res.q_next.copy()
-                self._check_target(q_to)
-                cmd = res.state
-                shield_hard_steps += int(res.shield_hard)
-                shield_vel_steps += int(res.shield_vel_scale < 1.0)
+                qpos = self._ref_env.data.qpos
+                qpos[self.ik.qadr] = q_meas
+                res = self.ik.compute_target(qpos, a, q_meas, tcp_meas, q_target)
+                q_target = res.q_target
+                self._check_target(q_target)
+                collision_rejected_steps += int(res.collision_rejected)
+                ik_rejected_steps += int(res.ik_rejected)
 
-                # ---- 6. 5-tick 100 Hz linear interpolation ----
-                n_ticks = cfg.ticks_per_step
-                for k in range(1, n_ticks + 1):
-                    q_k = q_from + (k / n_ticks) * (q_to - q_from)
-                    self._publish(backend, q_k, deadline=step_t0 + k * cfg.tick_dt_s, is_dry=is_dry)
+                for k in range(1, cfg.ticks_per_step + 1):
+                    self._publish(backend, q_target, deadline=step_t0 + k * cfg.tick_dt_s, is_dry=is_dry)
                 if not is_sim and time.monotonic() > step_t0 + DT + 0.010:
                     overruns += 1
                     loop_t0 = time.monotonic() - (t + 1) * DT  # re-anchor after an overrun
@@ -802,8 +796,8 @@ class PureRLRealController:
                         "a": [round(float(x), 4) for x in a],
                         "latched": bool(is_latched),
                         "det_area_px": round(float(det.contour_area_px), 1),
-                        "shield_hard": bool(res.shield_hard),
-                        "s_vel": round(float(res.shield_vel_scale), 4),
+                        "collision_rejected": res.collision_rejected,
+                        "ik_rejected": res.ik_rejected,
                         "hold": hold_steps,
                     })
                 prev_action = a
@@ -960,7 +954,7 @@ def run_real(args: argparse.Namespace) -> int:
         print(
             f"[Real] success={res.success} reason={res.reason} elapsed={res.elapsed_time_s:.2f}s "
             f"steps={res.n_steps} hold={res.hold_steps} eff_area={res.effective_min_area_px:.1f}px "
-            f"shield_hard={res.shield_hard_steps} vel_scaled={res.shield_vel_scaled_steps} "
+            f"collision_rejected={res.collision_rejected_steps} ik_rejected={res.ik_rejected_steps} "
             f"overruns={res.deadline_overruns} margin={res.vision_margin_mm:+.1f}mm rms_da={res.rms_da:.3f}",
             flush=True,
         )

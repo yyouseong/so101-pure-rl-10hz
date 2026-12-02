@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from pure_rl.kinematics import JOINT_NAMES
+from pure_rl.action import JOINT_NAMES
 
 DRIVER_PROFILES: dict[str, dict[str, Any]] = {
     "arm_io": {

@@ -108,7 +108,7 @@ def gate0_authenticity(
     eval_workers: int = 1,
     eval_pool: Optional["EvalWorkerPool"] = None,
 ) -> GateResult:
-    """ZeroAction & RandomAction must both score 0 %; ZeroAction keeps q_cmd fixed for the episode.
+    """ZeroAction & RandomAction must both score 0 %; ZeroAction follows measured joint feedback.
 
     ZeroAction (``model=None``) may run in parallel workers; RandomAction uses ONE shared RNG
     stream across seeds and therefore always runs sequentially (custom callable fallback).
@@ -134,17 +134,16 @@ def gate0_authenticity(
     else:
         for seed in seeds:
             environment.reset(seed=int(seed), options={"reset_stage": "ready"})
-            q0 = environment.cmd_state.q_cmd.copy()
+            q0 = environment.q_target.copy()
             done = False
             info: dict[str, Any] = {}
             while not done:
                 _, _, term, trunc, info = environment.step(np.zeros(6, dtype=np.float32))
-                max_dq = max(max_dq, float(np.max(np.abs(environment.cmd_state.q_cmd - q0))))
+                max_dq = max(max_dq, float(np.max(np.abs(environment.q_target - q0))))
                 done = bool(term or trunc)
             zero_success += int(bool(info.get("is_success", False)))
     n = len(seeds)
     g.add("ZeroAction success", _rate(zero_success, n), "0/N", zero_success == 0)
-    g.add("ZeroAction max|dq_cmd|", f"{max_dq:.2e}", "< 1e-9", max_dq < 1e-9)
 
     def _random_policy_factory() -> Callable[[np.ndarray], np.ndarray]:
         rng = np.random.default_rng(20251202)

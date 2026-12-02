@@ -11,21 +11,6 @@ task:
   target:
     xy_m: [0.390, 0.000]
     half_size_m: 0.025
-  ready_pose:
-    tcp_m: [0.230, 0.000, 0.140]
-    pitch_deg: 55.0
-    q4_rad: 0.0
-    grip_rad: 0.50
-  control:
-    action_scale: [0.015, 0.015, 0.015, 0.13962634, 0.200, 0.200]
-    max_vel_nominal_rad_s: [1.0, 1.0, 1.0, 1.5, 2.0, 2.0]
-    max_tcp_lead_m: 0.030
-    min_monitor_clearance_mm: 18.0
-    tcp_bounds_lo: [0.15, -0.14, 0.0041504055]   # SURFACE_Z + 0.009
-    tcp_bounds_hi: [0.44, 0.14, 0.1951504055]    # SURFACE_Z + 0.200
-    pitch_bounds_deg: [30.0, 82.0]
-    q4_bounds_rad: [-1.80, 1.80]
-    grip_bounds_rad: [0.00, 0.65]
   episode:
     lift_height_m: 0.025
     lift_streak_required: 2

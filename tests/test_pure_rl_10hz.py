@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import mujoco
 import numpy as np
 import pytest
 import torch
@@ -16,6 +17,7 @@ from stable_baselines3.common.logger import Logger
 
 import pure_rl.evaluate as evaluate_mod
 from pure_rl import gates as G
+from pure_rl.action import FRAME_SKIP, READY_QPOS, driver_rate_limit
 from pure_rl.curriculum import FIRST_LEVEL, LEVELS, PHASE_B_LEVEL, PHASE_C_LEVEL, GatedCurriculum, entropy_floor
 from pure_rl.env import (
     DRConfig,
@@ -83,10 +85,9 @@ def test_zero_action_invariant_and_zero_success() -> None:
     env = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
         obs, _ = env.reset(seed=105)
-        q0 = env.cmd_state.q_cmd.copy()
+        np.testing.assert_array_equal(env.get_q_meas(), READY_QPOS)
         for _ in range(30):
             obs, rew, term, trunc, info = env.step(np.zeros(6, dtype=np.float32))
-            assert float(np.max(np.abs(env.cmd_state.q_cmd - q0))) < 1e-9
             assert abs(sum(info["reward_terms"].values()) - rew) < 1e-12
             assert not info["is_success"]
             assert not term and not trunc
@@ -94,19 +95,48 @@ def test_zero_action_invariant_and_zero_success() -> None:
         env.close()
 
 
-def test_shield_resync_and_monitor_clearance() -> None:
-    env = PureRLPickPlace20HzEnv(eval_mode=True)
+def test_action_uses_measured_joints_and_driver_ticks(monkeypatch) -> None:
+    env = PureRLPickPlace20HzEnv()
     try:
         env.reset(seed=102)
-        rng = np.random.default_rng(7)
-        for _ in range(25):
-            a = rng.uniform(-1.0, 1.0, size=6).astype(np.float32)
-            _, rew, term, trunc, info = env.step(a)
-            fk_tcp = env.shield.fk_tcp(env.cmd_state.q_cmd)
-            assert np.allclose(env.cmd_state.tcp_cmd, fk_tcp, atol=1e-6)
-            assert abs(sum(info["reward_terms"].values()) - rew) < 1e-12
-            if term or trunc:
-                break
+        action = np.array([0, 0, 0, 0, 0, 1.0])
+        q_meas = env.get_q_meas()
+        initial_ctrl = env.data.ctrl[env.act_ids].copy()
+        env.q_target = env.action_interface.ranges[:, 0].copy()
+        expected = env.action_interface.compute_target(
+            env.data.qpos, action, q_meas, env.action_interface.eef_base(env.data)
+        )
+        commands = []
+        step = mujoco.mj_step
+
+        def record(model, data):
+            commands.append(data.ctrl[env.act_ids].copy())
+            step(model, data)
+
+        monkeypatch.setattr(mujoco, "mj_step", record)
+        _, _, _, _, info = env.step(action)
+        assert not info["ik_rejected"] and not info["collision_rejected"]
+        np.testing.assert_allclose(env.q_target, expected.q_target)
+        assert len(commands) == FRAME_SKIP
+        command = initial_ctrl
+        for index, actual in enumerate(commands):
+            if index % env._driver_substeps == 0:
+                command = driver_rate_limit(command, env.q_target, env._driver_dt)
+            np.testing.assert_allclose(actual, command)
+    finally:
+        env.close()
+
+
+def test_action_collision_rejection_keeps_previous_target(monkeypatch) -> None:
+    env = PureRLPickPlace20HzEnv()
+    try:
+        env.reset(seed=102)
+        previous = env.q_target.copy()
+        monkeypatch.setattr(env.action_interface, "touches_environment", lambda *args: True)
+        _, _, _, _, info = env.step(np.ones(6))
+        assert info["collision_rejected"]
+        assert not info["episode_collision"]
+        np.testing.assert_array_equal(env.q_target, previous)
     finally:
         env.close()
 
@@ -684,7 +714,7 @@ def test_parallel_eval_bit_identical(tmp_path: Path) -> None:
                 eval_pool=pool,
             )
             assert r0_par == r0_seq and s0_par == s0_seq
-            assert all(r["max_abs_dq_cmd"] < 1e-9 for r in r0_par)
+            assert all(not r["is_success"] for r in r0_par)
             # Sealed seeds stay sealed inside workers too.
             with pytest.raises(ValueError):
                 evaluate_policy_on_seeds(

@@ -29,7 +29,7 @@ from pure_rl.real_controller import (
     PureRLRealController,
     load_policy_for_deploy,
 )
-from pure_rl.shield import MAX_VEL_NOMINAL
+from pure_rl.action import DRIVER_MAX_VEL_RAD_S
 from pure_rl.timing import DT
 from pure_rl.visualization import EpisodeVideoWriter, SceneRenderer, hud_lines, submission_frame
 from real_deploy.hybrid_vision import VisionDetection
@@ -353,9 +353,9 @@ def test_arm_io_default_speed_is_refused() -> None:
     with pytest.raises(ValueError, match="arm_io"):
         PureRLControllerConfig(driver_mode="arm_io")
     with pytest.raises(ValueError, match="arm_io"):
-        PureRLControllerConfig(driver_mode="arm_io", override_max_vel_rad_s=tuple(0.99 * MAX_VEL_NOMINAL))
-    ok = PureRLControllerConfig(driver_mode="arm_io", override_max_vel_rad_s=tuple(MAX_VEL_NOMINAL))
-    assert np.allclose(ok.effective_max_vel_rad_s, MAX_VEL_NOMINAL)
+        PureRLControllerConfig(driver_mode="arm_io", override_max_vel_rad_s=tuple(0.99 * DRIVER_MAX_VEL_RAD_S))
+    ok = PureRLControllerConfig(driver_mode="arm_io", override_max_vel_rad_s=tuple(DRIVER_MAX_VEL_RAD_S))
+    assert np.allclose(ok.effective_max_vel_rad_s, DRIVER_MAX_VEL_RAD_S)
     assert PureRLControllerConfig().driver_mode == "arm_driver"
 
 
@@ -549,7 +549,7 @@ class _LockstepEnvBackend:
             self.ctrl_q_to.append(np.asarray(q6, dtype=np.float64).copy())
             obs, _, _, _, _ = self.env.step(self.policy.actions[-1])
             self.env_obs.append(obs)
-            self.env_q_cmd.append(self.env.cmd_state.q_cmd.copy())
+            self.env_q_cmd.append(self.env.q_target.copy())
 
 
 @pytest.mark.parametrize("seed", [101, 117])
@@ -574,7 +574,7 @@ def test_observation_parity_env_vs_real_controller(seed: int) -> None:
         assert ctrl_obs.shape == env_obs.shape == (n_steps, OBSERVATION_SIZE)
         assert ctrl_obs.dtype == env_obs.dtype == np.float32
         np.testing.assert_allclose(ctrl_obs, env_obs, rtol=0.0, atol=1e-6)
-        # the shared shield produced the same joint command on both sides
+        # the shared action interface produced the same joint command on both sides
         np.testing.assert_allclose(
             np.asarray(backend.ctrl_q_to), np.asarray(backend.env_q_cmd), rtol=0.0, atol=1e-9
         )
