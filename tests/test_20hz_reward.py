@@ -213,13 +213,13 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
         placed = potential.place_pose
         judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
         potential.observe(
-            judge, both_jaws=True, cube=placed, tcp=placed, cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
+            judge, both_jaws=True, cube=placed, jaw_mid=placed, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
         )
 
         for _ in range(HOLD_STEPS_REQUIRED):
             judge.advance(StepFacts(cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
             holding = potential.observe(
-                judge, both_jaws=False, cube=placed, tcp=placed, cube_in_gripperframe=np.zeros(3), grip=(lower + upper) / 2,
+                judge, both_jaws=False, cube=placed, jaw_mid=placed, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=(lower + upper) / 2,
                 n_visible=N_VISIBILITY_RAYS,
             )
             assert holding.stage == 3 and holding.terms["opening"] == pytest.approx(0.5)
@@ -241,7 +241,7 @@ def test_grip_hold_potential_measures_net_slip_in_the_gripperframe() -> None:
 
         def observe(cube):
             return potential.observe(
-                judge, both_jaws=True, cube=cube, tcp=cube,
+                judge, both_jaws=True, cube=cube, jaw_mid=cube, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3),
                 cube_in_gripperframe=env._cube_in_gripperframe(cube), grip=0.0, n_visible=0,
             )
 
@@ -296,7 +296,7 @@ def test_squeeze_rewards_closing_after_both_jaw_contact() -> None:
 
     def grasp(grip):
         return potential.observe(
-            judge, both_jaws=True, cube=cube, tcp=cube, cube_in_gripperframe=np.zeros(3), grip=grip, n_visible=0,
+            judge, both_jaws=True, cube=cube, jaw_mid=cube, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=grip, n_visible=0,
         )
 
     assert grasp(0.5).terms["squeeze"] == pytest.approx(0.0)  # grasp angle latched
@@ -374,5 +374,28 @@ def test_visited_state_resets_replay_the_policys_own_stage_entries(successful_tr
             _, info = env.reset()
             starts.add(info["reset_stage"])
         assert "ready" in starts and any(s.startswith("visited_stage_") for s in starts)
+    finally:
+        env.close()
+
+
+def test_antipodal_alignment_uses_cube_side_faces() -> None:
+    from pure_rl.reward import antipodal_alignment
+
+    yaw = np.radians(30.0)
+    rot = np.array([[np.cos(yaw), -np.sin(yaw), 0.0], [np.sin(yaw), np.cos(yaw), 0.0], [0.0, 0.0, 1.0]])
+    assert antipodal_alignment(rot[:, 0], rot) == pytest.approx(1.0)
+    assert antipodal_alignment(-rot[:, 1], rot) == pytest.approx(1.0)  # either face pair, either sign
+    assert antipodal_alignment(np.array([0.0, 0.0, 1.0]), rot) == pytest.approx(0.0)  # pinching top/bottom
+    diagonal = (rot[:, 0] + rot[:, 1]) / np.sqrt(2.0)
+    assert antipodal_alignment(diagonal, rot) == pytest.approx(1.0 / np.sqrt(2.0))
+
+
+def test_ready_pose_is_clear_and_sees_the_cube_over_dev_seeds() -> None:
+    env = PureRLPickPlace20HzEnv()
+    try:
+        for seed in range(100, 130):
+            _, info = env.reset(seed=seed)  # reset raises if the ready pose touches anything
+            assert info["observation_visible"]
+            assert env._jaw_mid()[2] > env._cube_pos()[2] + CUBE_HALF
     finally:
         env.close()

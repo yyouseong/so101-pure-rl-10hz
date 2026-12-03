@@ -104,14 +104,18 @@ def test_training_spawns_apply_pdf_tolerance_inside_task_area() -> None:
         clean.close()
 
 
-def test_occluded_ready_spawn_uses_the_pdf_prior() -> None:
+def test_occluded_ready_spawn_uses_the_pdf_prior(monkeypatch) -> None:
     from types import SimpleNamespace
+
+    import pure_rl.env as env_module
 
     env = PureRLPickPlace20HzEnv()
     try:
-        # The MuJoCo spawn-grid diagnostic found this valid pose blocks one corner ray.
+        # The week6 ready pose leaves the whole spawn grid visible, so one corner ray is blocked
+        # artificially to exercise the prior.
         pose = iter((SPAWN_X[0], -0.010, np.deg2rad(25)))
         env._rng = SimpleNamespace(uniform=lambda *_bounds: next(pose))
+        monkeypatch.setattr(env_module, "cube_top_visible", lambda *_: (False, N_VISIBILITY_RAYS - 1))
         _, info = env.reset()
         assert info["n_visible"] == N_VISIBILITY_RAYS - 1
         assert not info["observation_visible"]

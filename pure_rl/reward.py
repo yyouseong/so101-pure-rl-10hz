@@ -9,7 +9,7 @@ from .kinematics import CUBE_HALF, TARGET_HALF, TARGET_XY
 from .timing import HOLD_STEPS_REQUIRED
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v6"
+REWARD_VERSION = "v7"
 DISTANCE_WEIGHT = 10.0  # week11 config.yaml reward.distance_weight
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
@@ -36,6 +36,15 @@ def _unit(value: float) -> float:
 
 def _remaining(distance: float, reference: float) -> float:
     return _unit(1.0 - distance / max(reference, np.finfo(float).eps))
+
+
+def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float:
+    """1 when the jaw closing axis is normal to a pair of opposite cube side faces (parallel-jaw
+    antipodal grasp, Nguyen 1988); 0 when it is vertical. Side faces are the cube's local x / y."""
+    axis = np.asarray(closing_axis, dtype=float)
+    axis = axis / max(float(np.linalg.norm(axis)), np.finfo(float).eps)
+    rot = np.asarray(cube_rot, dtype=float).reshape(3, 3)
+    return _unit(max(abs(float(axis @ rot[:, 0])), abs(float(axis @ rot[:, 1]))))
 
 
 class PickPlacePotential:
@@ -67,7 +76,9 @@ class PickPlacePotential:
         *,
         both_jaws: bool,
         cube: np.ndarray,
-        tcp: np.ndarray,
+        jaw_mid: np.ndarray,
+        closing_axis: np.ndarray,
+        cube_rot: np.ndarray,
         cube_in_gripperframe: np.ndarray,
         grip: float,
         n_visible: int,
@@ -83,9 +94,13 @@ class PickPlacePotential:
                 grasp = self.grip_at_grasp
                 squeeze = (grasp - grip) / max(grasp - self.grip_lower, np.finfo(float).eps)
                 return Potential(1, {"squeeze": _unit(squeeze)})
-            # Approach the model TCP (gripperframe, between the jaws) to the cube centre.
-            distance = float(np.linalg.norm(cube - tcp))
-            return Potential(0, {"approach": _remaining(distance, self.d0)})
+            # Approach: midpoint of the two jaw sites (gripperframe on the fixed jaw face,
+            # moving_fingertip on the moving jaw) to the cube centre.
+            distance = float(np.linalg.norm(cube - jaw_mid))
+            return Potential(0, {
+                "approach": _remaining(distance, self.d0),
+                "align": antipodal_alignment(closing_axis, cube_rot),
+            })
 
         d_place = float(np.linalg.norm(cube - self.place_pose))
         if self.d_lift is None:

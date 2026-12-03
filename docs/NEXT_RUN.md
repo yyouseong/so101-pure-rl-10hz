@@ -1,0 +1,37 @@
+# 다음 학습 실행 안내 (branch `redesign-20hz`)
+
+다른 컴퓨터에서 이어서 학습하기 위한 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
+
+## 지금 상태 (2026-12-03)
+- 20 Hz, week11 행동 구조(EEF xyz → week11 IK, 손목·그리퍼 관절 직접), SB3 SAC.
+- 교사는 특권 관측(`--obs-mode privileged`, 82D)으로 학습하고, 이후 DAgger로 학생에게 증류합니다.
+- 학습 시작: 준비 자세 또는 "정책이 단계에 처음 들어간 순간의 저장 상태"(Go-Explore)에서 균등하게 시작합니다.
+  `pure_rl/config.yaml`의 `training.visited_state_resets: true`. 검증·Gate·최종 영상은 항상 준비 자세에서 시작합니다.
+- 준비 자세: week6 lecture.md FK 예시 관절값(0, -0.80, 0.60, 1.20, 0)과 week11 그리퍼 0.2 rad.
+
+## 보상 (pure_rl/reward.py, REWARD_VERSION v7)
+`r = k·(γΦ(s') − Φ(s)) ± 100 + 놓은 뒤 밀림 감점 + 바닥 접촉 감점`, k = 10, γ = 0.99, 종료 시 Φ(s') = 0.
+
+| 단계 | 진행도 항 (각 0~1, 평균 × 0.5) |
+|---|---|
+| 0 접근 | `approach` = 두 집게 site 중점과 큐브 중심의 거리 감소율, `align` = 집게 벌어짐 축(gripperframe z)과 큐브 옆면 법선의 정렬 |
+| 1 잡기 | `squeeze` = 잡은 각도에서 닫힘 한계 쪽으로 더 닫은 비율 |
+| 2 운반 | `carry` = 목표 지점 거리 감소율, `grip_hold` = 그리퍼 안 큐브 순이동 |
+| 3 놓기 | `opening` = 그리퍼 열린 비율 |
+| 4 물러나기 | `visibility`, `hold` |
+
+## 이전 실행에서 본 것
+- week11 준비 자세에서는 TCP가 큐브 높이에서 출발하고, 집게가 위아래로 벌어지는 방향이었습니다. 잡기는 나왔지만 들 수 없는 자세였고 lift는 0%였습니다.
+- 바닥 감점 도입 후 검증 바닥 접촉은 50–90%에서 7–33%로 줄었습니다.
+- 학습 속도는 실행당 약 100–150 step/s이고, gradient 업데이트(UTD 1)가 병목입니다.
+
+## 실행
+```bash
+pip install -r requirements.txt
+PYTHONPATH=. python -m pytest -q tests            # 77개 통과 확인
+PY=$(which python) scripts/run_round.sh teacher --seed 20000 --seed 20024
+```
+- 실행당 SubprocVecEnv 24개, 검증 워커 4개를 씁니다.
+- seed는 n_envs(24) 간격으로 줍니다. 20000과 20001처럼 붙여 주면 두 실행의 env seed가 겹칩니다.
+- 판단 시점: 30만 step(잡기와 lift가 나오는지), 1M step(lift < 10%면 중단). 조기 종료는 검증 성공 100%일 때만 합니다.
+- 진행 확인: `grep Progress outputs/<run>.log | tail -1`, 검증은 `outputs/<run>/evaluations/history.csv`.

@@ -41,8 +41,10 @@ IK_RETRY_SCALES = (1.0, 0.5, 0.25, 0.125)
 # bound here (the IK reach and the joint ranges limit it).
 EEF_LOW = np.array([0.15, -0.14, 0.008], dtype=np.float64)
 EEF_HIGH = np.array([0.40, 0.14, np.inf], dtype=np.float64)
-# week11 config.yaml task.robot.initial_qpos (ready pose, gripper 0.2 rad)
-READY_QPOS = np.array([-5.21229e-05, -0.767110505, 1.51528516, 0.0, 0.0, 0.2], dtype=np.float64)
+# Ready pose: week6 lecture.md FK example joints (pan 0, lift -0.80, elbow 0.60, wrist_flex 1.20,
+# roll 0) with the week11 initial gripper 0.2 rad. The gripper starts 106 mm above the board with
+# the fingers pointing down; the week11 initial_qpos (push task) starts the TCP at cube height.
+READY_QPOS = np.array([0.0, -0.80, 0.60, 1.20, 0.0, 0.2], dtype=np.float64)
 # week6 arm_driver (lecture.md 1.2 / real_deploy.yaml driver.profiles.arm_driver.max_vel_rad_s):
 # joint speed limit and 100 Hz control loop. The simulator applies the same rate limit.
 DRIVER_MAX_VEL_RAD_S = np.array([1.0, 1.0, 1.0, 1.5, 2.0, 2.0], dtype=np.float64)

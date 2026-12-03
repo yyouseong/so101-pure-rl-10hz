@@ -136,6 +136,14 @@ class PureRLPickPlace20HzEnv(gym.Env):
         """Model TCP site between the jaws (week11 EEF reference)."""
         return self.data.site_xpos[self.action_interface.sid_eef].copy()
 
+    def _jaw_mid(self) -> np.ndarray:
+        """Midpoint of the two jaw sites: gripperframe (fixed jaw face) and moving_fingertip."""
+        return 0.5 * (self.data.site_xpos[self.action_interface.sid_eef] + self.data.site_xpos[self._fingertip_site])
+
+    def _closing_axis(self) -> np.ndarray:
+        """gripperframe z: the direction the moving jaw opens along (measured on the MJCF model)."""
+        return self.data.site_xmat[self.action_interface.sid_eef].reshape(3, 3)[:, 2].copy()
+
     def _moving_fingertip(self) -> np.ndarray:
         return self.data.site_xpos[self._fingertip_site]
 
@@ -224,7 +232,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._history = [snap, snap.copy()]
         cube = self._cube_pos()
         self._potential = PickPlacePotential(
-            float(np.linalg.norm(cube - self._gripperframe())),
+            float(np.linalg.norm(cube - self._jaw_mid())),
             self._step_contacts.board_top,
             self.action_interface.ranges[-1, 1],
             self.action_interface.ranges[-1, 0],
@@ -414,7 +422,9 @@ class PureRLPickPlace20HzEnv(gym.Env):
             j,
             both_jaws=facts.both_jaws,
             cube=cube,
-            tcp=self._gripperframe(),
+            jaw_mid=self._jaw_mid(),
+            closing_axis=self._closing_axis(),
+            cube_rot=self.data.xmat[self.mon.cube_bid].reshape(3, 3),
             cube_in_gripperframe=self._cube_in_gripperframe(cube),
             grip=self.data.qpos[interface.qadr[-1]],
             n_visible=self.n_visible,
