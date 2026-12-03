@@ -139,6 +139,9 @@ def test_scripted_trajectory_levels_and_return(successful_trajectory) -> None:
     assert success[-1][1]["is_success"]
     stages = [info["stage_idx"] for _, info in success]
     assert stages[0] == 0 and {1, 2, 3}.issubset(stages)
+    # The closing stage starts before the jaws touch the cube (B7).
+    assert stages.index(1) < stages.index(2)
+    assert not any(info["reached_grasp"] for _, info in success[: stages.index(1) + 1])
     for (_, prev), (reward, info) in zip(success, success[1:]):
         if info["stage_idx"] > prev["stage_idx"]:
             assert info["phi"] > prev["phi"]
@@ -340,12 +343,39 @@ def test_jaw_wedge_distance_is_the_out_of_plane_offset_inside_and_the_edge_dista
     assert not jaw_wedge(PIVOT, GF, GF, np.array([0.03, 0.0, 0.0]))[1]
 
 
-def test_cube_between_jaws_needs_the_wedge_to_cut_the_cube() -> None:
-    assert cube_between_jaws(PIVOT, GF, TIP, np.array([0.02, 0.02, 0.0]))
-    assert cube_between_jaws(PIVOT, GF, TIP, np.array([0.02, 0.02, CUBE_HALF * 0.99]))
-    assert not cube_between_jaws(PIVOT, GF, TIP, np.array([0.02, 0.02, CUBE_HALF * 1.01]))
-    assert not cube_between_jaws(PIVOT, GF, TIP, np.array([0.04, 0.04, 0.0]))  # beyond the tips
-    assert not cube_between_jaws(PIVOT, GF, TIP, np.array([-0.001, 0.02, 0.0]))  # behind the fixed jaw
+def _rot_about_x(angle: float) -> np.ndarray:
+    c, s_ = np.cos(angle), np.sin(angle)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s_], [0.0, s_, c]])
+
+
+def test_cube_between_jaws_needs_the_cube_to_intersect_the_wedge_triangle() -> None:
+    half = np.full(3, CUBE_HALF)
+    inside_xy = np.array([0.02, 0.02])
+
+    def between(z, rotation=np.eye(3), xy=inside_xy):
+        return cube_between_jaws(PIVOT, GF, TIP, np.r_[xy, z], rotation, half)
+
+    assert between(0.0)
+    assert between(0.99 * CUBE_HALF) and not between(1.01 * CUBE_HALF)
+    # A cube tilted 45 deg reaches CUBE_HALF * sqrt(2) toward the plane: the old 12.5 mm rule missed it.
+    assert between(1.3 * CUBE_HALF, _rot_about_x(np.pi / 4))
+    assert not between(1.5 * CUBE_HALF, _rot_about_x(np.pi / 4))
+    # The cube cuts the wedge plane but its centre projects outside the triangle (beyond the tips).
+    assert not between(0.0, xy=np.array([0.05, 0.05]))
+    # Closed jaws (degenerate wedge) hold nothing.
+    assert not cube_between_jaws(PIVOT, GF, GF, np.r_[0.03, 0.0, 0.0], np.eye(3), half)
+
+
+def test_triangle_box_separating_axes() -> None:
+    from pure_rl.reward import triangle_intersects_box
+
+    tri = np.array([PIVOT, GF, TIP])
+    half = np.full(3, CUBE_HALF)
+    assert triangle_intersects_box(tri, np.array([0.02, 0.02, 0.0]), np.eye(3), half)
+    assert not triangle_intersects_box(tri, np.array([0.2, 0.2, 0.0]), np.eye(3), half)  # far in the plane
+    # Box beside the hypotenuse: only an edge cross-product axis separates it.
+    corner_out = np.array([0.03 + 0.02, 0.03 + 0.02, 0.0])
+    assert not triangle_intersects_box(tri, corner_out, np.eye(3), np.full(3, 0.005))
 
 
 def test_approach_keeps_pointing_at_the_cube_and_stays_positive() -> None:

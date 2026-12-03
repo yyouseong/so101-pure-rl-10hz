@@ -93,7 +93,9 @@ class PickPlaceJudge:
         self.resting_inside = facts.cube_floor is True and target_contains_bottom(facts.margin_mm)
         self.released = facts.robot_cube is False
         self.retreated = facts.all_visible
-        holding = self.lifted and self.resting_inside and self.released and self.retreated
+        # PDF success: lifted, carried, placed with the whole bottom inside, gripper fully released,
+        # held 2 s. Top-view visibility (retreated) feeds the observation and the reward, not the rule.
+        holding = self.lifted and self.resting_inside and self.released
         self.hold_steps = self.hold_steps + 1 if holding else 0
         self.max_hold_steps = max(self.max_hold_steps, self.hold_steps)
         self.success = not self.failure_reason and self.hold_steps >= HOLD_STEPS_REQUIRED and self.n_steps <= MAX_STEPS

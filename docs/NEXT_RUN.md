@@ -13,13 +13,13 @@
   - v14 교사 3개 `teacher_v14_s20036`, `_s20048`, `_s20060` (23:30 시작, 코드 `6d5ebfe`). env worker 코어가 v13(32–67)과 겹치지 않도록 seed를 36 뒤에서 시작했습니다(68–103).
   - 모두 50k step마다 검증합니다(`--val-offset 50000`).
 
-## 보상 (pure_rl/reward.py, REWARD_VERSION v14)
+## 보상 (pure_rl/reward.py, REWARD_VERSION v15 = v14 + B7 쐐기 교차)
 매 스텝 `r = L ± 100`. L = (단계 번호 + 그 단계 항의 평균) / 4, [0, 1) 안의 값입니다. 뒤 단계의 어떤 상태도 앞 단계의 모든 상태보다 높습니다. 단계는 최고 도달 단계가 아니라 지금 상태와 판정기 래치(`lifted`, `resting_inside`)로 정하므로, 조건을 벗어나면 바로 떨어집니다. 스텝 보상은 항상 0 이상이라 에피소드를 일찍 끝내는 것이 이득이 되지 않습니다. 성공은 +100으로 끝나고(남은 스텝 보상 합 < 1/(1−γ) = 100), 장애물 충돌·작업 영역 이탈은 −100입니다. 바닥 접촉은 −100 없이 종료만 하고(v13과 같음), 바닥에 닿은 에피소드는 성공 보너스가 없습니다. 근거는 계획서 B5에 있습니다.
 
 | 단계 | 조건 | 항 (각 0~1) |
 |---|---|---|
 | 0 접근 | 큐브 중심이 집게 사이에 들기 전 | `approach` = e₀/(e₀+e), e = 큐브 중심에서 집게 쐐기(움직이는 집게 힌지, `gripperframe`, `moving_fingertip` 삼각형)까지 거리 |
-| 1 오므리기 | 큐브 중심이 쐐기 안, 평면에서 `CUBE_HALF` 이내 | `closing` = MJCF 그리퍼 범위에서 닫은 비율, `align` = cos 2θ |
+| 1 오므리기 | 큐브 중심이 쐐기 안으로 투영되고, 큐브가 쐐기 삼각형과 교차(v15) | `closing` = MJCF 그리퍼 범위에서 닫은 비율, `align` = cos 2θ |
 | 2 운반 | 두 집게가 잡음 또는 `lifted` | `lifted`(0/1), `closeness` = 놓을 자세까지 거리(들어 올린 순간 거리 기준). 바닥에 있으면 둘 다 0 |
 | 3 놓기·후퇴 | 들어 올린 큐브가 목표 안에 놓임 | `opening`, `visibility`, `hold` |
 
@@ -59,13 +59,16 @@ python -c "import pure_rl.reward as r; print(r.REWARD_VERSION)"   # v14 확인
 빠른 속도 측정: `PYTHONPATH=. timeout 180 python -m pure_rl.train --obs-mode privileged --seed 1 --run-name smoke --val-offset 100000`
 을 돌린 뒤 `grep Progress outputs/smoke.log | tail -1`의 fps를 봅니다(측정 후 `rm -rf outputs/smoke*`).
 
-### 학습 시작 (v14)
+### 학습 시작 (v15, 워크트리 `../so101-pure-rl-10hz-b7`, branch `b7-fixes`)
+실행 중인 v13(코어 32–67)·v14(68–103)와 env worker 코어가 겹치지 않도록 seed를 20072, 20084, 20096으로 줍니다(코어 104–127, 0–11).
 ```bash
-mkdir -p outputs
-PYTHONPATH=. nohup python -m pure_rl.train --obs-mode privileged --seed 20000 \
-  --run-name teacher_v14_s20000 --val-offset 50000 > outputs/teacher_v14_s20000.log 2>&1 &
+cd /home/yys_server/emb/so101-pure-rl-10hz-b7 && mkdir -p outputs
+for s in 20072 20084 20096; do
+  PYTHONPATH=. nohup /home/yys_server/emb/so101-pick-place-rl/.venv/bin/python -m pure_rl.train \
+    --obs-mode privileged --seed $s --run-name teacher_v15_s$s --val-offset 50000 \
+    > outputs/teacher_v15_s$s.log 2>&1 &
+done
 ```
-`scripts/run_round.sh teacher --seed 20000 --run-name teacher_v14_s20000`도 같습니다(seed가 하나면 run 이름은 `--run-name` 그대로입니다). 두 방식 모두 터미널을 닫아도 계속 돌도록 `nohup`을 쓰는 것이 좋습니다.
 
 ### 진행 확인
 ```bash

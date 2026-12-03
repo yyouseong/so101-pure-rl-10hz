@@ -9,8 +9,7 @@ from .kinematics import CUBE_HALF, TARGET_XY
 from .timing import HOLD_STEPS_REQUIRED
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v14"
-DISTANCE_WEIGHT = 10.0  # week11 config.yaml reward.distance_weight (kept for reference; v14 uses stage levels)
+REWARD_VERSION = "v15"
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
 N_STAGES = 4  # approach, close, carry, release
@@ -80,11 +79,36 @@ def jaw_wedge(pivot: np.ndarray, gripperframe: np.ndarray, fingertip: np.ndarray
     return edges, False, abs(height)
 
 
-def cube_between_jaws(pivot: np.ndarray, gripperframe: np.ndarray, fingertip: np.ndarray, cube: np.ndarray) -> bool:
-    """Stage 1 ends here: the cube centre projects inside the jaw wedge and lies within CUBE_HALF
-    (PDF) of its plane, so the plane the jaws close in cuts the cube."""
-    _, inside, out_of_plane = jaw_wedge(pivot, gripperframe, fingertip, cube)
-    return inside and out_of_plane <= CUBE_HALF
+def triangle_intersects_box(triangle: np.ndarray, centre: np.ndarray, rotation: np.ndarray, half: np.ndarray) -> bool:
+    """Separating-axis test of a triangle against an oriented box (box axes, triangle normal and the
+    nine edge cross products; Akenine-Moller 2001)."""
+    rot = np.asarray(rotation, dtype=float).reshape(3, 3)
+    verts = (np.asarray(triangle, dtype=float) - np.asarray(centre, dtype=float)) @ rot  # box frame
+    half = np.asarray(half, dtype=float)
+    edges = np.diff(np.vstack([verts, verts[:1]]), axis=0)
+    axes = [*np.eye(3), np.cross(edges[0], edges[1])]
+    axes += [np.cross(axis, edge) for axis in np.eye(3) for edge in edges]
+    for axis in axes:
+        if float(axis @ axis) <= np.finfo(float).eps ** 2:
+            continue
+        proj = verts @ axis
+        reach = float(half @ np.abs(axis))
+        if proj.min() > reach or proj.max() < -reach:
+            return False
+    return True
+
+
+def cube_between_jaws(
+    pivot: np.ndarray, gripperframe: np.ndarray, fingertip: np.ndarray,
+    cube: np.ndarray, cube_rot: np.ndarray, cube_half: np.ndarray,
+) -> bool:
+    """Stage 1 ends here: the cube centre projects inside the jaw wedge and the cube, at its current
+    pose and MJCF size, intersects the finite wedge triangle, so closing the jaws closes on it."""
+    _, inside, _ = jaw_wedge(pivot, gripperframe, fingertip, cube)
+    if not inside:
+        return False
+    triangle = np.array([pivot, gripperframe, fingertip], dtype=float)
+    return triangle_intersects_box(triangle, cube, cube_rot, cube_half)
 
 
 def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float:

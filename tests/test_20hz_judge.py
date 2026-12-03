@@ -29,15 +29,21 @@ def test_lift_hold_release_and_push_reset() -> None:
     for _ in range(HOLD_STEPS_REQUIRED):
         judge.advance(replace(placed, robot_cube=True))
     assert not judge.success and not judge.released
+    # Re-touching the cube or leaving the target restarts the hold count.
     for _ in range(HOLD_STEPS_REQUIRED - 1):
         judge.advance(placed)
+    judge.advance(replace(placed, robot_cube=True))
+    assert judge.hold_steps == 0
+    for _ in range(HOLD_STEPS_REQUIRED - 1):
+        judge.advance(placed)
+    judge.advance(replace(placed, margin_mm=-0.1))
+    assert judge.hold_steps == 0
+    # Occluded top-view points do not stop the count: success is the PDF's physical condition only.
+    for step in range(HOLD_STEPS_REQUIRED - 1):
+        judge.advance(replace(placed, all_visible=step % 2 == 0))
+    assert not judge.success and judge.hold_steps == HOLD_STEPS_REQUIRED - 1
     judge.advance(replace(placed, all_visible=False))
-    assert judge.hold_steps == 0 and not judge.retreated
-    for _ in range(HOLD_STEPS_REQUIRED - 1):
-        judge.advance(placed)
-    assert not judge.success
-    judge.advance(placed)
-    assert judge.success and judge.terminated
+    assert judge.success and judge.terminated and not judge.retreated
     assert judge.hold_steps * DT == 2.0
 
 

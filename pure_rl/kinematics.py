@@ -9,7 +9,6 @@ import numpy as np
 
 SURFACE_Z = -0.0048495945  # physicai_arm.xml floor centre z + floor half-height
 CUBE_HALF = 0.0125  # TERM_PROJECT.pdf and pick_place_scene.xml object_cube_geom
-CUBE_CENTER_Z = SURFACE_Z + CUBE_HALF + 0.0005
 TARGET_XY = np.array([0.390, 0.000], dtype=np.float64)  # TERM_PROJECT.pdf
 TARGET_HALF = 0.025  # 50 x 50 mm Advanced target square
 SPAWN_X = (0.270, 0.330)  # TERM_PROJECT.pdf

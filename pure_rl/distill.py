@@ -32,9 +32,11 @@ from .train import _compute_validation_score
 
 ROLLOUT_SEED_BASE = 30000
 ACTION_DIM = 6
-STD_ANCHOR_LOG_STD = -2.2  # std ~= 0.11
-STD_ANCHOR_COEF = 0.01
-SMOOTH_L1_BETA = 0.1
+# Legacy loss constants, kept only for the B7 comparison (``--loss legacy``); the default is plain MSE.
+LEGACY_STD_ANCHOR_LOG_STD = -2.2
+LEGACY_STD_ANCHOR_COEF = 0.01
+LEGACY_SMOOTH_L1_BETA = 0.1
+LOSSES = ("mse", "legacy")
 KEEP_FAILED_STEPS_DEFAULT = 0  # DAgger aggregates all visited states by default
 LR_END_DEFAULT = 3e-5
 OBS_SIZE = ACTOR_OBS_SIZE  # 57D actor obs == obs_priv[:, :OBS_SIZE] (bit-identical prefix of the 85D obs)
@@ -202,7 +204,7 @@ def collect_dagger_episodes(
     """Collect ``n_episodes`` full ``ready`` episodes; label every visited state with the teacher.
 
     ``lift_weight`` (>= 1): sampling weight of the grasp -> lift window, i.e. steps whose resulting
-    state has ``stage_idx >= 1`` (grasp reached) while ``has_lifted`` is still False -- the window of
+    state has ``stage_idx >= 2`` (both jaws hold the cube, reward v14+) while ``has_lifted`` is still False -- the window of
     the dominant student failures (grasp without valid lift / drag-in). 1.0 = uniform (legacy).
 
     Each step: ``a_teacher = teacher(obs_priv)``, ``a_student = student(obs_priv[:, :ACTOR_OBS_SIZE])``; the executed
@@ -275,7 +277,7 @@ def collect_dagger_episodes(
             new_obs, _rew, dones, infos = vec_env.step(actions)
             for i in np.flatnonzero(active):
                 # Weight of the state just labelled, from the state its action led to (one-step lag).
-                in_window = int(infos[i].get("stage_idx", 0)) >= 1 and not bool(infos[i].get("has_lifted", False))
+                in_window = int(infos[i].get("stage_idx", 0)) >= 2 and not bool(infos[i].get("has_lifted", False))
                 lift_window_steps += int(in_window)
                 ep_w[i].append(lift_w if in_window else 1.0)
             for i in range(n_envs):
@@ -329,12 +331,14 @@ def train_student_actor(
     batch_size: int,
     generator_seed: int,
     smooth_coef: float = 0.0,
+    loss_kind: str = "mse",
 ) -> float:
-    """Regress ``tanh(mean)`` of the SB3 SAC actor onto the teacher actions (+ log-std anchor).
+    """Regress the student's deterministic action ``tanh(mean)`` onto the teacher's action at each
+    visited state (DAgger, Ross et al. 2011).
 
-    ``loss = 0.5 * MSE + 0.5 * SmoothL1(beta=0.1) + STD_ANCHOR_COEF * MSE(log_std, STD_ANCHOR_LOG_STD)``
-    (the SmoothL1 half is linear beyond 0.1, i.e. robust to the remaining outlier labels)
-    ``+ smooth_coef * mean((tanh(mean(o_{t+1})) - tanh(mean(o_t)))^2)`` over rows whose successor is the
+    ``mse`` (default): ``MSE(tanh(mean), a_teacher)`` only.
+    ``legacy`` (B7 comparison only): ``0.5 * MSE + 0.5 * SmoothL1(beta=0.1) + 0.01 * MSE(log_std, -2.2)``.
+    Optional ``+ smooth_coef * mean((tanh(mean(o_{t+1})) - tanh(mean(o_t)))^2)`` over rows whose successor is the
     same episode's next step (``dataset.next_ok``) -- the deployment RMS(Δa) metric squared.
 
     Rows are drawn uniformly (``randperm``, legacy) unless ``dataset.weights`` is non-uniform, in which
@@ -343,6 +347,8 @@ def train_student_actor(
     import torch
     import torch.nn.functional as F
 
+    if loss_kind not in LOSSES:
+        raise ValueError(f"loss_kind must be one of {LOSSES}, got {loss_kind!r}")
     if dataset.size == 0 or int(epochs) <= 0:
         return float("nan")
     smooth = float(smooth_coef)
@@ -378,11 +384,15 @@ def train_student_actor(
                 target_act_t = act_all[idx]
                 mean_actions, log_std, _ = actor.get_action_dist_params(obs_t)
                 pred_det = torch.tanh(mean_actions)
-                loss = (
-                    0.5 * F.mse_loss(pred_det, target_act_t)
-                    + 0.5 * F.smooth_l1_loss(pred_det, target_act_t, beta=SMOOTH_L1_BETA)
-                    + STD_ANCHOR_COEF * F.mse_loss(log_std, torch.full_like(log_std, STD_ANCHOR_LOG_STD))
-                )
+                if loss_kind == "mse":
+                    loss = F.mse_loss(pred_det, target_act_t)
+                else:
+                    loss = (
+                        0.5 * F.mse_loss(pred_det, target_act_t)
+                        + 0.5 * F.smooth_l1_loss(pred_det, target_act_t, beta=LEGACY_SMOOTH_L1_BETA)
+                        + LEGACY_STD_ANCHOR_COEF
+                        * F.mse_loss(log_std, torch.full_like(log_std, LEGACY_STD_ANCHOR_LOG_STD))
+                    )
                 if next_ok_t is not None:
                     sel = idx[next_ok_t[idx]]
                     if sel.numel() > 0:
@@ -497,6 +507,7 @@ def run_distillation(
     verbose: bool = True,
     lift_weight: float = 1.0,
     smooth_coef: float = 0.0,
+    loss_kind: str = "mse",
 ) -> Dict[str, Any]:
     """Online DAgger: 85D privileged teacher -> standard 57D SB3 SAC student (actor only).
 
@@ -569,9 +580,11 @@ def run_distillation(
         "student_environment_version": ACTOR_ENV_VERSION,
         "lift_weight": float(lift_weight),
         "smooth_coef": float(smooth_coef),
+        "loss_kind": loss_kind,
         "loss": (
-            f"0.5 * mse(tanh(mean), a_teacher) + 0.5 * smooth_l1(tanh(mean), a_teacher, beta={SMOOTH_L1_BETA}) "
-            f"+ {STD_ANCHOR_COEF} * mse(log_std, {STD_ANCHOR_LOG_STD})"
+            ("mse(tanh(mean), a_teacher)" if loss_kind == "mse" else
+             f"0.5 * mse(tanh(mean), a_teacher) + 0.5 * smooth_l1(tanh(mean), a_teacher, beta={LEGACY_SMOOTH_L1_BETA}) "
+             f"+ {LEGACY_STD_ANCHOR_COEF} * mse(log_std, {LEGACY_STD_ANCHOR_LOG_STD})")
             + (f" + {float(smooth_coef)} * mean((tanh(mean_t+1) - tanh(mean_t))^2)" if float(smooth_coef) > 0 else "")
             + (f"; grasp->lift window sampled x{float(lift_weight)}" if float(lift_weight) != 1.0 else "")
         ),
@@ -698,6 +711,7 @@ def run_distillation(
                 batch_size=int(batch_size),
                 generator_seed=int(seed) * 1000 + k,
                 smooth_coef=float(smooth_coef),
+                loss_kind=loss_kind,
             )
             clean, stress = evaluate_student(
                 student=student,
@@ -846,6 +860,12 @@ def main() -> int:
         help="Sampling weight (>= 1) of grasp->lift window states (stage>=1, not yet lifted); 1 = uniform",
     )
     parser.add_argument(
+        "--loss",
+        choices=LOSSES,
+        default="mse",
+        help="Student loss: mse (DAgger default) or legacy (B7 comparison only)",
+    )
+    parser.add_argument(
         "--smooth-coef",
         type=float,
         default=0.0,
@@ -892,6 +912,7 @@ def main() -> int:
         max_dataset=args.max_dataset,
         lift_weight=float(args.lift_weight),
         smooth_coef=float(args.smooth_coef),
+        loss_kind=args.loss,
     )
     return 0
 

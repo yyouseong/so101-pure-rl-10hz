@@ -423,7 +423,10 @@ class PureRLPickPlace20HzEnv(gym.Env):
         potential = self._potential.observe(
             j,
             both_jaws=facts.both_jaws,
-            between_jaws=cube_between_jaws(self._jaw_pivot(), self._gripperframe(), self._moving_fingertip(), cube),
+            between_jaws=cube_between_jaws(
+                self._jaw_pivot(), self._gripperframe(), self._moving_fingertip(), cube,
+                self.data.xmat[self.mon.cube_bid].reshape(3, 3), self.model.geom_size[self.mon.cube_gid],
+            ),
             cube=cube,
             jaw_distance=self._jaw_distance(cube),
             closing_axis=self._closing_axis(),

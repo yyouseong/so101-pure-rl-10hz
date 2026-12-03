@@ -101,6 +101,21 @@ def test_train_student_actor_weighted_and_smooth() -> None:
         l2 = train_student_actor(student=s2, optimizer=torch.optim.Adam(s2.policy.actor.parameters(), 1e-3),
                                  dataset=ds, epochs=2, batch_size=8, generator_seed=0, smooth_coef=0.0)
         assert l1 == l2
+        # Default loss is plain MSE of the deterministic action to the teacher label (B7).
+        s_mse = fresh()
+        with torch.no_grad():
+            mean, _, _ = s_mse.policy.actor.get_action_dist_params(torch.as_tensor(obs[:, :ACTOR_OBS_SIZE]))
+            expected = float(torch.nn.functional.mse_loss(torch.tanh(mean), torch.as_tensor(act)))
+        first = train_student_actor(student=s_mse, optimizer=torch.optim.SGD(s_mse.policy.actor.parameters(), 0.0),
+                                    dataset=ds, epochs=1, batch_size=16, generator_seed=0)
+        assert first == pytest.approx(expected, rel=1e-5)
+        s_leg = fresh()
+        legacy = train_student_actor(student=s_leg, optimizer=torch.optim.SGD(s_leg.policy.actor.parameters(), 0.0),
+                                     dataset=ds, epochs=1, batch_size=16, generator_seed=0, loss_kind="legacy")
+        assert legacy != pytest.approx(first)
+        with pytest.raises(ValueError):
+            train_student_actor(student=s_leg, optimizer=torch.optim.SGD(s_leg.policy.actor.parameters(), 0.0),
+                                dataset=ds, epochs=1, batch_size=16, generator_seed=0, loss_kind="huber")
         # Smoothness term adds a non-negative penalty and actually reduces consecutive action jumps.
         s3, s4 = fresh(), fresh()
         train_student_actor(student=s3, optimizer=torch.optim.Adam(s3.policy.actor.parameters(), 1e-2),
