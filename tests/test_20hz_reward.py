@@ -555,3 +555,18 @@ def test_env_pair_distance_matches_every_jaw_vertex_and_cube_symmetry() -> None:
             assert env._pair_distance() == pytest.approx(before, abs=1e-9)
     finally:
         env.close()
+
+
+def test_stage_zero_pays_an_open_gripper_so_parking_closed_is_not_near_the_top() -> None:
+    """v17: v16 teachers parked with the jaws closed ~20 mm from the cube at approach ~0.8."""
+    judge = PickPlaceJudge()
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
+    closed = _observe(potential, judge, distance=0.025, grip=-1.0)
+    opened = _observe(potential, judge, distance=0.025, grip=1.0)
+    assert set(closed.terms) == {"approach", "opening"}
+    assert closed.terms["opening"] == 0.0 and opened.terms["opening"] == 1.0
+    assert opened.value - closed.value == pytest.approx(0.5 / N_STAGES)
+    # Closed and close scores below open and farther: opening is worth approaching later.
+    assert closed.value < _observe(potential, judge, distance=0.05, grip=1.0).value
+    # Still strictly inside the stage-0 band, below every stage-1 state.
+    assert 0.0 < closed.value < opened.value < 1.0 / N_STAGES
