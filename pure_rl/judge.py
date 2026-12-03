@@ -61,7 +61,10 @@ class PickPlaceJudge:
 
     def advance(self, facts: StepFacts) -> None:
         self.n_steps += 1
-        self.collision |= facts.robot_obstacle is True
+        # Training failure = robot touching a non-floor obstacle (monitor, frame, baskets).
+        # Floor (board) contact is only recorded (StepFacts.robot_floor); the action-level collision
+        # query already refuses floor-touching targets, and the evaluation gates still count it.
+        self.collision |= bool(facts.robot_monitor or facts.other_obstacle)
         self.out_of_workspace |= facts.out_of_workspace
         if self.collision:
             self.failure_reason = "collision"

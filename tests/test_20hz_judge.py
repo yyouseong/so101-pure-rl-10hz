@@ -41,7 +41,7 @@ def test_lift_hold_release_and_push_reset() -> None:
     assert judge.hold_steps * DT == 2.0
 
 
-def test_transient_obstacle_contact_terminates_the_physics_step(monkeypatch) -> None:
+def _step_with_contact(monkeypatch, key):
     env = PureRLPickPlace20HzEnv()
     try:
         env.reset(seed=100)
@@ -51,14 +51,25 @@ def test_transient_obstacle_contact_terminates_the_physics_step(monkeypatch) -> 
         def hit_once(data):
             facts = contacts(data)
             if next(hits, False):
-                facts["robot_obstacle"] = facts["robot_floor"] = True
+                facts["robot_obstacle"] = facts[key] = True
             return facts
 
         monkeypatch.setattr(env.mon, "contacts", hit_once)
-        _, _, terminated, truncated, info = env.step(np.zeros(env.action_space.shape))
-        assert terminated and not truncated
-        assert info["episode_collision"] and info["any_robot_floor"]
-        assert info["failure_reason"] == "collision"
-        assert not info["is_success"] and not info["collision_rejected"]
+        return env.step(np.zeros(env.action_space.shape))
     finally:
         env.close()
+
+
+def test_transient_obstacle_contact_terminates_the_physics_step(monkeypatch) -> None:
+    for key in ("monitor_hit", "other_obstacle"):
+        _, reward, terminated, truncated, info = _step_with_contact(monkeypatch, key)
+        assert terminated and not truncated
+        assert info["episode_collision"] and info["failure_reason"] == "collision"
+        assert not info["is_success"] and not info["collision_rejected"]
+
+
+def test_floor_contact_is_recorded_but_does_not_end_training_episode(monkeypatch) -> None:
+    _, reward, terminated, truncated, info = _step_with_contact(monkeypatch, "robot_floor")
+    assert not terminated and not truncated
+    assert not info["episode_collision"] and info["failure_reason"] == ""
+    assert info["any_robot_floor"] and info["episode_robot_floor"]
