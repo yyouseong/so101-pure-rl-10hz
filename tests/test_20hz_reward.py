@@ -372,31 +372,6 @@ def test_approach_keeps_pointing_at_the_cube_beyond_the_start_distance() -> None
     assert at(0.3).value < at(0.2).value < at(0.1).value < 1.0
 
 
-def test_dragging_a_jaw_along_the_floor_is_measured() -> None:
-    env = PureRLPickPlace20HzEnv()
-    try:
-        env.reset(seed=100)
-        contacts = env._step_contacts
-        floor = env.mon.floor_gid
-        jaw = int(np.flatnonzero(env.mon.is_robot & (env.model.geom_contype != 0))[-1])
-        moves = iter([np.zeros(2), np.array([CUBE_HALF, 0.0])])
-
-        def fake_contacts(data):
-            return np.array([jaw]), 0.001
-
-        env.mon.robot_floor_contacts = fake_contacts
-        contacts.restart()
-        for shift in moves:
-            env.data.geom_xpos[jaw, :2] += shift
-            contacts.observe_substep(env.data)
-        facts = contacts.finish(env.data, True)
-        assert facts.floor_drag_m == pytest.approx(CUBE_HALF)
-        assert facts.floor_press_m == pytest.approx(0.001)
-        assert floor != jaw
-    finally:
-        env.close()
-
-
 def test_visited_state_resets_replay_the_policys_own_stage_entries(successful_trajectory) -> None:
     _, actions = successful_trajectory
     env = PureRLPickPlace20HzEnv(dr_config=DRConfig.clean(), obs_mode="privileged")

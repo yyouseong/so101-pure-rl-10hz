@@ -279,7 +279,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         state = np.empty(self._mj_state_size)
         mujoco.mj_getState(self.model, self.data, state, _MJ_STATE)
         extra = copy.deepcopy({name: getattr(self, name) for name in _EPISODE_ATTRS})
-        extra["_prev_geom_xy"] = copy.deepcopy(self._step_contacts._prev_geom_xy)
         return state, extra, obs.copy()
 
     def _restore(self, stage: int, snapshot: tuple[np.ndarray, dict[str, Any], np.ndarray]):
@@ -288,7 +287,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         mujoco.mj_forward(self.model, self.data)
         extra = copy.deepcopy(extra)
         self._step_contacts.restart()
-        self._step_contacts._prev_geom_xy = extra.pop("_prev_geom_xy")
         for name, value in extra.items():
             setattr(self, name, value)
         self._reset_stage = f"visited_stage_{stage}"
@@ -484,8 +482,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "elapsed_steps": j.n_steps,
             "any_robot_obstacle": facts.robot_obstacle,
             "any_robot_floor": facts.robot_floor,
-            "floor_drag_m": facts.floor_drag_m,
-            "floor_press_m": facts.floor_press_m,
             "any_monitor_hit": facts.robot_monitor,
             "any_other_obstacle": facts.other_obstacle,
             "episode_collision": j.collision,

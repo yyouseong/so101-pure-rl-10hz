@@ -51,12 +51,29 @@ def _compute_validation_score(clean: Dict[str, Any], latency: Dict[str, Any]) ->
     )
 
 
+def _worker_core(seed_offset: int) -> int | None:
+    """One fixed core per training env worker, or None where affinity is unavailable.
+
+    The workers sleep while the learner runs its gradient steps. Unpinned, the scheduler wakes
+    them on other cores with cold caches, which doubled the vector step time (7 -> 17 ms for 12
+    workers on the 128-core server). Training seeds are n_envs apart, so concurrent runs map to
+    disjoint core blocks.
+    """
+    if not hasattr(os, "sched_setaffinity"):
+        return None
+    cores = sorted(os.sched_getaffinity(0))
+    return cores[seed_offset % len(cores)]
+
+
 def _make_worker(
     config_path: str | None,
     seed_offset: int,
     obs_mode: str = "actor",
+    pin_core: int | None = None,
 ) -> Callable[[], PureRLPickPlace20HzEnv]:
     def _init() -> PureRLPickPlace20HzEnv:
+        if pin_core is not None:
+            os.sched_setaffinity(0, {pin_core})
         return PureRLPickPlace20HzEnv(
             config_path=config_path,
             eval_mode=False,
@@ -101,7 +118,7 @@ def main() -> None:
         "--obs-mode",
         choices=OBS_MODES,
         default="actor",
-        help="actor (deployable 57D) or privileged (82D teacher; DAgger-only, never deployable).",
+        help="actor (deployable 57D) or privileged (85D teacher; DAgger-only, never deployable).",
     )
     parser.add_argument(
         "--init-ent-coef",
@@ -232,8 +249,9 @@ def main() -> None:
             info_keywords=info_keywords,
         )
     else:
+        pin = bool(training.get("pin_env_workers", False))
         fns = [
-            _make_worker(args.config, seed + rank, obs_mode)
+            _make_worker(args.config, seed + rank, obs_mode, _worker_core(seed + rank) if pin else None)
             for rank in range(n_envs)
         ]
         # fork: workers share the already imported torch pages instead of importing torch again

@@ -23,7 +23,8 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
     interval = settings["validation_interval"]
     n_envs = settings["n_envs"]
     offset = interval // settings["teacher_runs"]
-    targets = [*range(offset, train.GO_NO_GO_STEP, interval), train.GO_NO_GO_STEP, offset + 10 * interval]
+    scheduled = list(range(offset, train.GO_NO_GO_STEP, interval))
+    targets = [*scheduled, train.GO_NO_GO_STEP, offset + len(scheduled) * interval]
     actual_steps = [(target + n_envs - 1) // n_envs * n_envs for target in targets]
     validation_calls = []
 
@@ -128,8 +129,9 @@ printf '%s\\n' "$*" >> "$TRAIN_TEST_LAUNCHES"
 ''')
     interpreter.chmod(0o755)
     launches = tmp_path / "launches.txt"
-    # Three parallel runs (the 128-core server layout); this PC's config runs one at a time.
+    # Three parallel runs with staggered first validations.
     config = load_config()
+    interval = config["training"]["validation_interval"]
     config["training"]["teacher_runs"] = 3
     config_path = tmp_path / "three_runs.yaml"
     config_path.write_text(yaml.safe_dump(config))
@@ -143,5 +145,5 @@ printf '%s\\n' "$*" >> "$TRAIN_TEST_LAUNCHES"
     assert sorted(launches.read_text().splitlines()) == [
         f"-m pure_rl.train --n-envs 5 --config {config_path} --obs-mode privileged --seed {seed} "
         f"--run-name round_s{seed} --val-offset {offset}"
-        for seed, offset in ((20_000, 33_333), (20_005, 66_666), (20_010, 100_000))
+        for seed, offset in ((20_000, interval // 3), (20_005, 2 * interval // 3), (20_010, interval))
     ]

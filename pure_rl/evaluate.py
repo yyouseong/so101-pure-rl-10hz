@@ -92,7 +92,7 @@ def load_policy_cpu(
 ) -> Any:
     """Load a standard SB3 SAC policy on CPU and verify ``environment_version``.
 
-    ``expected_version`` defaults to ``expected_version_for_env(environment)``. A 76D teacher
+    ``expected_version`` defaults to ``expected_version_for_env(environment)``. A 85D teacher
     is therefore always rejected as a 57D deploy policy.
     """
     from stable_baselines3 import SAC
@@ -641,11 +641,11 @@ def main() -> int:
         "--obs-mode",
         choices=OBS_MODES,
         default="actor",
-        help="actor (deployable) or privileged (76D teacher; DEV-seed standalone eval only)",
+        help="actor (deployable) or privileged (85D teacher; DEV-seed standalone eval only)",
     )
     args = parser.parse_args()
 
-    # Teacher isolation: the teacher obs_mode (76D privileged) never touches
+    # Teacher isolation: the teacher obs_mode (85D privileged) never touches
     # Gate 0..5 or the sealed seeds. Checked before any env / model is created.
     if args.obs_mode != "actor" and (args.official_seeds or args.gates is not None):
         parser.error(
