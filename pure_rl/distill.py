@@ -829,8 +829,10 @@ def main() -> int:
         help="Failed episodes contribute only their first K labelled steps (0 = keep all); "
         "successful episodes are always kept in full.",
     )
-    parser.add_argument("--n-envs", type=int, default=16)
-    parser.add_argument("--eval-workers", type=int, default=15)
+    parser.add_argument("--n-envs", type=int, default=None, help="Rollout env workers (default: config distill.n_envs)")
+    parser.add_argument(
+        "--eval-workers", type=int, default=None, help="DEV evaluation workers (default: config distill.eval_workers)"
+    )
     parser.add_argument("--eval-episodes", type=int, default=30, help="First N DEV seeds (100..129)")
     parser.add_argument("--n-critics", type=int, default=None)
     parser.add_argument("--net-arch", default=None)
@@ -862,6 +864,9 @@ def main() -> int:
         parser.error("--lift-weight must be a finite float >= 1")
     if not (math.isfinite(args.smooth_coef) and args.smooth_coef >= 0.0):
         parser.error("--smooth-coef must be a finite float >= 0")
+    resources = load_config(args.config).get("distill", {})
+    n_envs = int(args.n_envs if args.n_envs is not None else resources.get("n_envs", 1))
+    eval_workers = int(args.eval_workers if args.eval_workers is not None else resources.get("eval_workers", 1))
     try:
         net_arch = parse_net_arch(args.net_arch) if args.net_arch is not None else None
     except ValueError as exc:
@@ -877,8 +882,8 @@ def main() -> int:
         lr=args.lr,
         lr_end=args.lr_end,
         keep_failed_steps=args.keep_failed_steps,
-        n_envs=args.n_envs,
-        eval_workers=args.eval_workers,
+        n_envs=n_envs,
+        eval_workers=eval_workers,
         eval_episodes=args.eval_episodes,
         n_critics=args.n_critics,
         net_arch=net_arch,

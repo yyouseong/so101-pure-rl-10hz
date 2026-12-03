@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-PY="${PY:-/home/yys_server/emb/so101-pick-place-rl/.venv/bin/python}"
+PY="${PY:-$(command -v python || command -v python3)}"
 
 train_teachers() {
   local -a seeds=() options=() pids=() defaults=()

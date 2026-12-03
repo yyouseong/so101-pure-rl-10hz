@@ -150,7 +150,7 @@ DR은 관측 지연만 남긴다. 나머지 DR 항목과 커리큘럼(`GatedCurr
 ### E1. 작업 순서
 1. A: 새 브랜치에서 동작을 바꾸지 않고 정리한다(완료).
 2. B1–B6과 D를 층별로 바꾸고, 테스트를 새로 쓴다(완료, 테스트 77개).
-3. smoke run으로 처리 속도를 잰다(완료, 실행당 약 100–150 step/s, gradient 업데이트가 병목).
+3. smoke run으로 처리 속도를 잰다(완료, gradient 업데이트가 병목. 이 PC는 약 200 step/s, E4).
 4. 교사 학습 + F 1회차 → 학생 DAgger → DEV 평가(seed 100–129) → 최종 영상(seed 0–9). **지금 여기다.**
 
 ### E2. 교사
@@ -184,14 +184,29 @@ DR은 관측 지연만 남긴다. 나머지 DR 항목과 커리큘럼(`GatedCurr
 | UTD | 1. 병렬 env이므로 `gradient_steps` = `n_envs`(week11은 env 1개, env step당 gradient 1회) |
 | 버퍼 | 총 step과 같게(week11 비율 60k/60k) |
 
-### E4. 자원
-- CPU 128 코어, RAM 755 GB, RTX A6000 48 GB 1장.
-- run을 여러 개 동시에 돌린다. 예: run당 `n_envs` 24 → 약 5개 동시.
-- 검증 worker는 run당 4개다(`eval_workers` 4, 이전 15). 사용자 결정(2026-12-03). 5 run × (env 24 + 검증 worker 4 + 주 프로세스 1) ≈ 145 프로세스로 128 코어에 가깝다.
+### E4. 자원 (이 PC 기준, 2026-12-03 측정)
+- **사양:** i7-12700(20 스레드), WSL 메모리 7.6 GB, GTX 1660 Ti 6 GB.
+- **장치:** CPU, 학습 프로세스의 torch 스레드 4개. [128, 128] 네트워크에서는 GPU가 더 느리다. 실제 학습 구간 속도는 다음과 같았다.
+
+  | 설정 | step/s |
+  |---|---|
+  | CPU, torch 스레드 4 | 204 |
+  | CPU, torch 스레드 6 / 8 / 1 | 196 / 189 / 170 |
+  | GPU, env 16 / 12 / 8 | 130 / 125 / 120 |
+
+- **env:** run당 `n_envs` 12개. gradient 업데이트가 병목이라 env 수는 속도에 거의 영향이 없다.
+- **동시 run:** 1개. 3M 버퍼가 약 2.1 GB라서 2개를 동시에 돌리면 메모리가 넘친다. 교사 seed는 하나씩 차례로 돌린다(`teacher_runs` 1). 교사 하나를 3M step까지 학습하는 데 약 4.7시간이 걸린다(학습 약 4.1시간, 검증 30회 약 35분).
+- **검증 worker:** run당 2개(`eval_workers` 2). worker 하나가 약 650 MB를 쓴다. 검증 한 번(DEV 30 seed × 2조건)에 약 70초가 걸린다.
+- **최대 메모리 추정:** env 8개와 검증 worker 2개로 검증까지 돈 측정이 OS 포함 3.1 GB였다. 여기에 3M 버퍼 2.1 GB와 env 4개분 0.6 GB를 더하면 약 5.8 GB다.
+- **메모리 절약 (동작은 같음):**
+  - env는 MJCF를 매번 컴파일하지 않고, 한 번 컴파일한 바이너리(`outputs/model_cache/`)를 읽는다(`pure_rl/model_cache.py`). env 프로세스 메모리가 534 MB에서 156 MB로 줄었다. 같은 seed와 행동으로 돌린 결과는 비트 단위로 같다.
+  - 학습 env worker는 fork로 만든다. torch를 다시 import하지 않으므로 worker 하나가 650 MB에서 140 MB로 줄었다.
+- **독립 평가와 DAgger:** 독립 평가 worker 6개(`evaluation.eval_workers`). DAgger는 rollout worker 4개와 평가 worker 2개다(`distill.n_envs`, `distill.eval_workers`).
 - 검증은 100,000 step마다 DEV seed 100–129에서 두 조건(clean, latency DR)으로 한다.
-- 동시 run은 검증 시작을 엇갈리게 둔다(`--val-offset`). N개 중 i번째 run은 (i+1)·interval/N 에서 검증한다(interval 100,000 step). 그래서 검증이 겹치지 않는다.
+- 동시 run이 여러 개면 검증 시작을 엇갈리게 둔다(`--val-offset`). N개 중 i번째 run은 (i+1)·interval/N 에서 검증한다. 이 PC는 run이 1개라 offset은 interval(100,000 step)이다.
 - seed: 학습 ≥ 20000, 검증 DEV 100–129, 최종 영상 0–9.
-- 동시 run의 학습 seed는 `n_envs`(24) 간격으로 준다(예: 20000, 20024). 20000과 20001처럼 붙여 주면 env seed가 겹친다.
+- 학습 seed는 `n_envs`(12) 간격으로 준다(예: 20000, 20012, 20024). 20000과 20001처럼 붙여 주면 env seed가 겹친다.
+- 이전 서버(CPU 128 코어, RAM 755 GB, RTX A6000)에서는 run당 env 24개와 검증 worker 4개로 약 5개를 동시에 돌렸다.
 
 ## F. 파라미터 반복 실험
 - 가중치와 하이퍼파라미터는 한 번 정하고 끝내지 않는다. 여러 번 시도한다.

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 import stable_baselines3
 from stable_baselines3.common.logger import Logger
 from stable_baselines3.common.vec_env import DummyVecEnv, VecEnv
@@ -31,7 +32,7 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
             assert policy == "MlpPolicy" and isinstance(environment, VecEnv)
             assert kwargs["buffer_size"] == settings["total_timesteps"] == 3_000_000
             assert kwargs["seed"] == 20_000
-            assert kwargs["gradient_steps"] == n_envs == 24
+            assert kwargs["gradient_steps"] == n_envs
             assert kwargs["train_freq"] == 1
             assert kwargs["policy_kwargs"] == {"net_arch": [128, 128]}
             assert "target_entropy" not in kwargs
@@ -58,14 +59,14 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
 
     class FakePool:
         def __init__(self, *, n_workers, allow_official_seeds, **_kwargs):
-            assert n_workers == 4 and not allow_official_seeds
+            assert n_workers == settings["eval_workers"] and not allow_official_seeds
 
         def close(self):
             pass
 
     def evaluate(*, model, environment, seeds, mode_name, dr_config, eval_workers, eval_pool, policy_path):
         assert environment.eval_mode and seeds == DEV_SEEDS == list(range(100, 130))
-        assert eval_workers == 4 and isinstance(eval_pool, FakePool) and policy_path.is_file()
+        assert eval_workers == settings["eval_workers"] and isinstance(eval_pool, FakePool) and policy_path.is_file()
         assert dr_config.enabled == (mode_name == "latency")
         validation_calls.append((model.num_timesteps, mode_name))
         at_review = model.num_timesteps == actual_steps[-2]
@@ -79,7 +80,7 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
             "mean_margin_mm": 4.0, "mean_max_stage": 4.0, "mean_rms_da": 0.2,
         }, []
 
-    def make_vec_env(workers):
+    def make_vec_env(workers, **_kwargs):
         assert len(workers) == n_envs
         vec_env = DummyVecEnv(workers[:1])
         assert vec_env.envs[0].seed_offset == settings["seed"]
@@ -127,13 +128,20 @@ printf '%s\\n' "$*" >> "$TRAIN_TEST_LAUNCHES"
 ''')
     interpreter.chmod(0o755)
     launches = tmp_path / "launches.txt"
+    # Three parallel runs (the 128-core server layout); this PC's config runs one at a time.
+    config = load_config()
+    config["training"]["teacher_runs"] = 3
+    config_path = tmp_path / "three_runs.yaml"
+    config_path.write_text(yaml.safe_dump(config))
     subprocess.run(
-        [str(train.PROJECT_ROOT / "scripts" / "run_round.sh"), "teacher", "--run-name", "round", "--n-envs=5"],
+        [str(train.PROJECT_ROOT / "scripts" / "run_round.sh"), "teacher", "--run-name", "round", "--n-envs=5",
+         "--config", str(config_path)],
         env={**os.environ, "PY": str(interpreter), "TRAIN_TEST_PYTHON": sys.executable,
              "TRAIN_TEST_LAUNCHES": str(launches)},
         check=True,
     )
     assert sorted(launches.read_text().splitlines()) == [
-        f"-m pure_rl.train --n-envs 5 --obs-mode privileged --seed {seed} --run-name round_s{seed} --val-offset {offset}"
+        f"-m pure_rl.train --n-envs 5 --config {config_path} --obs-mode privileged --seed {seed} "
+        f"--run-name round_s{seed} --val-offset {offset}"
         for seed, offset in ((20_000, 33_333), (20_005, 66_666), (20_010, 100_000))
     ]

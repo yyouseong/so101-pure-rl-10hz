@@ -23,15 +23,17 @@
 ## 이전 실행에서 본 것
 - week11 준비 자세에서는 TCP가 큐브 높이에서 출발하고, 집게가 위아래로 벌어지는 방향이었습니다. 잡기는 나왔지만 들 수 없는 자세였고 lift는 0%였습니다.
 - 바닥 감점 도입 후 검증 바닥 접촉은 50–90%에서 7–33%로 줄었습니다.
-- 학습 속도는 실행당 약 100–150 step/s이고, gradient 업데이트(UTD 1)가 병목입니다.
+- 이전 서버에서 학습 속도는 실행당 약 100–150 step/s였고, gradient 업데이트(UTD 1)가 병목입니다.
 
-## 실행
+## 실행 (이 PC: i7-12700, WSL 7.6 GB)
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt pytest
 PYTHONPATH=. python -m pytest -q tests            # 77개 통과 확인
-PY=$(which python) scripts/run_round.sh teacher --seed 20000 --seed 20024
+scripts/run_round.sh teacher --seed 20000         # 교사는 한 번에 하나
 ```
-- 실행당 SubprocVecEnv 24개, 검증 워커 4개를 씁니다.
-- seed는 n_envs(24) 간격으로 줍니다. 20000과 20001처럼 붙여 주면 두 실행의 env seed가 겹칩니다.
+- 실행당 CPU 학습(torch 스레드 4), env 12개, 검증 워커 2개를 씁니다. 약 200 step/s라서 3M step에 검증 포함 약 4.7시간이 걸립니다.
+- 3M 버퍼(약 2.1 GB) 때문에 교사는 하나씩 돌립니다. `--seed`를 여러 번 주면 동시에 실행되어 메모리가 넘칩니다.
+- 다음 seed는 n_envs(12) 간격으로 줍니다: 20000 → 20012 → 20024.
 - 판단 시점: 30만 step(잡기와 lift가 나오는지), 1M step(lift < 10%면 중단). 조기 종료는 검증 성공 100%일 때만 합니다.
 - 진행 확인: `grep Progress outputs/<run>.log | tail -1`, 검증은 `outputs/<run>/evaluations/history.csv`.
+- 자원 설정의 근거는 `docs/redesign_plan.md` E4에 있습니다.
