@@ -20,7 +20,7 @@ from .latency import DRConfig
 from .model_cache import load_model
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
 from .reward import (
-    DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward,
+    DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward, jaw_excess,
 )
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
@@ -141,6 +141,10 @@ class PureRLPickPlace20HzEnv(gym.Env):
         """Midpoint of the two jaw sites: gripperframe (fixed jaw face) and moving_fingertip."""
         return 0.5 * (self.data.site_xpos[self.action_interface.sid_eef] + self.data.site_xpos[self._fingertip_site])
 
+    def _jaw_excess(self, cube: np.ndarray) -> float:
+        """reward.jaw_excess for the current jaw sites: 0 when the cube centre is between the jaws."""
+        return jaw_excess(self._gripperframe(), self._moving_fingertip(), cube)
+
     def _closing_axis(self) -> np.ndarray:
         """gripperframe z: the direction the moving jaw opens along (measured on the MJCF model)."""
         return self.data.site_xmat[self.action_interface.sid_eef].reshape(3, 3)[:, 2].copy()
@@ -233,7 +237,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._history = [snap, snap.copy()]
         cube = self._cube_pos()
         self._potential = PickPlacePotential(
-            float(np.linalg.norm(cube - self._jaw_mid())),
+            self._jaw_excess(cube),
             self._step_contacts.board_top,
             self.action_interface.ranges[-1, 1],
             self.action_interface.ranges[-1, 0],
@@ -425,7 +429,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             j,
             both_jaws=facts.both_jaws,
             cube=cube,
-            jaw_mid=self._jaw_mid(),
+            jaw_excess=self._jaw_excess(cube),
             closing_axis=self._closing_axis(),
             cube_rot=self.data.xmat[self.mon.cube_bid].reshape(3, 3),
             cube_in_gripperframe=self._cube_in_gripperframe(cube),

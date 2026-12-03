@@ -9,12 +9,12 @@
   `pure_rl/config.yaml`의 `training.visited_state_resets: true`. 검증·Gate·최종 영상은 항상 준비 자세에서 시작합니다.
 - 준비 자세: week6 lecture.md FK 예시 관절값(0, -0.80, 0.60, 1.20, 0)과 week11 그리퍼 0.2 rad.
 
-## 보상 (pure_rl/reward.py, REWARD_VERSION v10)
+## 보상 (pure_rl/reward.py, REWARD_VERSION v11)
 `r = k·(Φ(s') − Φ(s)) ± 100 + 놓은 뒤 밀림 감점`, k = 10. 진행은 한 번 받고 되갚지 않습니다(PBRS 아님, 이유는 계획서 B5). 바닥 접촉이 있었던 에피소드는 성공 보너스를 받지 않습니다(평가에서 충돌).
 
 | 단계 | 진행도 항 (각 0~1, 평균 × 0.5) |
 |---|---|
-| 0 접근 | `approach` = 1 − 두 집게 site 중점–큐브 중심 거리 / 시작 거리(0에서 자르지 않음) |
+| 0 접근 | `approach` = 1 − e / 시작 때 e, e = \|gf−큐브\| + \|손끝−큐브\| − \|gf−손끝\|(큐브 중심이 두 집게 사이에 있을 때만 0, 0에서 자르지 않음) |
 | 1 잡기 | `squeeze` = 잡은 각도에서 닫힘 한계 쪽으로 더 닫은 비율, `align` = 닫힘 축과 가장 가까운 옆면 법선 사이 각 θ의 cos 2θ |
 | 2 운반 | `carry` = 목표 지점 거리 감소율, `grip_hold` = 그리퍼 안 큐브 순이동 |
 | 3 놓기 | `opening` = 놓인 순간 각도부터 그리퍼 열린 비율 |
@@ -23,12 +23,13 @@
 ## 이전 실행에서 본 것
 - week11 준비 자세에서는 TCP가 큐브 높이에서 출발하고, 집게가 위아래로 벌어지는 방향이었습니다. 잡기는 나왔지만 들 수 없는 자세였고 lift는 0%였습니다.
 - 바닥 감점 도입 후 검증 바닥 접촉은 50–90%에서 7–33%로 줄었습니다.
+- v10(300k): 접근은 배웠지만(최소 거리 36 mm) 벌린 그리퍼를 바닥에 눕혀 충돌 거부 상태로 멈췄습니다. v11에서 접근 항과 충돌 재시도를 고쳤습니다.
 - 이전 서버에서 학습 속도는 실행당 약 100–150 step/s였고, gradient 업데이트(UTD 1)가 병목입니다.
 
 ## 실행 (이 PC: i7-12700, WSL 7.6 GB)
 ```bash
 pip install -r requirements.txt pytest
-PYTHONPATH=. python -m pytest -q tests            # 79개 통과 확인
+PYTHONPATH=. python -m pytest -q tests            # 81개 통과 확인
 scripts/run_round.sh teacher --seed 20000         # 교사는 한 번에 하나
 ```
 - 실행당 CPU 학습(torch 스레드 4), env 12개, 검증 워커 2개를 씁니다. 약 200 step/s라서 3M step에 검증 포함 약 4.7시간이 걸립니다.

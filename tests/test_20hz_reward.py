@@ -11,7 +11,7 @@ from pure_rl.kinematics import CUBE_HALF, SURFACE_Z, TARGET_XY
 from pure_rl.real_controller import PureRLLoopbackBackend, PureRLRealController
 from pure_rl.reward import (
     DISTANCE_WEIGHT, FAILURE_PENALTY, INNER_WIDTH, SUCCESS_BONUS,
-    GraspOutcomePenalties, PickPlacePotential, Potential, compute_step_reward,
+    GraspOutcomePenalties, PickPlacePotential, Potential, compute_step_reward, jaw_excess,
 )
 from pure_rl.timing import DT, HOLD_STEPS_REQUIRED
 
@@ -214,19 +214,19 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
         placed = potential.place_pose
         judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
         potential.observe(
-            judge, both_jaws=True, cube=placed, jaw_mid=placed, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
+            judge, both_jaws=True, cube=placed, jaw_excess=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
         )
 
         # Placement latches the closed grip angle; opening is measured from it.
         judge.advance(StepFacts(both_jaws=True, cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
         placing = potential.observe(
-            judge, both_jaws=True, cube=placed, jaw_mid=placed, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
+            judge, both_jaws=True, cube=placed, jaw_excess=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
         )
         assert placing.stage == 3 and placing.terms["opening"] == 0.0
         for _ in range(HOLD_STEPS_REQUIRED):
             judge.advance(StepFacts(cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
             holding = potential.observe(
-                judge, both_jaws=False, cube=placed, jaw_mid=placed, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=(lower + upper) / 2,
+                judge, both_jaws=False, cube=placed, jaw_excess=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=(lower + upper) / 2,
                 n_visible=N_VISIBILITY_RAYS,
             )
             assert holding.stage == 3 and holding.terms["opening"] == pytest.approx(0.5)
@@ -248,7 +248,7 @@ def test_grip_hold_potential_measures_net_slip_in_the_gripperframe() -> None:
 
         def observe(cube):
             return potential.observe(
-                judge, both_jaws=True, cube=cube, jaw_mid=cube, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3),
+                judge, both_jaws=True, cube=cube, jaw_excess=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3),
                 cube_in_gripperframe=env._cube_in_gripperframe(cube), grip=0.0, n_visible=0,
             )
 
@@ -334,7 +334,7 @@ def test_squeeze_rewards_closing_after_both_jaw_contact() -> None:
 
     def grasp(grip):
         return potential.observe(
-            judge, both_jaws=True, cube=cube, jaw_mid=cube, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=grip, n_visible=0,
+            judge, both_jaws=True, cube=cube, jaw_excess=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=grip, n_visible=0,
         )
 
     assert grasp(0.5).terms["squeeze"] == pytest.approx(0.0)  # grasp angle latched
@@ -344,6 +344,16 @@ def test_squeeze_rewards_closing_after_both_jaw_contact() -> None:
     assert grasp(0.9).terms["squeeze"] == 0.0
 
 
+def test_jaw_excess_is_zero_only_with_the_cube_between_the_jaws() -> None:
+    gf, tip = np.array([0.0, 0.0, 0.0]), np.array([0.06, 0.0, 0.0])
+    assert jaw_excess(gf, tip, np.array([0.02, 0.0, 0.0])) == pytest.approx(0.0)
+    # Midpoint 30 mm from the cube but the cube outside the jaws: the v10 midpoint scored this.
+    assert jaw_excess(gf, tip, np.array([0.03, 0.03, 0.0])) > 0.02
+    assert jaw_excess(gf, tip, np.array([0.09, 0.0, 0.0])) == pytest.approx(0.06)
+    # A wider opening does not move a cube between the jaws away from 0.
+    assert jaw_excess(gf, 2 * tip, np.array([0.02, 0.0, 0.0])) == pytest.approx(0.0)
+
+
 def test_approach_keeps_pointing_at_the_cube_beyond_the_start_distance() -> None:
     judge = PickPlaceJudge()
     potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
@@ -351,7 +361,7 @@ def test_approach_keeps_pointing_at_the_cube_beyond_the_start_distance() -> None
 
     def at(distance):
         return potential.observe(
-            judge, both_jaws=False, cube=cube, jaw_mid=np.array([distance, 0.0, 0.0]),
+            judge, both_jaws=False, cube=cube, jaw_excess=distance,
             closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=0.0, n_visible=0,
         )
 

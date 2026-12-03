@@ -15,7 +15,7 @@ from stable_baselines3 import SAC
 
 import pure_rl.evaluate as evaluate_mod
 from pure_rl import gates as G
-from pure_rl.action import FRAME_SKIP, READY_QPOS, driver_rate_limit
+from pure_rl.action import FRAME_SKIP, MAX_JOINT_DELTA_RAD, READY_QPOS, driver_rate_limit
 from pure_rl.env import (
     DRConfig,
     PureRLPickPlace20HzEnv,
@@ -121,6 +121,23 @@ def test_action_collision_rejection_keeps_previous_target(monkeypatch) -> None:
         assert info["collision_rejected"]
         assert not info["episode_collision"]
         np.testing.assert_array_equal(env.q_target, previous)
+    finally:
+        env.close()
+
+
+def test_collision_retries_the_week11_scales_before_rejecting(monkeypatch) -> None:
+    env = PureRLPickPlace20HzEnv()
+    try:
+        env.reset(seed=102)
+        interface = env.action_interface
+        q_meas = env.get_q_meas()
+        action = np.array([0, 0, 0, 0, 0, 1.0])
+        # Refuse any gripper change larger than 0.3 of the full step: scale 0.25 is the largest clear one.
+        limit = 0.3 * MAX_JOINT_DELTA_RAD
+        monkeypatch.setattr(interface, "touches_environment", lambda qpos, q: abs(q[5] - q_meas[5]) > limit + 1e-9)
+        res = interface.compute_target(env.data.qpos, action, q_meas, interface.eef_base(env.data))
+        assert not res.collision_rejected
+        assert res.q_target[5] == pytest.approx(min(q_meas[5] + 0.25 * MAX_JOINT_DELTA_RAD, interface.ranges[5, 1]))
     finally:
         env.close()
 
@@ -328,7 +345,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
     try:
         assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (85,)
         assert env.observation_space.dtype == np.float32
-        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v6"
+        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v7"
         # Default actor stays exactly as before.
         assert env66.observation_space.shape == (ACTOR_OBS_SIZE,) and env66.environment_version == ENV_VERSION
         check_env(env, skip_render_check=True)
@@ -343,7 +360,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
         cube = env.data.body("object_cube")
         fingertip = env.data.site("moving_fingertip")
         tcp = env.data.site("gripperframe")
-        d0 = np.linalg.norm(cube.xpos - env._jaw_mid())
+        d0 = env._jaw_excess(cube.xpos)
         # The grip vector follows cube position, velocity and the two yaw features.
         grip_vector_start = ACTOR_OBS_SIZE + 3 + 3 + 2
         rng = np.random.default_rng(11)
@@ -361,7 +378,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
             np.testing.assert_allclose(obs[grip_vector_start : grip_vector_start + 3], expected)
             assert info["stage_idx"] == 0
             assert info["potential_terms"]["approach"] == pytest.approx(
-                min(1.0, 1.0 - np.linalg.norm(cube.xpos - env._jaw_mid()) / d0)
+                min(1.0, 1.0 - env._jaw_excess(cube.xpos) / d0)
             )
             if term or trunc:
                 break
