@@ -137,6 +137,22 @@ class SceneMonitor:
             )
         return out
 
+    def robot_floor_contacts(self, data: mujoco.MjData) -> tuple[np.ndarray, float]:
+        """Robot geoms touching the floor (board) and the deepest penetration (m, >= 0)."""
+        n = int(data.ncon)
+        if n == 0:
+            return np.zeros(0, dtype=np.int64), 0.0
+        g = data.contact.geom[:n]
+        g0, g1 = g[:, 0], g[:, 1]
+        r0 = self.is_robot[g0] & (g1 == self.floor_gid)
+        r1 = self.is_robot[g1] & (g0 == self.floor_gid)
+        hit = r0 | r1
+        if not hit.any():
+            return np.zeros(0, dtype=np.int64), 0.0
+        geoms = np.unique(np.concatenate([g0[r0], g1[r1]]))
+        penetration = float(max(0.0, -float(np.min(data.contact.dist[:n][hit]))))
+        return geoms, penetration
+
     def cube_corners(self, data: mujoco.MjData) -> np.ndarray:
         center = data.geom_xpos[self.cube_gid]
         rot = data.geom_xmat[self.cube_gid].reshape(3, 3)

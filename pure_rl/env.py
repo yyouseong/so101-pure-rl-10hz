@@ -17,7 +17,9 @@ from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_worksp
 from .kinematics import SPAWN_X, SPAWN_Y, SceneMonitor
 from .latency import DRConfig
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
-from .reward import DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward
+from .reward import (
+    DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward, floor_contact_penalty,
+)
 from .timing import CONTROL_HZ, DT, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -108,6 +110,10 @@ class PureRLPickPlace20HzEnv(gym.Env):
     def _cube_pos(self) -> np.ndarray:
         return self.data.xpos[self.mon.cube_bid].copy()
 
+    def _gripperframe(self) -> np.ndarray:
+        """Model TCP site between the jaws (week11 EEF reference)."""
+        return self.data.site_xpos[self.action_interface.sid_eef].copy()
+
     def _moving_fingertip(self) -> np.ndarray:
         return self.data.site_xpos[self._fingertip_site]
 
@@ -176,7 +182,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
 
         self.q_target = self.q_ready.copy()
         self.judge = PickPlaceJudge()
-        self._step_contacts.clear()
+        self._step_contacts.restart()
         self._robot_floor = self._monitor_hit = False
         self._min_monitor_clear_mm = self.mon.min_monitor_clearance_mm(self.data)
         self._reached_grasp = self._reached_place = self._reached_release = False
@@ -196,9 +202,10 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._history = [snap, snap.copy()]
         cube = self._cube_pos()
         self._potential = PickPlacePotential(
-            float(np.linalg.norm(cube - self._moving_fingertip())),
+            float(np.linalg.norm(cube - self._gripperframe())),
             self._step_contacts.board_top,
             self.action_interface.ranges[-1, 1],
+            self.action_interface.ranges[-1, 0],
         )
         self._grasp_penalties = GraspOutcomePenalties(
             cube,
@@ -348,17 +355,18 @@ class PureRLPickPlace20HzEnv(gym.Env):
             j,
             both_jaws=facts.both_jaws,
             cube=cube,
-            moving_fingertip=moving_fingertip,
+            tcp=self._gripperframe(),
             cube_in_gripperframe=self._cube_in_gripperframe(cube),
             grip=self.data.qpos[interface.qadr[-1]],
             n_visible=self.n_visible,
         )
         release_displacement = self._grasp_penalties.observe(j, cube=cube)
+        floor_contact = floor_contact_penalty(facts, self._grasp_penalties.weight)
         prev_phi = self._phi
         self._phi = potential.value
         reward, terms = compute_step_reward(
             prev_phi, self._phi, gamma=self.gamma, success=j.success, failed=bool(j.failure_reason),
-            terminated=j.terminated, release_displacement=release_displacement,
+            terminated=j.terminated, release_displacement=release_displacement, floor_contact=floor_contact,
         )
         # Built after the potential update so the privileged references match this step's Phi.
         obs = self._observation(q_obs_prev, facts)
@@ -386,6 +394,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "elapsed_steps": j.n_steps,
             "any_robot_obstacle": facts.robot_obstacle,
             "any_robot_floor": facts.robot_floor,
+            "floor_drag_m": facts.floor_drag_m,
+            "floor_press_m": facts.floor_press_m,
             "any_monitor_hit": facts.robot_monitor,
             "any_other_obstacle": facts.other_obstacle,
             "episode_collision": j.collision,

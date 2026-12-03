@@ -152,6 +152,7 @@ def test_scripted_trajectory_potential_and_return(successful_trajectory) -> None
             info["phi_prev"], info["phi"], gamma=gamma, success=info["is_success"],
             failed=bool(info["failure_reason"]),
             terminated=bool(info["is_success"] or info["failure_reason"]), release_displacement=0.0,
+            floor_contact=info["reward_terms"]["floor_contact"],
         )[0]
         for i, (_, info) in enumerate(success)
     )
@@ -167,7 +168,8 @@ def test_scripted_trajectory_potential_and_return(successful_trajectory) -> None
     assert all(0 <= info["phi"] < 5 for _, info in success)
     for _, info in success:
         if info["stage_idx"] == 1:
-            assert info["phi"] == 1.0 and info["potential_terms"] == {}
+            squeeze = info["potential_terms"]["squeeze"]
+            assert 0.0 <= squeeze <= 1.0 and info["phi"] == pytest.approx(1.0 + INNER_WIDTH * squeeze)
 
     reward, terms = compute_step_reward(1.0, 2.0, gamma=gamma, success=False, failed=True)
     assert terms["failure"] == -FAILURE_PENALTY
@@ -207,17 +209,17 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
     model = PureRLPickPlace20HzEnv()
     try:
         lower, upper = model.action_interface.ranges[-1]
-        potential = PickPlacePotential(CUBE_HALF, SURFACE_Z, upper)
+        potential = PickPlacePotential(CUBE_HALF, SURFACE_Z, upper, lower)
         placed = potential.place_pose
         judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
         potential.observe(
-            judge, both_jaws=True, cube=placed, moving_fingertip=placed, cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
+            judge, both_jaws=True, cube=placed, tcp=placed, cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
         )
 
         for _ in range(HOLD_STEPS_REQUIRED):
             judge.advance(StepFacts(cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
             holding = potential.observe(
-                judge, both_jaws=False, cube=placed, moving_fingertip=placed, cube_in_gripperframe=np.zeros(3), grip=(lower + upper) / 2,
+                judge, both_jaws=False, cube=placed, tcp=placed, cube_in_gripperframe=np.zeros(3), grip=(lower + upper) / 2,
                 n_visible=N_VISIBILITY_RAYS,
             )
             assert holding.stage == 3 and holding.terms["opening"] == pytest.approx(0.5)
@@ -232,14 +234,14 @@ def test_grip_hold_potential_measures_net_slip_in_the_gripperframe() -> None:
         env.reset(seed=100)
         site = env.data.site("gripperframe")
         held_relative = np.array([-CUBE_HALF, 0.0, CUBE_HALF])
-        potential = PickPlacePotential(0.1, SURFACE_Z, 1.0)
+        potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
         judge = PickPlaceJudge()
         judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
         assert judge.lifted
 
         def observe(cube):
             return potential.observe(
-                judge, both_jaws=True, cube=cube, moving_fingertip=cube,
+                judge, both_jaws=True, cube=cube, tcp=cube,
                 cube_in_gripperframe=env._cube_in_gripperframe(cube), grip=0.0, n_visible=0,
             )
 
@@ -285,3 +287,55 @@ def test_displacement_is_charged_from_first_rest_through_loss_of_placement() -> 
     assert penalties.observe(judge, cube=vertical) == 0.0
     displaced = vertical + [0.0, CUBE_HALF, 0.0]
     assert penalties.observe(judge, cube=displaced) == pytest.approx(-DISTANCE_WEIGHT)
+
+
+def test_squeeze_rewards_closing_after_both_jaw_contact() -> None:
+    judge = PickPlaceJudge()
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
+    cube = np.zeros(3)
+
+    def grasp(grip):
+        return potential.observe(
+            judge, both_jaws=True, cube=cube, tcp=cube, cube_in_gripperframe=np.zeros(3), grip=grip, n_visible=0,
+        )
+
+    assert grasp(0.5).terms["squeeze"] == pytest.approx(0.0)  # grasp angle latched
+    half = grasp(-0.25)
+    assert half.stage == 1 and half.terms["squeeze"] == pytest.approx(0.5)
+    assert grasp(-1.0).terms["squeeze"] == pytest.approx(1.0)
+    assert grasp(0.9).terms["squeeze"] == 0.0
+
+
+def test_floor_contact_penalty_charges_sliding_and_pressing() -> None:
+    from pure_rl.reward import floor_contact_penalty
+
+    assert floor_contact_penalty(StepFacts()) == 0.0
+    assert floor_contact_penalty(StepFacts(floor_drag_m=CUBE_HALF)) == pytest.approx(-DISTANCE_WEIGHT)
+    assert floor_contact_penalty(StepFacts(floor_drag_m=0.5 * CUBE_HALF, floor_press_m=0.5 * CUBE_HALF)) == (
+        pytest.approx(-DISTANCE_WEIGHT)
+    )
+
+
+def test_dragging_a_jaw_along_the_floor_is_measured() -> None:
+    env = PureRLPickPlace20HzEnv()
+    try:
+        env.reset(seed=100)
+        contacts = env._step_contacts
+        floor = env.mon.floor_gid
+        jaw = int(np.flatnonzero(env.mon.is_robot & (env.model.geom_contype != 0))[-1])
+        moves = iter([np.zeros(2), np.array([CUBE_HALF, 0.0])])
+
+        def fake_contacts(data):
+            return np.array([jaw]), 0.001
+
+        env.mon.robot_floor_contacts = fake_contacts
+        contacts.restart()
+        for shift in moves:
+            env.data.geom_xpos[jaw, :2] += shift
+            contacts.observe_substep(env.data)
+        facts = contacts.finish(env.data, True)
+        assert facts.floor_drag_m == pytest.approx(CUBE_HALF)
+        assert facts.floor_press_m == pytest.approx(0.001)
+        assert floor != jaw
+    finally:
+        env.close()

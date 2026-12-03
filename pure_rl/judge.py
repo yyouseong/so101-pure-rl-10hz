@@ -33,6 +33,10 @@ class StepFacts:
     robot_cube: bool | None = None
     robot_obstacle: bool | None = None
     robot_floor: bool = False
+    # Horizontal sliding of robot geoms while they touch the floor, summed over substeps (m),
+    # and the deepest robot-floor penetration of the step (m).
+    floor_drag_m: float = 0.0
+    floor_press_m: float = 0.0
     robot_monitor: bool = False
     other_obstacle: bool = False
     floor_outside: bool = False
@@ -101,6 +105,12 @@ class SimStepContacts:
         self.scene = scene
         # Top of the MJCF floor box (the workspace board).
         self.board_top = scene.model.geom_pos[scene.floor_gid, 2] + scene.model.geom_size[scene.floor_gid, 2]
+        self._prev_geom_xy: np.ndarray | None = None
+        self.clear()
+
+    def restart(self) -> None:
+        """New episode: forget substep geometry and step facts."""
+        self._prev_geom_xy = None
         self.clear()
 
     def clear(self) -> None:
@@ -125,6 +135,14 @@ class SimStepContacts:
         if c["cube_floor"] and not f.floor_outside:
             f.floor_outside |= not target_contains_bottom(self.scene.target_margin_mm(data))
         f.out_of_workspace |= self._outside(data)
+        geoms, penetration = self.scene.robot_floor_contacts(data)
+        geom_xy = data.geom_xpos[:, :2].copy()
+        if geoms.size:
+            f.floor_press_m = max(f.floor_press_m, penetration)
+            if self._prev_geom_xy is not None:
+                slide = np.linalg.norm(geom_xy[geoms] - self._prev_geom_xy[geoms], axis=1)
+                f.floor_drag_m += float(np.max(slide))
+        self._prev_geom_xy = geom_xy
 
     def finish(self, data: mujoco.MjData, all_visible: bool) -> StepFacts:
         f = self.facts

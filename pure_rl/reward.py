@@ -9,7 +9,7 @@ from .kinematics import CUBE_HALF, TARGET_HALF, TARGET_XY
 from .timing import HOLD_STEPS_REQUIRED
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v5"
+REWARD_VERSION = "v6"
 DISTANCE_WEIGHT = 10.0  # week11 config.yaml reward.distance_weight
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
@@ -41,10 +41,11 @@ def _remaining(distance: float, reference: float) -> float:
 class PickPlacePotential:
     """Keep the episode's start distance and the most recent valid grasp and lift references."""
 
-    def __init__(self, d0: float, board_top: float, grip_upper: float) -> None:
+    def __init__(self, d0: float, board_top: float, grip_upper: float, grip_lower: float) -> None:
         self.d0 = d0
         self.place_pose = np.r_[TARGET_XY, board_top + CUBE_HALF]  # Upright cube on the MJCF board
         self.grip_upper = grip_upper
+        self.grip_lower = grip_lower
         self.d_lift: float | None = None
         self.grip_at_grasp: float | None = None
         # Cube centre in the gripperframe at the lift step; stage 2 measures net slip from it.
@@ -66,7 +67,7 @@ class PickPlacePotential:
         *,
         both_jaws: bool,
         cube: np.ndarray,
-        moving_fingertip: np.ndarray,
+        tcp: np.ndarray,
         cube_in_gripperframe: np.ndarray,
         grip: float,
         n_visible: int,
@@ -78,8 +79,12 @@ class PickPlacePotential:
             self.d_lift = None
             self.rel_at_lift = None
             if both_jaws:
-                return Potential(1, {})
-            distance = float(np.linalg.norm(cube - moving_fingertip))
+                # Squeeze: closing from the grasp angle toward the MJCF closed limit (mirror of opening).
+                grasp = self.grip_at_grasp
+                squeeze = (grasp - grip) / max(grasp - self.grip_lower, np.finfo(float).eps)
+                return Potential(1, {"squeeze": _unit(squeeze)})
+            # Approach the model TCP (gripperframe, between the jaws) to the cube centre.
+            distance = float(np.linalg.norm(cube - tcp))
             return Potential(0, {"approach": _remaining(distance, self.d0)})
 
         d_place = float(np.linalg.norm(cube - self.place_pose))
@@ -123,6 +128,13 @@ class GraspOutcomePenalties:
         return release_displacement
 
 
+def floor_contact_penalty(facts, weight: float = DISTANCE_WEIGHT) -> float:
+    """Robot on the floor: sliding along it plus pressing into it, in CUBE_HALF units, scaled by k.
+
+    Same form as the release displacement term (week11 distance_weight, PDF cube half side)."""
+    return -float(weight) * (facts.floor_drag_m + facts.floor_press_m) / CUBE_HALF
+
+
 def compute_step_reward(
     phi_prev: float,
     phi_next: float,
@@ -132,6 +144,7 @@ def compute_step_reward(
     failed: bool,
     terminated: bool = False,
     release_displacement: float = 0.0,
+    floor_contact: float = 0.0,
 ) -> tuple[float, dict[str, float]]:
     # Episodic PBRS (Ng et al. 1999; Grzes 2017): a terminal state has potential 0. Time-limit
     # truncation is not terminal; the learner bootstraps through it.
@@ -141,5 +154,6 @@ def compute_step_reward(
         "success": SUCCESS_BONUS if success else 0.0,
         "failure": -FAILURE_PENALTY if failed else 0.0,
         "release_displacement": release_displacement,
+        "floor_contact": floor_contact,
     }
     return sum(terms.values()), terms
