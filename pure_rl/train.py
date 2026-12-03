@@ -22,7 +22,7 @@ import numpy as np
 import yaml
 
 from . import PROJECT_ROOT
-from .reward import REWARD_VERSION
+from .reward import configured_reward_version
 from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
 from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
 from .observation import OBS_MODES, expected_version_for_obs_mode
@@ -150,6 +150,10 @@ def main() -> None:
     if args.run_name and Path(args.run_name).name != args.run_name:
         parser.error("--run-name must be a directory name")
     config = load_config(args.config)
+    try:
+        reward_version = configured_reward_version(config)
+    except ValueError as exc:
+        parser.error(str(exc))
     training = config["training"]
     obs_mode = str(args.obs_mode)
     env_version = expected_version_for_obs_mode(obs_mode)
@@ -199,7 +203,7 @@ def main() -> None:
             {
                 "environment_version": env_version,
                 "task": config["task"],
-                "reward_version": REWARD_VERSION,
+                "reward_version": reward_version,
                 "training": training,
                 "effective": {
                     "total_timesteps": total_steps,
@@ -352,6 +356,8 @@ def main() -> None:
             "collision": "collision_rate",
             "robot_floor_rate": "robot_floor_rate",
             "grasp_rate": "grasp_rate",
+            "airborne_grasp_rate": "airborne_grasp_rate",
+            "peak_airborne_grasp_frac": "mean_peak_airborne_grasp_frac",
             "both_jaw_substep_frac": "mean_both_jaw_substep_frac",
             "grasp_depth_m": "mean_grasp_depth_m",
             "release_displacement_m": "mean_release_displacement_m",

@@ -20,7 +20,8 @@ from .latency import DRConfig
 from .model_cache import load_model
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
 from .reward import (
-    PickPlacePotential, ReleaseDisplacementMonitor, compute_step_reward, cube_between_jaws, pair_distance,
+    PickPlacePotential, ReleaseDisplacementMonitor, compute_step_reward, configured_reward_version,
+    cube_between_jaws, pair_distance,
 )
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
@@ -69,6 +70,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.render_mode = render_mode
         self.config_path = None if config_path is None else str(Path(config_path).resolve())
         self.full_config = load_config(config_path)
+        self.reward_version = configured_reward_version(self.full_config)
         self.gamma = float(self.full_config["training"]["gamma"])
         xml = self.full_config["task"]["model_xml"]
         self.model_xml_path = Path(model_xml_path or PROJECT_ROOT / xml).resolve()
@@ -245,6 +247,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             self._step_contacts.board_top,
             self.action_interface.ranges[-1, 1],
             self.action_interface.ranges[-1, 0],
+            reward_version=self.reward_version,
         )
         self._grasp_penalties = ReleaseDisplacementMonitor(cube)
         self._grasp_depth_m: float | None = None
@@ -435,6 +438,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         potential = self._potential.observe(
             j,
             both_jaws=facts.both_jaws,
+            airborne_grasp_fraction=facts.airborne_grasp_substeps / FRAME_SKIP,
             between_jaws=cube_between_jaws(self._jaw_pivot(), self._gripperframe(), self._moving_fingertip(), cube),
             cube=cube,
             pair_distance=self._pair_distance,
@@ -489,6 +493,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "retreated": j.retreated,
             "both_jaws": facts.both_jaws,
             "both_jaw_substeps": facts.both_jaw_substeps,
+            "airborne_grasp_substeps": facts.airborne_grasp_substeps,
             # B8 metric: share of the physics substeps of the both-jaw steps that kept both jaws on.
             "both_jaw_substep_frac": (
                 self._both_jaw_substeps / (FRAME_SKIP * self._both_jaw_steps) if self._both_jaw_steps else None

@@ -23,10 +23,11 @@ import numpy as np
 
 from . import PROJECT_ROOT
 from .judge import JUDGE_VERSION, target_contains_bottom
-from .action import ACTION_DIM
+from .action import ACTION_DIM, FRAME_SKIP
 from .timing import DT, MAX_STEPS
 from .env import DRConfig, OFFICIAL_SEED_RANGE, PureRLPickPlace20HzEnv, load_config
 from .observation import OBS_MODES, expected_version_for_obs_mode
+from .reward import configured_reward_version
 
 DEV_SEEDS: list[int] = list(range(100, 130))  # Redesign plan E4, DEV seeds 100–129
 OFFICIAL_SEEDS: list[int] = list(range(*OFFICIAL_SEED_RANGE))  # TERM_PROJECT.pdf submission video
@@ -155,6 +156,7 @@ def _run_episode(
     total_reward = 0.0
     ik_rejected_steps = 0
     collision_rejected_steps = 0
+    peak_airborne_grasp_substeps = 0
     injected = False
     inj_rng = np.random.default_rng([int(seed), 303])
     terminated = truncated = False
@@ -172,6 +174,7 @@ def _run_episode(
             step_callback(trial_index, int(seed), action, info)
         ik_rejected_steps += int(bool(info.get("ik_rejected", False)))
         collision_rejected_steps += int(bool(info.get("collision_rejected", False)))
+        peak_airborne_grasp_substeps = max(peak_airborne_grasp_substeps, info.get("airborne_grasp_substeps", 0))
 
         if cube_displacement_m is not None and not injected and not info.get("has_lifted", False):
             if (
@@ -209,6 +212,7 @@ def _run_episode(
         "reached_lift": bool(info.get("reached_lift", False)),
         "grasp_depth_m": info.get("grasp_depth_m"),
         "both_jaw_substep_frac": info.get("both_jaw_substep_frac"),
+        "peak_airborne_grasp_frac": peak_airborne_grasp_substeps / FRAME_SKIP,
         "release_displacement_m": info.get("release_displacement_m"),
         "reached_place": bool(info.get("reached_place", False)),
         "reached_release": bool(info.get("reached_release", False)),
@@ -262,6 +266,7 @@ def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     grasp_depths = [r["grasp_depth_m"] for r in rows if r["grasp_depth_m"] is not None]
     displacements = [r["release_displacement_m"] for r in rows if r["release_displacement_m"] is not None]
     both_fracs = [r["both_jaw_substep_frac"] for r in rows if r.get("both_jaw_substep_frac") is not None]
+    peak_airborne_fracs = [r["peak_airborne_grasp_frac"] for r in rows]
     return {
         "mode": mode_name,
         "episodes": len(rows),
@@ -279,6 +284,8 @@ def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "min_monitor_clear_mm": float(min(r["min_monitor_clear_mm"] for r in rows)),
         "mean_max_stage": float(np.mean([r["max_stage_reached"] for r in rows])),
         "grasp_rate": sum(r["reached_grasp"] for r in rows) / n,
+        "airborne_grasp_rate": sum(fraction > 0.0 for fraction in peak_airborne_fracs) / n,
+        "mean_peak_airborne_grasp_frac": float(np.mean(peak_airborne_fracs)) if peak_airborne_fracs else None,
         "lift_rate": sum(r["reached_lift"] for r in rows) / n,
         "mean_grasp_depth_m": float(np.mean(grasp_depths)) if grasp_depths else None,
         "mean_both_jaw_substep_frac": float(np.mean(both_fracs)) if both_fracs else None,
@@ -527,6 +534,7 @@ def print_summary(summaries: Dict[str, Dict[str, Any]]) -> None:
         ("mean_yaw_dev_deg", lambda v: f"yaw={v:4.1f}°"),
         ("mean_max_stage", lambda v: f"stage={v:.2f}"),
         ("grasp_rate", lambda v: f"grasp={100.0 * v:4.1f}%"),
+        ("airborne_grasp_rate", lambda v: f"airborne_grasp={100.0 * v:4.1f}%"),
         ("mean_both_jaw_substep_frac", lambda v: f"both_jaw_substeps={100.0 * v:4.1f}%"),
         ("lift_rate", lambda v: f"lift={100.0 * v:4.1f}%"),
         ("mean_grasp_depth_m", lambda v: f"grasp_depth={1000.0 * v:.2f}mm"),
@@ -631,6 +639,7 @@ def main() -> int:
     from . import gates as G
 
     parser = argparse.ArgumentParser(description="Evaluate a Week-11-style pure-RL 20 Hz SAC policy.")
+    parser.add_argument("--config", default=None, help="Path to config.yaml (default: pure_rl/config.yaml)")
     parser.add_argument("--run", default="latest")
     parser.add_argument("--policy", default=None)
     parser.add_argument("--model", choices=("best", "final", "converged"), default="best")
@@ -677,7 +686,11 @@ def main() -> int:
             parser.error("--official-seeds may only be combined with Gate 5")
 
     torch.set_num_threads(1)
-    cfg = load_config()
+    cfg = load_config(args.config)
+    try:
+        reward_version = configured_reward_version(cfg)
+    except ValueError as exc:
+        parser.error(str(exc))
     eval_workers = int(
         args.eval_workers if args.eval_workers is not None else cfg.get("evaluation", {}).get("eval_workers", 1)
     )
@@ -686,7 +699,9 @@ def main() -> int:
 
     seeds = OFFICIAL_SEEDS if args.official_seeds else DEV_SEEDS[:args.episodes]
 
-    env_kwargs: Dict[str, Any] = {"eval_mode": True, "allow_official_seeds": bool(args.official_seeds)}
+    env_kwargs: Dict[str, Any] = {
+        "eval_mode": True, "allow_official_seeds": bool(args.official_seeds), "config_path": args.config,
+    }
     if args.obs_mode != "actor":
         env_kwargs["obs_mode"] = args.obs_mode
     environment = PureRLPickPlace20HzEnv(**env_kwargs)
@@ -714,7 +729,7 @@ def main() -> int:
         if eval_workers > 1 and recorder is None and len(seeds) > 1:
             pool = EvalWorkerPool(
                 n_workers=min(eval_workers, len(seeds)),
-                config_path=None,
+                config_path=args.config,
                 eval_mode=True,
                 allow_official_seeds=bool(args.official_seeds),
                 obs_mode=args.obs_mode,
@@ -794,6 +809,7 @@ def main() -> int:
                 "seeds": [int(seeds[0]), int(seeds[-1])] if seeds else None,
                 "obs_mode": args.obs_mode,
                 "judge_version": JUDGE_VERSION,
+                "reward_version": reward_version,
                 "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             },
         )

@@ -410,9 +410,12 @@ def test_evaluate_cli_official_seed_gating(monkeypatch, dummy_policy: Path, argv
 
 def test_evaluate_cli_dev_gates_use_dev_seeds_and_skip_recorder(monkeypatch, dummy_policy: Path) -> None:
     created: list[bool] = []
+    config_path = dummy_policy.parent / "config.yaml"
+    config_path.write_text("reward_version: v18\n")
 
     class _FakeEnv:
-        def __init__(self, *, eval_mode: bool, allow_official_seeds: bool = False) -> None:
+        def __init__(self, *, eval_mode: bool, allow_official_seeds: bool = False, config_path: str) -> None:
+            assert config_path == str(dummy_policy.parent / "config.yaml")
             created.append(allow_official_seeds)
 
         def close(self) -> None:
@@ -434,13 +437,16 @@ def test_evaluate_cli_dev_gates_use_dev_seeds_and_skip_recorder(monkeypatch, dum
     monkeypatch.setattr(
         sys,
         "argv",
-        ["evaluate", "--policy", str(dummy_policy), "--gates", "2", "--episodes", "3", "--record-mp4", str(mp4)],
+        ["evaluate", "--policy", str(dummy_policy), "--gates", "2", "--episodes", "3", "--record-mp4", str(mp4),
+         "--config", str(config_path)],
     )
     assert evaluate_mod.main() == 0
     assert seen["seeds"] == [100, 101, 102]
     assert created == [False]  # sealed seeds stay locked in the env
     assert not mp4.exists()  # no empty 0-frame MP4 when recording is ignored
     assert (dummy_policy.parent / "evaluation_final" / "gates.json").is_file()
+    meta = json.loads((dummy_policy.parent / "evaluation_final" / "evaluation_meta.json").read_text())
+    assert meta["evaluation_summary.json"]["reward_version"] == "v18"
 
 
 @pytest.mark.parametrize("argv", [["--seed", "0"], ["--seed", "9"], ["--seed", "95", "--n-episodes", "10"]])

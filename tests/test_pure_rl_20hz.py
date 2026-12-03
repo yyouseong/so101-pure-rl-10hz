@@ -379,11 +379,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
             expected = np.clip(cube_to_tip / env._obs_builder.workspace_span, -1.0, 1.0)
             np.testing.assert_allclose(obs[grip_vector_start : grip_vector_start + 3], expected)
             assert info["stage_idx"] == 0
-            grip_lo, grip_hi = env.action_interface.ranges[-1]
-            opening = (env.data.qpos[env.action_interface.qadr[-1]] - grip_lo) / (grip_hi - grip_lo)
-            assert info["potential_terms"]["open_approach"] == pytest.approx(
-                closeness(env._pair_distance(), d0) * float(np.clip(opening, 0.0, 1.0))
-            )
+            assert info["potential_terms"]["approach"] == pytest.approx(closeness(env._pair_distance(), d0))
             if term or trunc:
                 break
         # The returned copy cannot alias env state.

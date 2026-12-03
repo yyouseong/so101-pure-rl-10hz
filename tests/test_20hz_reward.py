@@ -3,9 +3,10 @@
 import mujoco
 import numpy as np
 import pytest
+import yaml
 
 from pure_rl.action import ACTION_SCALE_XYZ_M, DRIVER_MAX_VEL_RAD_S, FRAME_SKIP, MAX_JOINT_DELTA_RAD, READY_QPOS
-from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv
+from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv, load_config
 from pure_rl.judge import PickPlaceJudge, StepFacts
 from pure_rl.kinematics import CUBE_HALF, SURFACE_Z, TARGET_XY
 from pure_rl.real_controller import PureRLLoopbackBackend, PureRLRealController
@@ -151,15 +152,16 @@ def test_scripted_trajectory_levels_and_return(successful_trajectory) -> None:
     for stage in range(N_STAGES):
         assert Potential(stage, {"term": 0.0}).value == pytest.approx(stage / N_STAGES)
         assert Potential(stage, {"term": 1.0}).value == pytest.approx((stage + 1) / N_STAGES)
-    # B8/v18: the open two-jaw approach climbs while the open jaws come down around the cube and
-    # peaks on the last step before the cube centre is between the jaws.
-    approach = [info["potential_terms"]["open_approach"] for _, info in success if info["stage_idx"] == 0]
+    # The two-jaw approach peaks on the last step before the cube centre is between the jaws.
+    approach = [info["potential_terms"]["approach"] for _, info in success if info["stage_idx"] == 0]
     first_close = next(i for i, (_, info) in enumerate(success) if info["stage_idx"] == 1)
-    assert len(approach) == first_close and approach[-1] == max(approach) > approach[0]
+    assert len(approach) == first_close and approach[-1] == max(approach) > 0.8
     # Simultaneous-contact substeps: 0 without a both-jaw step, at most the 25 physics substeps.
     for _, info in success:
         assert (info["both_jaw_substeps"] > 0) == info["both_jaws"]
-        assert 0 <= info["both_jaw_substeps"] <= env_frame_skip()
+        assert 0 <= info["airborne_grasp_substeps"] <= info["both_jaw_substeps"] <= FRAME_SKIP
+        if info["stage_idx"] == 2 and not info["has_lifted"]:
+            assert info["potential_terms"]["lifted"] == info["airborne_grasp_substeps"] / FRAME_SKIP
         frac = info["both_jaw_substep_frac"]
         assert frac is None or 0.0 < frac <= 1.0
     for _, info in success:
@@ -366,10 +368,9 @@ def test_approach_keeps_pointing_at_the_cube_and_stays_positive() -> None:
     def at(distance):
         return _observe(potential, judge, distance=distance)
 
-    # grip 0 is half open in this (-1, 1) range: open_approach = closeness * 0.5 (v18).
-    assert at(0.0).terms["open_approach"] == pytest.approx(0.5)
-    assert at(0.1).terms["open_approach"] == pytest.approx(0.25)
-    assert at(0.2).terms["open_approach"] == pytest.approx(closeness(0.2, 0.1) * 0.5) == pytest.approx(1 / 6)
+    assert at(0.0).terms["approach"] == pytest.approx(1.0)
+    assert at(0.1).terms["approach"] == pytest.approx(0.5)
+    assert at(0.2).terms["approach"] == pytest.approx(closeness(0.2, 0.1)) == pytest.approx(1 / 3)
     assert 0.0 < at(0.3).value < at(0.2).value < at(0.1).value < at(0.0).value <= 1.0 / N_STAGES
 
 
@@ -465,10 +466,32 @@ def test_ready_pose_is_clear_and_sees_the_cube_over_dev_seeds() -> None:
         env.close()
 
 
-def env_frame_skip() -> int:
-    from pure_rl.action import FRAME_SKIP
+@pytest.mark.parametrize(("version", "lift_term"), [("v18", 0.0), ("v19", 1 / FRAME_SKIP)])
+def test_partial_lift_requires_two_jaws_and_no_floor_in_the_same_sample(monkeypatch, tmp_path, version, lift_term) -> None:
+    settings = load_config()
+    settings["reward_version"] = version
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(settings))
+    env = PureRLPickPlace20HzEnv(config_path=config)
+    try:
+        env.reset(seed=SCRIPTED_SEED)
+        contacts = env.mon.contacts
+        samples = iter([(True, True), (False, False), (True, False)])
 
-    return FRAME_SKIP
+        def sample(data):
+            both_jaws, on_floor = next(samples, (False, True))
+            return contacts(data) | dict(fixed=True, moving=both_jaws, cube_floor=on_floor, robot_cube=True)
+
+        monkeypatch.setattr(env.mon, "contacts", sample)
+        _, reward, terminated, truncated, info = env.step(np.zeros(env.action_space.shape))
+        assert not terminated and not truncated and info["stage_idx"] == 2
+        assert not info["reached_lift"] and not info["is_success"]
+        assert info["airborne_grasp_substeps"] == 1
+        assert info["both_jaw_substeps"] == 2
+        assert info["potential_terms"] == {"lifted": lift_term, "closeness": 0.0}
+        assert reward == pytest.approx((2 + lift_term / 2) / N_STAGES)
+    finally:
+        env.close()
 
 
 HALF = np.full(3, CUBE_HALF)
@@ -515,7 +538,7 @@ def test_jaws_pressed_on_the_top_face_do_not_score_as_a_side_grasp() -> None:
     assert np.all(np.isinf(side_face_distances(on_top_plus, HALF)))
     assert pair_distance(side_face_distances(on_top_plus, HALF), side_face_distances(on_top_minus, HALF)) == np.inf
     potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
-    assert _observe(potential, PickPlaceJudge(), distance=np.inf).terms["open_approach"] == 0.0
+    assert _observe(potential, PickPlaceJudge(), distance=np.inf).terms["approach"] == 0.0
     # Jaws hanging past the edges, beside the faces, still count.
     beside = _jaw_pad([CUBE_HALF + inset, 0, CUBE_HALF], 0)
     assert side_face_distances(beside, HALF)[0, 0] == pytest.approx(inset)
@@ -562,7 +585,7 @@ def test_stage_zero_needs_open_jaws_around_the_cube() -> None:
     """v18: v16 parked closed ~20 mm from the cube; v17 (mean of the terms) opened at once and hovered
     far above it. The product scores only open jaws that are also close."""
     judge = PickPlaceJudge()
-    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0, reward_version="v18")
     closed_near = _observe(potential, judge, distance=0.0, grip=-1.0)
     open_far = _observe(potential, judge, distance=0.3, grip=1.0)
     open_near = _observe(potential, judge, distance=0.01, grip=1.0)

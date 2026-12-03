@@ -19,7 +19,11 @@ from pure_rl.evaluate import DEV_SEEDS
 
 
 def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(tmp_path, monkeypatch) -> None:
-    settings = load_config()["training"]
+    config = load_config()
+    config["reward_version"] = "v18"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    settings = config["training"]
     interval = settings["validation_interval"]
     n_envs = settings["n_envs"]
     offset = interval // settings["teacher_runs"]
@@ -69,6 +73,7 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
 
     def evaluate(*, model, environment, seeds, mode_name, dr_config, eval_workers, eval_pool, policy_path):
         assert environment.eval_mode and seeds == DEV_SEEDS == list(range(100, 130))
+        assert environment.reward_version == "v18"
         assert eval_workers == settings["eval_workers"] and isinstance(eval_pool, FakePool) and policy_path.is_file()
         assert dr_config.enabled == (mode_name == "latency")
         validation_calls.append((model.num_timesteps, mode_name))
@@ -84,6 +89,7 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
             "collision_rate": 1 / 30 if first_lift else 0.0,
             "mean_grasp_depth_m": 0.02, "mean_release_displacement_m": 0.003,
             "robot_floor_rate": 0.0, "grasp_rate": 0.5, "mean_both_jaw_substep_frac": 0.25,
+            "airborne_grasp_rate": 0.3, "mean_peak_airborne_grasp_frac": 0.1,
             "mean_margin_mm": 4.0, "mean_max_stage": 4.0, "mean_rms_da": 0.2,
         }, []
 
@@ -98,10 +104,14 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
     monkeypatch.setattr(train, "EvalWorkerPool", FakePool)
     monkeypatch.setattr(train, "evaluate_policy_on_seeds", evaluate)
     monkeypatch.setattr(train, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(sys, "argv", ["train", "--run-name", "schedule", "--obs-mode", "privileged", "--val-offset", str(offset)])
+    monkeypatch.setattr(sys, "argv", [
+        "train", "--run-name", "schedule", "--obs-mode", "privileged", "--val-offset", str(offset),
+        "--config", str(config_path),
+    ])
     train.main()
 
     run = tmp_path / "outputs" / "schedule"
+    assert yaml.safe_load((run / "run_config.yaml").read_text())["reward_version"] == "v18"
     with (run / "evaluations" / "history.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert [int(row["validation_target"]) for row in rows] == targets
@@ -112,6 +122,8 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
     assert float(rows[-1]["clean_robot_floor_rate"]) == 0.0
     assert float(rows[-1]["clean_grasp_rate"]) == 0.5
     assert float(rows[-1]["latency_both_jaw_substep_frac"]) == 0.25
+    assert float(rows[-1]["clean_airborne_grasp_rate"]) == 0.3
+    assert float(rows[-1]["latency_peak_airborne_grasp_frac"]) == 0.1
     assert rows[0]["saved_best_lift"] == "0"
     assert rows[1]["saved_best"] == "0" and rows[1]["saved_best_lift"] == "1"
     assert ("policy_best_lift", actual_steps[1]) in saved

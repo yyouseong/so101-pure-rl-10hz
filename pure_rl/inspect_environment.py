@@ -9,7 +9,6 @@ from .action import ACTION_SCALE_XYZ_M
 from .timing import MAX_STEPS
 from .env import RESET_STAGES, PureRLPickPlace20HzEnv
 from .observation import ACTOR_OBS_SIZE
-from .reward import REWARD_VERSION
 
 
 def main() -> None:
@@ -20,7 +19,7 @@ def main() -> None:
         print("environment_version:", environment.environment_version)
         print("observation:", environment.observation_space)
         print("action:", environment.action_space)
-        print("reward version:", REWARD_VERSION)
+        print("reward version:", environment.reward_version)
         print("episode horizon:", environment.max_steps)
         assert environment.max_steps == MAX_STEPS
         assert obs.shape == (ACTOR_OBS_SIZE,) and obs.dtype == np.float32

@@ -1,4 +1,4 @@
-"""Staged level reward (v16: v14 with the two-jaw approach of B8) for contact-judged pick-and-place."""
+"""Staged rewards for the v18 approach and v19 lift experiments."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -9,10 +9,18 @@ from .judge import PickPlaceJudge
 from .kinematics import CUBE_HALF, TARGET_XY
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v18"
+REWARD_VERSION = "v19"
+REWARD_VERSIONS = ("v18", REWARD_VERSION)
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
 N_STAGES = 4  # approach, close, carry, release
+
+
+def configured_reward_version(config: dict) -> str:
+    version = config.get("reward_version", REWARD_VERSION)
+    if version not in REWARD_VERSIONS:
+        raise ValueError(f"reward_version must be one of {REWARD_VERSIONS}; got {version!r}")
+    return version
 
 
 @dataclass(frozen=True)
@@ -132,17 +140,17 @@ def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float
 
 
 class PickPlacePotential:
-    """Four stages, each with its own score (reward v16 = v14 with the B8 approach). The stage comes from the current state and
+    """Four stages, each with its own score. The stage comes from the current state and
     the judge's PDF latches, never from a stage reached earlier, so leaving a stage's condition drops
     the level at once (a stage cannot be banked and then abandoned).
 
     1 approach  until the cube centre is between the jaws:  closeness(e_pair, its value at the ready pose),
-                                                             times the opening fraction of the MJCF gripper range (v18)
+                                                             multiplied by opening only in v18
     2 close     until both jaws hold the cube:              closing fraction of the MJCF gripper range,
                                                              antipodal alignment of the jaws to the cube faces
-    3 carry     while both jaws hold it or it is lifted:    lifted (0 / 1), closeness(3-D distance to the
-                                                             placed pose, distance at the lift); both 0 while
-                                                             the cube is on the floor. Touching the floor
+    3 carry     while both jaws hold it or it is lifted:    airborne grasp fraction before lift in v19
+                                                             and 0 in v18; once lifted, 1 and closeness to
+                                                             the placed pose. Touching the floor
                                                              outside the target cancels the lift (judge), so
                                                              the score resets and the reference is re-taken
                                                              at the next lift
@@ -150,8 +158,11 @@ class PickPlacePotential:
                                                              visible top-view points / 5, hold / 40
     Success (PDF 2 s hold) ends the episode with +100."""
 
-    def __init__(self, d0: float, board_top: float, grip_upper: float, grip_lower: float) -> None:
+    def __init__(
+        self, d0: float, board_top: float, grip_upper: float, grip_lower: float, *, reward_version: str = REWARD_VERSION
+    ) -> None:
         self.d0 = d0
+        self.reward_version = reward_version
         self.place_pose = np.r_[TARGET_XY, board_top + CUBE_HALF]  # Upright cube on the MJCF board
         self.grip_upper = grip_upper
         self.grip_lower = grip_lower
@@ -182,6 +193,7 @@ class PickPlacePotential:
         cube_rot: np.ndarray,
         grip: float,
         n_visible: int,
+        airborne_grasp_fraction: float = 0.0,
     ) -> Potential:
         if not judge.lifted:
             self.d_lift = None
@@ -200,7 +212,8 @@ class PickPlacePotential:
             })
         if both_jaws or judge.lifted:
             if not judge.lifted:
-                return Potential(2, {"lifted": 0.0, "closeness": 0.0})
+                lift_progress = airborne_grasp_fraction if self.reward_version == "v19" else 0.0
+                return Potential(2, {"lifted": lift_progress, "closeness": 0.0})
             d_place = float(np.linalg.norm(cube - self.place_pose))
             if self.d_lift is None:
                 self.d_lift = d_place
@@ -213,15 +226,14 @@ class PickPlacePotential:
                 "closing": min(closing, 1.0 - np.finfo(float).eps),
                 "align": antipodal_alignment(closing_axis, cube_rot),
             })
-        # Evaluated only in stage 0: the jaw meshes are the most expensive geometry of the step.
-        # v18: stage 0 is the product of the two-jaw approach and the open fraction of the MJCF
-        # gripper range. v16 parked closed 15-40 mm from the cube (approach ~0.8). v17 averaged the
-        # two terms: its teachers opened fully at once, took the free half of the band and hovered
-        # 100-260 mm above the cube. With the product, only open jaws around the cube score high,
-        # and closed jaws or open jaws far away score low (Meta-World pick-place caging x opening).
+        # Evaluate the expensive jaw geometry only in stage 0. v19 retains the v16 approach so
+        # the lift signal can be compared separately from v18's opening multiplier.
+        approach = closeness(pair_distance(), self.d0)
+        if self.reward_version == "v19":
+            return Potential(0, {"approach": approach})
         span = max(self.grip_upper - self.grip_lower, np.finfo(float).eps)
         opening = _unit((grip - self.grip_lower) / span)
-        return Potential(0, {"open_approach": closeness(pair_distance(), self.d0) * opening})
+        return Potential(0, {"open_approach": approach * opening})
 
 
 class ReleaseDisplacementMonitor:
