@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,14 @@ from .vision import CubeObservation, cube_top_visible
 PLACEMENT_ERROR_M = 0.005  # TERM_PROJECT.pdf section 1.1, each spawn axis
 OFFICIAL_SEED_RANGE = (0, 10)
 RESET_STAGES = ("ready",)
+# Everything besides the MuJoCo integration state that an episode carries forward.
+_EPISODE_ATTRS = (
+    "q_target", "judge", "_robot_floor", "_monitor_hit", "_min_monitor_clear_mm", "_reached_grasp",
+    "_reached_place", "_reached_release", "_max_stage", "_vision_read_substep", "_joint_read_substep",
+    "_prev_action", "cube_observation", "_q_obs", "_history", "_potential", "_grasp_penalties",
+    "_grasp_depth_m", "_phi", "_spawn", "all_visible", "n_visible",
+)
+_MJ_STATE = mujoco.mjtState.mjSTATE_INTEGRATION
 IMAGE_WIDTH = 640
 IMAGE_HEIGHT = 480
 
@@ -49,6 +58,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         allow_official_seeds: bool = False,
         render_mode: str | None = None,
         obs_mode: str = "actor",
+        visited_state_resets: bool | None = None,
     ) -> None:
         super().__init__()
         if render_mode not in (None, "rgb_array"):
@@ -93,6 +103,18 @@ class PureRLPickPlace20HzEnv(gym.Env):
             self.observation_space = self._obs_builder.space
         self.action_space = spaces.Box(-1.0, 1.0, shape=(ACTION_DIM,), dtype=np.float32)
         self._last_actor_obs = np.zeros(ACTOR_OBS_SIZE, dtype=np.float32)
+
+        # Visited-state resets (Go-Explore, Ecoffet et al. 2021): training episodes may restart from
+        # the first state of a stage that this worker's own rollouts entered. Nothing is curated:
+        # every first entry is kept, the stage and the state are drawn uniformly. Evaluation always
+        # starts from the PDF ready pose.
+        if visited_state_resets is None:
+            visited_state_resets = bool(self.full_config["training"].get("visited_state_resets", False))
+        self.visited_state_resets = bool(visited_state_resets) and not self.eval_mode
+        self.stage_archive: dict[int, list[tuple[np.ndarray, dict[str, Any], np.ndarray]]] = {}
+        self._reset_stage = "ready"
+        self._start_stage = 0
+        self._mj_state_size = mujoco.mj_stateSize(self.model, _MJ_STATE)
 
         self._rng = np.random.default_rng([self.seed_offset, 0x5EED])
         self._dr_rng = np.random.default_rng([self.seed_offset, 0xD12])
@@ -223,6 +245,14 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.judge.released = not contacts["robot_cube"]
         self.judge.resting_inside = contacts["cube_floor"] and target_contains_bottom(facts.margin_mm)
         self.judge.retreated = self.all_visible
+        self._reset_stage = "ready"
+        self._start_stage = self._archived_stage = 0
+        if self.visited_state_resets and stage is None and self.stage_archive:
+            choices = [0, *sorted(self.stage_archive)]
+            pick = int(choices[self._rng.integers(len(choices))])
+            if pick:
+                states = self.stage_archive[pick]
+                return self._restore(pick, states[int(self._rng.integers(len(states)))])
         return self._observation(None, facts), {
             **self._scene_info(),
             "margin_mm": facts.margin_mm,
@@ -232,11 +262,40 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "failure_reason": "",
         }
 
+    def _snapshot(self, obs: np.ndarray) -> tuple[np.ndarray, dict[str, Any], np.ndarray]:
+        state = np.empty(self._mj_state_size)
+        mujoco.mj_getState(self.model, self.data, state, _MJ_STATE)
+        extra = copy.deepcopy({name: getattr(self, name) for name in _EPISODE_ATTRS})
+        extra["_prev_geom_xy"] = copy.deepcopy(self._step_contacts._prev_geom_xy)
+        return state, extra, obs.copy()
+
+    def _restore(self, stage: int, snapshot: tuple[np.ndarray, dict[str, Any], np.ndarray]):
+        state, extra, obs = snapshot
+        mujoco.mj_setState(self.model, self.data, state, _MJ_STATE)
+        mujoco.mj_forward(self.model, self.data)
+        extra = copy.deepcopy(extra)
+        self._step_contacts.restart()
+        self._step_contacts._prev_geom_xy = extra.pop("_prev_geom_xy")
+        for name, value in extra.items():
+            setattr(self, name, value)
+        self._reset_stage = f"visited_stage_{stage}"
+        self._start_stage = self._archived_stage = stage
+        self._last_actor_obs = obs[:ACTOR_OBS_SIZE].copy()
+        j = self.judge
+        return obs.copy(), {
+            **self._scene_info(),
+            "stage_idx": stage,
+            "phi": self._phi,
+            "is_success": False,
+            "failure_reason": "",
+            "elapsed_steps": j.n_steps,
+        }
+
     def _scene_info(self) -> dict[str, Any]:
         return {
             "spawn_xy": self._spawn[:2],
             "spawn_yaw_rad": self._spawn[2],
-            "reset_stage": "ready",
+            "reset_stage": self._reset_stage,
             "episode_max_steps": self.max_steps,
             "all_visible": self.all_visible,
             "n_visible": self.n_visible,
@@ -370,6 +429,14 @@ class PureRLPickPlace20HzEnv(gym.Env):
         )
         # Built after the potential update so the privileged references match this step's Phi.
         obs = self._observation(q_obs_prev, facts)
+        if (
+            self.visited_state_resets
+            and potential.stage > max(self._start_stage, self._archived_stage)
+            and not (j.terminated or j.done)
+        ):
+            # First entry of this episode into a new stage: keep the state as a future start.
+            self.stage_archive.setdefault(potential.stage, []).append(self._snapshot(obs))
+            self._archived_stage = potential.stage
         self._max_stage = max(self._max_stage, potential.stage)
         self._reached_grasp |= facts.both_jaws
         self._reached_place |= j.lifted and j.resting_inside

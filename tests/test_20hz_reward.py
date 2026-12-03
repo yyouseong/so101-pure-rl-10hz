@@ -339,3 +339,40 @@ def test_dragging_a_jaw_along_the_floor_is_measured() -> None:
         assert floor != jaw
     finally:
         env.close()
+
+
+def test_visited_state_resets_replay_the_policys_own_stage_entries(successful_trajectory) -> None:
+    _, actions = successful_trajectory
+    env = PureRLPickPlace20HzEnv(dr_config=DRConfig.clean(), obs_mode="privileged")
+    try:
+        assert not env.visited_state_resets  # evaluation never restarts from archived states
+        env.visited_state_resets = True
+        env.reset(seed=SCRIPTED_SEED)
+        original = []
+        for action in actions:
+            obs, reward, terminated, truncated, info = env.step(action)
+            original.append((obs, reward, info["stage_idx"]))
+            if terminated or truncated:
+                break
+        assert {1, 2, 4}.issubset(env.stage_archive)
+        assert all(len(states) == 1 for states in env.stage_archive.values())  # first entry only
+
+        first_lift = next(i for i, (_, _, stage) in enumerate(original) if stage == 2)
+        obs, info = env._restore(2, env.stage_archive[2][0])
+        assert info["reset_stage"] == "visited_stage_2" and info["stage_idx"] == 2
+        np.testing.assert_array_equal(obs, original[first_lift][0])
+        for (obs_ref, reward_ref, _), action in zip(original[first_lift + 1 :], actions[first_lift + 1 :]):
+            obs, reward, terminated, truncated, info = env.step(action)
+            assert reward == pytest.approx(reward_ref)
+            np.testing.assert_allclose(obs, obs_ref)
+        assert info["is_success"]
+        # Restored episodes do not re-archive the stage they started from.
+        assert len(env.stage_archive[2]) == 1
+
+        starts = set()
+        for _ in range(40):
+            _, info = env.reset()
+            starts.add(info["reset_stage"])
+        assert "ready" in starts and any(s.startswith("visited_stage_") for s in starts)
+    finally:
+        env.close()
