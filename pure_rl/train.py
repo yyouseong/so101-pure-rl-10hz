@@ -127,6 +127,8 @@ def main() -> None:
         help="Initial value of the auto entropy coefficient (ent_coef='auto_<v>').",
     )
     parser.add_argument("--threads", type=int, default=None)
+    parser.add_argument("--core-offset", type=int, default=0,
+                        help="Shift the pinned env-worker cores (seed + rank + offset); the seeds stay the same")
     args = parser.parse_args()
 
     if args.steps is not None and args.steps <= 0:
@@ -251,7 +253,7 @@ def main() -> None:
     else:
         pin = bool(training.get("pin_env_workers", False))
         fns = [
-            _make_worker(args.config, seed + rank, obs_mode, _worker_core(seed + rank) if pin else None)
+            _make_worker(args.config, seed + rank, obs_mode, _worker_core(seed + rank + args.core_offset) if pin else None)
             for rank in range(n_envs)
         ]
         # fork: workers share the already imported torch pages instead of importing torch again

@@ -208,6 +208,7 @@ def _run_episode(
         "reached_grasp": bool(info.get("reached_grasp", False)),
         "reached_lift": bool(info.get("reached_lift", False)),
         "grasp_depth_m": info.get("grasp_depth_m"),
+        "both_jaw_substep_frac": info.get("both_jaw_substep_frac"),
         "release_displacement_m": info.get("release_displacement_m"),
         "reached_place": bool(info.get("reached_place", False)),
         "reached_release": bool(info.get("reached_release", False)),
@@ -258,6 +259,7 @@ def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     valid = [r for r in rows if r["margin_mm"] > -50.0]
     grasp_depths = [r["grasp_depth_m"] for r in rows if r["grasp_depth_m"] is not None]
     displacements = [r["release_displacement_m"] for r in rows if r["release_displacement_m"] is not None]
+    both_fracs = [r["both_jaw_substep_frac"] for r in rows if r.get("both_jaw_substep_frac") is not None]
     return {
         "mode": mode_name,
         "episodes": len(rows),
@@ -277,6 +279,7 @@ def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "grasp_rate": sum(r["reached_grasp"] for r in rows) / n,
         "lift_rate": sum(r["reached_lift"] for r in rows) / n,
         "mean_grasp_depth_m": float(np.mean(grasp_depths)) if grasp_depths else None,
+        "mean_both_jaw_substep_frac": float(np.mean(both_fracs)) if both_fracs else None,
         "mean_release_displacement_m": float(np.mean(displacements)) if displacements else None,
         "place_rate": sum(r["reached_place"] for r in rows) / n,
         "release_rate": sum(r["reached_release"] for r in rows) / n,

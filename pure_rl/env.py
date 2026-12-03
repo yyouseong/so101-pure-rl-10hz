@@ -15,12 +15,12 @@ from gymnasium import spaces
 from . import DEFAULT_CONFIG_PATH, PROJECT_ROOT
 from .action import ACTION_DIM, DRIVER_CONTROL_HZ, FRAME_SKIP, JOINT_NAMES, READY_QPOS, ActionInterface, driver_rate_limit
 from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_workspace, target_contains_bottom
-from .kinematics import SPAWN_X, SPAWN_Y, SceneMonitor
+from .kinematics import SPAWN_X, SPAWN_Y, JawFaceDistances, SceneMonitor
 from .latency import DRConfig
 from .model_cache import load_model
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
 from .reward import (
-    PickPlacePotential, ReleaseDisplacementMonitor, compute_step_reward, cube_between_jaws, jaw_wedge,
+    PickPlacePotential, ReleaseDisplacementMonitor, compute_step_reward, cube_between_jaws, pair_distance,
 )
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
@@ -33,7 +33,7 @@ _EPISODE_ATTRS = (
     "q_target", "judge", "_robot_floor", "_monitor_hit", "_min_monitor_clear_mm", "_reached_grasp",
     "_reached_place", "_reached_release", "_max_stage", "_vision_read_substep", "_joint_read_substep",
     "_prev_action", "cube_observation", "_q_obs", "_history", "_potential", "_grasp_penalties",
-    "_grasp_depth_m", "_phi", "_spawn", "all_visible", "n_visible",
+    "_grasp_depth_m", "_phi", "_spawn", "all_visible", "n_visible", "_both_jaw_substeps", "_both_jaw_steps",
 )
 _MJ_STATE = mujoco.mjtState.mjSTATE_INTEGRATION
 IMAGE_WIDTH = 640
@@ -88,6 +88,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         # Week11 lecture 3.3 identifies this site on the moving jaw as the observation reference.
         self._fingertip_site = self.model.site("moving_fingertip").id
         self._moving_jaw_bid = self.model.body("moving_jaw_so101_v1").id
+        self._jaw_faces = JawFaceDistances(self.model, self.mon)
         self.act_ids = np.array([self.model.actuator(name).id for name in JOINT_NAMES])
         self.q_ready = READY_QPOS.copy()
         self._timestep = float(self.model.opt.timestep)
@@ -146,9 +147,9 @@ class PureRLPickPlace20HzEnv(gym.Env):
         """Moving-jaw hinge: origin of the MJCF body that carries the gripper joint."""
         return self.data.xpos[self._moving_jaw_bid]
 
-    def _jaw_distance(self, cube: np.ndarray) -> float:
-        """reward.jaw_wedge distance: 0 in-plane when the cube centre is inside the jaw wedge."""
-        return jaw_wedge(self._jaw_pivot(), self._gripperframe(), self._moving_fingertip(), cube)[0]
+    def _pair_distance(self) -> float:
+        """reward.pair_distance (B8 e_pair) of the MJCF jaw meshes and the cube side faces."""
+        return pair_distance(*self._jaw_faces(self.data))
 
     def _closing_axis(self) -> np.ndarray:
         """gripperframe z: the direction the moving jaw opens along (measured on the MJCF model)."""
@@ -236,14 +237,18 @@ class PureRLPickPlace20HzEnv(gym.Env):
         snap = self._obs_builder.make_snap(self._q_obs, self._prev_action)
         self._history = [snap, snap.copy()]
         cube = self._cube_pos()
+        e_pair0 = self._pair_distance()
+        if not np.isfinite(e_pair0):
+            raise RuntimeError("Ready pose must give a finite two-jaw approach distance")
         self._potential = PickPlacePotential(
-            self._jaw_distance(cube),
+            e_pair0,
             self._step_contacts.board_top,
             self.action_interface.ranges[-1, 1],
             self.action_interface.ranges[-1, 0],
         )
         self._grasp_penalties = ReleaseDisplacementMonitor(cube)
         self._grasp_depth_m: float | None = None
+        self._both_jaw_substeps = self._both_jaw_steps = 0
         self._phi = 0.0
 
         facts = StepFacts(
@@ -425,7 +430,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             both_jaws=facts.both_jaws,
             between_jaws=cube_between_jaws(self._jaw_pivot(), self._gripperframe(), self._moving_fingertip(), cube),
             cube=cube,
-            jaw_distance=self._jaw_distance(cube),
+            pair_distance=self._pair_distance,
             closing_axis=self._closing_axis(),
             cube_rot=self.data.xmat[self.mon.cube_bid].reshape(3, 3),
             grip=self.data.qpos[interface.qadr[-1]],
@@ -458,6 +463,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             self._archived_stage = potential.stage
         self._max_stage = max(self._max_stage, potential.stage)
         self._reached_grasp |= facts.both_jaws
+        self._both_jaw_substeps += facts.both_jaw_substeps
+        self._both_jaw_steps += facts.both_jaws
         self._reached_place |= j.lifted and j.resting_inside
         self._reached_release |= j.lifted and j.resting_inside and j.released
 
@@ -473,6 +480,11 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "fully_released": j.released,
             "retreated": j.retreated,
             "both_jaws": facts.both_jaws,
+            "both_jaw_substeps": facts.both_jaw_substeps,
+            # B8 metric: share of the physics substeps of the both-jaw steps that kept both jaws on.
+            "both_jaw_substep_frac": (
+                self._both_jaw_substeps / (FRAME_SKIP * self._both_jaw_steps) if self._both_jaw_steps else None
+            ),
             "robot_cube_contact": facts.robot_cube,
             "margin_mm": facts.margin_mm,
             "final_yaw_deg": float(np.degrees(self.mon.cube_yaw(self.data))),

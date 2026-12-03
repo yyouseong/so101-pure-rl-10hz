@@ -1,5 +1,6 @@
-"""Staged level reward (v14) for contact-judged pick-and-place."""
+"""Staged level reward (v16: v14 with the two-jaw approach of B8) for contact-judged pick-and-place."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -9,7 +10,7 @@ from .kinematics import CUBE_HALF, TARGET_XY
 from .timing import HOLD_STEPS_REQUIRED
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v14"
+REWARD_VERSION = "v16"
 DISTANCE_WEIGHT = 10.0  # week11 config.yaml reward.distance_weight (kept for reference; v14 uses stage levels)
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
@@ -87,6 +88,37 @@ def cube_between_jaws(pivot: np.ndarray, gripperframe: np.ndarray, fingertip: np
     return inside and out_of_plane <= CUBE_HALF
 
 
+def side_face_distances(points: np.ndarray, half: np.ndarray) -> np.ndarray:
+    """Distance from a point set (one jaw's MJCF collision vertices, in the cube geom frame) to each
+    finite side-face rectangle of the cube box with half sizes ``half`` (MJCF geom_size).
+
+    Returns a (2, 2) array: [side axis x / y][outward sign + / -]. Points above the top face and
+    inside its outline are ignored: jaws pressed on the top near two opposite edges would otherwise be
+    as close to both side faces as jaws beside them (B8 review). inf when no point is left."""
+    p = np.asarray(points, dtype=float).reshape(-1, 3)
+    hx, hy, hz = (float(v) for v in half)
+    over_top = (p[:, 2] > hz) & (np.abs(p[:, 0]) <= hx) & (np.abs(p[:, 1]) <= hy)
+    p = p[~over_top]
+    if not len(p):
+        return np.full((2, 2), np.inf)
+    over_z = np.maximum(np.abs(p[:, 2]) - hz, 0.0) ** 2
+    over_x = np.maximum(np.abs(p[:, 0]) - hx, 0.0) ** 2
+    over_y = np.maximum(np.abs(p[:, 1]) - hy, 0.0) ** 2
+    out = np.empty((2, 2))
+    for axis, lateral, h in ((0, over_y + over_z, hx), (1, over_x + over_z, hy)):
+        out[axis, 0] = np.min((p[:, axis] - h) ** 2 + lateral)
+        out[axis, 1] = np.min((p[:, axis] + h) ** 2 + lateral)
+    return np.sqrt(out)
+
+
+def pair_distance(fixed: np.ndarray, moving: np.ndarray) -> float:
+    """e_pair (B8): over both pairs of opposite side faces and both jaw assignments, the smallest
+    distance of the farther jaw. Only both jaws near opposite faces make it small."""
+    return float(min(
+        max(fixed[axis, k], moving[axis, 1 - k]) for axis in (0, 1) for k in (0, 1)
+    ))
+
+
 def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float:
     """1 when the jaw closing axis is normal to a pair of opposite cube side faces (parallel-jaw
     antipodal grasp, Nguyen 1988); 0 on a cube diagonal (45 deg, the farthest a horizontal axis can be
@@ -102,11 +134,11 @@ def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float
 
 
 class PickPlacePotential:
-    """Four stages, each with its own score (reward v14). The stage comes from the current state and
+    """Four stages, each with its own score (reward v16 = v14 with the B8 approach). The stage comes from the current state and
     the judge's PDF latches, never from a stage reached earlier, so leaving a stage's condition drops
     the level at once (a stage cannot be banked and then abandoned).
 
-    1 approach  until the cube centre is between the jaws:  closeness(distance to the jaw wedge, its start value)
+    1 approach  until the cube centre is between the jaws:  closeness(e_pair, its value at the ready pose)
     2 close     until both jaws hold the cube:              closing fraction of the MJCF gripper range,
                                                              antipodal alignment of the jaws to the cube faces
     3 carry     while both jaws hold it or it is lifted:    lifted (0 / 1), closeness(3-D distance to the
@@ -146,7 +178,7 @@ class PickPlacePotential:
         both_jaws: bool,
         between_jaws: bool,
         cube: np.ndarray,
-        jaw_distance: float,
+        pair_distance: Callable[[], float],
         closing_axis: np.ndarray,
         cube_rot: np.ndarray,
         grip: float,
@@ -182,7 +214,8 @@ class PickPlacePotential:
                 "closing": min(closing, 1.0 - np.finfo(float).eps),
                 "align": antipodal_alignment(closing_axis, cube_rot),
             })
-        return Potential(0, {"approach": closeness(jaw_distance, self.d0)})
+        # Evaluated only in stage 0: the jaw meshes are the most expensive geometry of the step.
+        return Potential(0, {"approach": closeness(pair_distance(), self.d0)})
 
 
 class ReleaseDisplacementMonitor:

@@ -12,7 +12,7 @@ from pure_rl.real_controller import PureRLLoopbackBackend, PureRLRealController
 from pure_rl.reward import (
     FAILURE_PENALTY, N_STAGES, SUCCESS_BONUS,
     PickPlacePotential, Potential, ReleaseDisplacementMonitor, closeness, compute_step_reward,
-    cube_between_jaws, jaw_wedge,
+    cube_between_jaws, jaw_wedge, pair_distance, side_face_distances,
 )
 from pure_rl.timing import DT, HOLD_STEPS_REQUIRED
 
@@ -151,6 +151,17 @@ def test_scripted_trajectory_levels_and_return(successful_trajectory) -> None:
     for stage in range(N_STAGES):
         assert Potential(stage, {"term": 0.0}).value == pytest.approx(stage / N_STAGES)
         assert Potential(stage, {"term": 1.0}).value == pytest.approx((stage + 1) / N_STAGES)
+    # B8: the two-jaw approach climbs while the open jaws come down around the cube and peaks on the
+    # last step before the cube centre is between the jaws.
+    approach = [info["potential_terms"]["approach"] for _, info in success if info["stage_idx"] == 0]
+    first_close = next(i for i, (_, info) in enumerate(success) if info["stage_idx"] == 1)
+    assert len(approach) == first_close and approach[-1] == max(approach) > 0.8
+    # Simultaneous-contact substeps: 0 without a both-jaw step, at most the 25 physics substeps.
+    for _, info in success:
+        assert (info["both_jaw_substeps"] > 0) == info["both_jaws"]
+        assert 0 <= info["both_jaw_substeps"] <= env_frame_skip()
+        frac = info["both_jaw_substep_frac"]
+        assert frac is None or 0.0 < frac <= 1.0
     for _, info in success:
         if info["stage_idx"] == 1:
             closing, align = info["potential_terms"]["closing"], info["potential_terms"]["align"]
@@ -206,19 +217,19 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
         placed = potential.place_pose
         judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
         potential.observe(
-            judge, both_jaws=True, between_jaws=True, cube=placed, jaw_distance=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
+            judge, both_jaws=True, between_jaws=True, cube=placed, pair_distance=lambda: 0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
         )
 
         # Placement latches the closed grip angle; opening is measured from it.
         judge.advance(StepFacts(both_jaws=True, cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
         placing = potential.observe(
-            judge, both_jaws=True, between_jaws=True, cube=placed, jaw_distance=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
+            judge, both_jaws=True, between_jaws=True, cube=placed, pair_distance=lambda: 0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
         )
         assert placing.stage == 3 and placing.terms["opening"] == 0.0
         for _ in range(HOLD_STEPS_REQUIRED):
             judge.advance(StepFacts(cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
             holding = potential.observe(
-                judge, both_jaws=False, between_jaws=True, cube=placed, jaw_distance=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=(lower + upper) / 2,
+                judge, both_jaws=False, between_jaws=True, cube=placed, pair_distance=lambda: 0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=(lower + upper) / 2,
                 n_visible=N_VISIBILITY_RAYS,
             )
             assert holding.stage == 3 and holding.terms["opening"] == pytest.approx(0.5)
@@ -229,7 +240,7 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
 
 def _observe(potential, judge, *, both_jaws=False, between_jaws=False, cube=np.zeros(3), distance=0.0, grip=0.0):
     return potential.observe(
-        judge, both_jaws=both_jaws, between_jaws=between_jaws, cube=cube, jaw_distance=distance,
+        judge, both_jaws=both_jaws, between_jaws=between_jaws, cube=cube, pair_distance=lambda: distance,
         closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=grip, n_visible=0,
     )
 
@@ -378,7 +389,12 @@ def test_visited_state_resets_replay_the_policys_own_stage_entries(successful_tr
         assert all(len(states) == 1 for states in env.stage_archive.values())  # first entry only
 
         first_lift = next(i for i, (_, _, stage) in enumerate(original) if stage == 2)
+        e_pair0 = env._potential.d0
+        env.reset(seed=SCRIPTED_SEED + 1, options={"reset_stage": "ready"})
+        assert env._potential.d0 != e_pair0
         obs, info = env._restore(2, env.stage_archive[2][0])
+        # The restored episode keeps the approach scale measured at its own ready pose (B8).
+        assert env._potential.d0 == e_pair0
         assert info["reset_stage"] == "visited_stage_2" and info["stage_idx"] == 2
         np.testing.assert_array_equal(obs, original[first_lift][0])
         for (obs_ref, reward_ref, _), action in zip(original[first_lift + 1 :], actions[first_lift + 1 :]):
@@ -419,5 +435,98 @@ def test_ready_pose_is_clear_and_sees_the_cube_over_dev_seeds() -> None:
             _, info = env.reset(seed=seed)  # reset raises if the ready pose touches anything
             assert info["observation_visible"]
             assert env._jaw_mid()[2] > env._cube_pos()[2] + CUBE_HALF
+    finally:
+        env.close()
+
+
+def env_frame_skip() -> int:
+    from pure_rl.action import FRAME_SKIP
+
+    return FRAME_SKIP
+
+
+HALF = np.full(3, CUBE_HALF)
+
+
+def _jaw_pad(centre, normal_axis: int) -> np.ndarray:
+    """Synthetic jaw: a 10 x 10 mm grid of points around ``centre`` in the plane normal to an axis."""
+    grid = np.linspace(-0.005, 0.005, 5)
+    a, b = [ax for ax in range(3) if ax != normal_axis]
+    pts = np.zeros((25, 3))
+    pts[:, a], pts[:, b] = np.repeat(grid, 5), np.tile(grid, 5)
+    return pts + centre
+
+
+def test_pair_distance_is_set_by_the_farther_jaw_and_needs_opposite_faces() -> None:
+    gap = 0.002
+    beside_plus = _jaw_pad([CUBE_HALF + gap, 0, 0], 0)
+    beside_minus = _jaw_pad([-CUBE_HALF - gap, 0, 0], 0)
+    fixed, moving = side_face_distances(beside_plus, HALF), side_face_distances(beside_minus, HALF)
+    assert fixed[0, 0] == pytest.approx(gap) and moving[0, 1] == pytest.approx(gap)
+    assert pair_distance(fixed, moving) == pytest.approx(gap)
+    # One jaw close, the other 40 mm out: the far jaw decides.
+    far = side_face_distances(_jaw_pad([-CUBE_HALF - 0.04, 0, 0], 0), HALF)
+    assert pair_distance(fixed, far) == pytest.approx(0.04)
+    # Both jaws beside the SAME face is no grasp: the best pair is then the neighbouring faces,
+    # reached only past the cube's corner (sqrt(2^2 + 7.5^2) mm for this 10 mm pad).
+    assert pair_distance(fixed, fixed) == pytest.approx(np.hypot(gap, CUBE_HALF - 0.005))
+
+
+def test_pair_distance_is_the_same_for_a_cube_turned_90_degrees() -> None:
+    rng = np.random.default_rng(3)
+    fixed_pts, moving_pts = rng.normal(0, 0.03, (40, 3)), rng.normal(0, 0.03, (40, 3))
+    turn = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    base = pair_distance(side_face_distances(fixed_pts, HALF), side_face_distances(moving_pts, HALF))
+    turned = pair_distance(side_face_distances(fixed_pts @ turn.T, HALF), side_face_distances(moving_pts @ turn.T, HALF))
+    assert turned == pytest.approx(base)
+
+
+def test_jaws_pressed_on_the_top_face_do_not_score_as_a_side_grasp() -> None:
+    inset = 0.002
+    on_top_plus = _jaw_pad([CUBE_HALF - 0.005 - inset, 0, CUBE_HALF + 0.0005], 2)
+    on_top_minus = _jaw_pad([-CUBE_HALF + 0.005 + inset, 0, CUBE_HALF + 0.0005], 2)
+    # Without the top-face rule these points are ~2 mm from the side faces' top edges.
+    assert np.all(np.isinf(side_face_distances(on_top_plus, HALF)))
+    assert pair_distance(side_face_distances(on_top_plus, HALF), side_face_distances(on_top_minus, HALF)) == np.inf
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
+    assert _observe(potential, PickPlaceJudge(), distance=np.inf).terms["approach"] == 0.0
+    # Jaws hanging past the edges, beside the faces, still count.
+    beside = _jaw_pad([CUBE_HALF + inset, 0, CUBE_HALF], 0)
+    assert side_face_distances(beside, HALF)[0, 0] == pytest.approx(inset)
+
+
+def test_env_pair_distance_matches_every_jaw_vertex_and_cube_symmetry() -> None:
+    env = PureRLPickPlace20HzEnv(eval_mode=False)
+    try:
+        model, data, mon = env.model, env.data, env.mon
+        centre_of = lambda: (data.geom_xpos[mon.cube_gid], data.geom_xmat[mon.cube_gid].reshape(3, 3))
+
+        def brute():
+            centre, rot = centre_of()
+            out = []
+            for mask in (mon.is_fixed_jaw, mon.is_moving_jaw):
+                pts = []
+                for g in np.flatnonzero(mask):
+                    mid = model.geom_dataid[g]
+                    v = model.mesh_vert[model.mesh_vertadr[mid] : model.mesh_vertadr[mid] + model.mesh_vertnum[mid]]
+                    pts.append(data.geom_xpos[g] + v @ data.geom_xmat[g].reshape(3, 3).T)
+                out.append(side_face_distances((np.concatenate(pts) - centre) @ rot, model.geom_size[mon.cube_gid]))
+            return out
+
+        rng = np.random.default_rng(5)
+        for seed in (101, 102, 103):
+            env.reset(seed=seed)
+            assert np.isfinite(env._potential.d0) and env._potential.d0 == env._pair_distance()
+            for _ in range(15):
+                env.step(rng.uniform(-1, 1, 6))
+                for fast, slow in zip(env._jaw_faces(data), brute()):
+                    np.testing.assert_allclose(fast, slow, rtol=0, atol=1e-12)
+            # Turning the cube by 90 deg about its vertical axis leaves e_pair unchanged.
+            before = env._pair_distance()
+            q = data.qpos[mon.cube_qadr + 3 : mon.cube_qadr + 7].copy()
+            turn = np.array([np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4)])
+            mujoco.mju_mulQuat(data.qpos[mon.cube_qadr + 3 : mon.cube_qadr + 7], q, turn)
+            mujoco.mj_kinematics(model, data)
+            assert env._pair_distance() == pytest.approx(before, abs=1e-9)
     finally:
         env.close()
