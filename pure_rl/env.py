@@ -440,7 +440,10 @@ class PureRLPickPlace20HzEnv(gym.Env):
         prev_phi = self._phi
         self._phi = potential.value
         reward, terms = compute_step_reward(
-            prev_phi, self._phi, success=j.success, failed=bool(j.failure_reason),
+            prev_phi, self._phi, success=j.success,
+            # Floor contact ends the episode (no further reward) but without the week11 -100: v12 with
+            # -100 against about +5 of approach progress kept the teacher ~100 mm from the cube.
+            failed=bool(j.failure_reason) and j.failure_reason != "floor_contact",
             floor_touched=self._robot_floor, release_displacement=release_displacement,
         )
         # Built after the potential update so the privileged references match this step's Phi.
