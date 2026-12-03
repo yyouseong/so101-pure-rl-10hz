@@ -345,7 +345,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
     try:
         assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (85,)
         assert env.observation_space.dtype == np.float32
-        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v7"
+        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v8"
         # Default actor stays exactly as before.
         assert env66.observation_space.shape == (ACTOR_OBS_SIZE,) and env66.environment_version == ENV_VERSION
         check_env(env, skip_render_check=True)
@@ -360,7 +360,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
         cube = env.data.body("object_cube")
         fingertip = env.data.site("moving_fingertip")
         tcp = env.data.site("gripperframe")
-        d0 = env._jaw_excess(cube.xpos)
+        d0 = env._jaw_segment_distance(cube.xpos)
         # The grip vector follows cube position, velocity and the two yaw features.
         grip_vector_start = ACTOR_OBS_SIZE + 3 + 3 + 2
         rng = np.random.default_rng(11)
@@ -378,7 +378,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
             np.testing.assert_allclose(obs[grip_vector_start : grip_vector_start + 3], expected)
             assert info["stage_idx"] == 0
             assert info["potential_terms"]["approach"] == pytest.approx(
-                min(1.0, 1.0 - env._jaw_excess(cube.xpos) / d0)
+                min(1.0, 1.0 - env._jaw_segment_distance(cube.xpos) / d0)
             )
             if term or trunc:
                 break

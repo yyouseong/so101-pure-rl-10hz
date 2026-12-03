@@ -61,18 +61,25 @@ class PickPlaceJudge:
         self.max_hold_steps = 0
         self.success = False
         self.collision = False
+        self.floor_contact = False
         self.out_of_workspace = False
         self.failure_reason = ""
 
     def advance(self, facts: StepFacts) -> None:
         self.n_steps += 1
-        # Training failure = robot touching a non-floor obstacle (monitor, frame, baskets).
-        # Floor (board) contact is only recorded (StepFacts.robot_floor); the action-level collision
-        # query already refuses floor-touching targets, and the evaluation gates still count it.
+        # Failure = robot touching an obstacle (monitor, frame, baskets) or the floor (board): the
+        # evaluation counts floor contact as a collision. v12 ends training episodes on floor contact
+        # too: the v11 teacher rested a jaw on the floor for ~280 of 600 steps at no training cost.
+        # The first runs dropped this rule because random actions hit the floor in 37 of 40
+        # episodes; with the action-level collision query random actions touch it ~7 steps late
+        # in an episode (first contact ~step 510).
         self.collision |= bool(facts.robot_monitor or facts.other_obstacle)
+        self.floor_contact |= bool(facts.robot_floor)
         self.out_of_workspace |= facts.out_of_workspace
         if self.collision:
             self.failure_reason = "collision"
+        elif self.floor_contact:
+            self.failure_reason = "floor_contact"
         elif self.out_of_workspace:
             self.failure_reason = "out_of_workspace"
 
