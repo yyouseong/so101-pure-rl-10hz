@@ -7,6 +7,7 @@
 - 대조군은 v16 수정판(`108b797`)이다. 이 브랜치는 2단계에서 정식 lift 전 `lifted` 항 하나를 바꾼다. 각 정책 step에서 **두 집게가 동시에 큐브에 닿고 큐브가 작업판에서 떨어져 있던 물리 substep 수 / `FRAME_SKIP`**를 쓴다. 기존 2단계 평균을 적용하므로 정식 lift 이후 운반 점수와 PDF 판정은 기존 식을 사용한다.
 - 근거는 v16 수정판의 lift 후보 2개를 DEV 100–109에서 clean·latency로 평가한 결과다. 40회에서 동시 접촉 substep 5,998개 중 작업판에서 떨어진 것은 161개였다. 잠깐 뜬 장면은 있었지만 정식 lift에 도달하지 못한 회차는 13회였다.
 - v18(`37ba2e2`, 원격 `main`의 병합 `a92f31f`)은 v16 수정판의 0단계에서 접근 점수와 그리퍼 개방 비율을 곱한다. v18과 v19는 각각 별도 worktree에서 학습한다.
+- 이 코드에서 실험을 재현할 때는 `pure_rl/config.yaml`의 `reward_version`으로 선택한다. 기본값 `v19`는 v16 수정판의 접근 항과 부분 lift 보상을 사용한다. `v18`은 개방을 반영한 접근 항과 기존 lift 보상을 사용한다. 별도 YAML 파일을 쓸 때는 학습과 평가 모두 `--config <파일>`을 전달한다. 선택한 버전은 `run_config.yaml`과 평가 메타데이터에 기록된다.
 
 | 실행 | 코드 | 학습 seed | 확인할 값 |
 |---|---|---|---|
@@ -17,6 +18,23 @@
 두 pilot은 각 worktree에서 `python -m pure_rl.train --obs-mode privileged --seed 20060 --run-name <실행명> --steps 300000 --val-offset 50000`으로 시작한다. 정책 step당 업데이트 비율과 env 수는 기본 설정을 쓴다. 300k 버퍼는 이 pilot 예산 내에서 데이터를 덮어쓰지 않는다. 서버에서 동시에 실행할 때는 env worker 배치에 맞춰 `--core-offset`을 각각 설정한다.
 
 비교에는 DEV seed 100–129의 `history.csv`에서 동일한 `validation_target`을 사용한다. v19의 `airborne_grasp_rate`는 양쪽으로 잡은 채 잠깐이라도 작업판에서 떨어진 회차 비율이며, `peak_airborne_grasp_frac`는 각 회차에서 가장 길었던 step의 비율을 평균한 값이다. `lift_rate`는 기존 정식 lift 판정으로 비교한다. 공식 seed 0–9는 최종 영상에 사용한다.
+
+## 보상 v17 (`reward-v17`, 5be4b8b)
+
+- 기준은 `v16-judge-diagnostics` 브랜치(`108b797`: PDF substep 유지 판정, 파지를 확인한 뒤 2단계 상태 저장)다. v17은 0단계 점수만 바꾼다.
+- **진단:** v16 950k 체크포인트(seed 20036, 20048)를 DEV 100–109 clean으로 돌렸다. 정책은 그리퍼를 끝까지 닫은 채(−0.175 rad, MJCF 하한) 600 step 대부분을 큐브에서 15–40 mm 떨어져 머물렀다. 1단계에는 거의 들어가지 않았다.
+- 이 자세에서도 큐브를 사이에 두고 잰 `e_pair`가 15–25 mm여서 접근 항이 약 0.8로 유지됐다(에피소드 평균 0.77–0.84). 1단계에 들어가려고 집게를 벌리면 먼저 점수가 내려간다. 닫힌 집게가 가끔 양쪽으로 닿은 것이 750k 진단의 "파지"였다(접촉 114/180, lift 1/180).
+- **변경:** 0단계 점수 `q0 = mean(C(e_pair, e_pair0), opening)`. `opening = (grip − lower) / (upper − lower)`로 MJCF 그리퍼 범위에서 연 비율이다. 손으로 정한 상수는 없다. Meta-World pick-place의 reaching 보상이 감싸기와 함께 그리퍼 개방을 점수에 넣는 것을 참고했다.
+- 준비 자세 그리퍼 0.2 rad에서 `opening` ≈ 0.195다. 준비 자세의 0단계 보상은 (0.5 + 0.195) / 2 / 4 ≈ 0.087이다(v16은 0.125). 25 mm 떨어진 닫힌 집게는 같은 거리에서 끝까지 연 집게보다 0단계 구간의 약 절반만큼 낮다.
+- **테스트:** 96개 통과. 새 테스트는 닫은 그리퍼로 머무는 상태가 더 멀리 있는 연 그리퍼보다 낮은지, 0단계가 모든 1단계 상태보다 낮은지 확인한다.
+- **실행 기록 (2026-12-04 03:40경 시작):** `teacher_v17_s20036`, `_s20048`, `_s20060`. worktree `../so101-pure-rl-10hz-v17`, 코어 104–127, 0–11.
+
+```bash
+PYTHONPATH=. nohup /home/yys_server/emb/so101-pick-place-rl/.venv/bin/python -m pure_rl.train --obs-mode privileged --seed $s --run-name teacher_v17_s$s --val-offset 50000 --core-offset 36 > outputs/teacher_v17_s$s.log 2>&1 &
+```
+
+- 당시 함께 실행한 버전은 v16(`b8-pair-approach`, 코어 12–47)과 v16ph(`v16-judge-diagnostics`, 코어 68–103)였다. v14(약 1.07M)와 v15(약 1.05M)는 lift 0%로 중단했다.
+- **비교:** v17과 v16ph를 같은 seed, 같은 step끼리 비교한다. 다른 것은 0단계 점수뿐이다. 1단계 진입(검증 최고 단계), 양쪽 집게 접촉 substep 비율, 파지, lift를 본다.
 
 ## v16 판정·진단 수정판 (`v16-judge-diagnostics`)
 
@@ -70,8 +88,8 @@ git clone https://github.com/yyouseong/so101-pure-rl-10hz.git && cd so101-pure-r
 git checkout reward-v19-lift
 python -m venv .venv && source .venv/bin/activate      # 또는 conda (Python 3.10+)
 pip install -r requirements.txt pytest
-MUJOCO_GL=egl PYTHONPATH=. python -m pytest -q tests       # 96개 통과 확인
-python -c "import pure_rl.reward as r; print(r.REWARD_VERSION)"   # v19 확인
+MUJOCO_GL=egl PYTHONPATH=. python -m pytest -q tests
+python -m pure_rl.inspect_environment                            # 기본 설정의 보상 버전 및 관측 확인
 ```
 - `outputs/`는 git에 없습니다. MJCF 바이너리 캐시(`outputs/model_cache/`)는 첫 실행 때 자동으로 다시 만듭니다.
 - v10–v13 체크포인트는 옮기지 않아도 됩니다. 보상이 바뀌어 이어서 학습하지 않고, v14는 처음부터 학습합니다.

@@ -27,6 +27,7 @@ from .action import ACTION_DIM, FRAME_SKIP
 from .timing import DT, MAX_STEPS
 from .env import DRConfig, OFFICIAL_SEED_RANGE, PureRLPickPlace20HzEnv, load_config
 from .observation import OBS_MODES, expected_version_for_obs_mode
+from .reward import configured_reward_version
 
 DEV_SEEDS: list[int] = list(range(100, 130))  # Redesign plan E4, DEV seeds 100–129
 OFFICIAL_SEEDS: list[int] = list(range(*OFFICIAL_SEED_RANGE))  # TERM_PROJECT.pdf submission video
@@ -638,6 +639,7 @@ def main() -> int:
     from . import gates as G
 
     parser = argparse.ArgumentParser(description="Evaluate a Week-11-style pure-RL 20 Hz SAC policy.")
+    parser.add_argument("--config", default=None, help="Path to config.yaml (default: pure_rl/config.yaml)")
     parser.add_argument("--run", default="latest")
     parser.add_argument("--policy", default=None)
     parser.add_argument("--model", choices=("best", "final", "converged"), default="best")
@@ -684,7 +686,11 @@ def main() -> int:
             parser.error("--official-seeds may only be combined with Gate 5")
 
     torch.set_num_threads(1)
-    cfg = load_config()
+    cfg = load_config(args.config)
+    try:
+        reward_version = configured_reward_version(cfg)
+    except ValueError as exc:
+        parser.error(str(exc))
     eval_workers = int(
         args.eval_workers if args.eval_workers is not None else cfg.get("evaluation", {}).get("eval_workers", 1)
     )
@@ -693,7 +699,9 @@ def main() -> int:
 
     seeds = OFFICIAL_SEEDS if args.official_seeds else DEV_SEEDS[:args.episodes]
 
-    env_kwargs: Dict[str, Any] = {"eval_mode": True, "allow_official_seeds": bool(args.official_seeds)}
+    env_kwargs: Dict[str, Any] = {
+        "eval_mode": True, "allow_official_seeds": bool(args.official_seeds), "config_path": args.config,
+    }
     if args.obs_mode != "actor":
         env_kwargs["obs_mode"] = args.obs_mode
     environment = PureRLPickPlace20HzEnv(**env_kwargs)
@@ -721,7 +729,7 @@ def main() -> int:
         if eval_workers > 1 and recorder is None and len(seeds) > 1:
             pool = EvalWorkerPool(
                 n_workers=min(eval_workers, len(seeds)),
-                config_path=None,
+                config_path=args.config,
                 eval_mode=True,
                 allow_official_seeds=bool(args.official_seeds),
                 obs_mode=args.obs_mode,
@@ -801,6 +809,7 @@ def main() -> int:
                 "seeds": [int(seeds[0]), int(seeds[-1])] if seeds else None,
                 "obs_mode": args.obs_mode,
                 "judge_version": JUDGE_VERSION,
+                "reward_version": reward_version,
                 "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             },
         )

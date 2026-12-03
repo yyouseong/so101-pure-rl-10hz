@@ -20,7 +20,8 @@ from .latency import DRConfig
 from .model_cache import load_model
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
 from .reward import (
-    PickPlacePotential, ReleaseDisplacementMonitor, compute_step_reward, cube_between_jaws, pair_distance,
+    PickPlacePotential, ReleaseDisplacementMonitor, compute_step_reward, configured_reward_version,
+    cube_between_jaws, pair_distance,
 )
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
@@ -69,6 +70,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.render_mode = render_mode
         self.config_path = None if config_path is None else str(Path(config_path).resolve())
         self.full_config = load_config(config_path)
+        self.reward_version = configured_reward_version(self.full_config)
         self.gamma = float(self.full_config["training"]["gamma"])
         xml = self.full_config["task"]["model_xml"]
         self.model_xml_path = Path(model_xml_path or PROJECT_ROOT / xml).resolve()
@@ -245,6 +247,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             self._step_contacts.board_top,
             self.action_interface.ranges[-1, 1],
             self.action_interface.ranges[-1, 0],
+            reward_version=self.reward_version,
         )
         self._grasp_penalties = ReleaseDisplacementMonitor(cube)
         self._grasp_depth_m: float | None = None

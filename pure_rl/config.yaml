@@ -1,6 +1,8 @@
 task:
   model_xml: models_pick_place/pick_place_scene.xml
 
+reward_version: v19  # v18 for the approach-only experiment
+
 training:
   total_timesteps: 3000000  # Redesign plan E2, per teacher seed
   seed: 20000  # Redesign plan E4, training seeds start at 20000
