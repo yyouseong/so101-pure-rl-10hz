@@ -9,7 +9,7 @@ from .kinematics import CUBE_HALF, TARGET_HALF, TARGET_XY
 from .timing import HOLD_STEPS_REQUIRED
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v8"
+REWARD_VERSION = "v9"
 DISTANCE_WEIGHT = 10.0  # week11 config.yaml reward.distance_weight
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
@@ -109,9 +109,12 @@ class PickPlacePotential:
                 return Potential(1, {"squeeze": _unit(squeeze), "align": align})
             # Approach: midpoint of the two jaw sites (gripperframe on the fixed jaw face,
             # moving_fingertip on the moving jaw) to the cube centre.
+            # Not clipped at 0: beyond the start distance the term goes negative, so every position
+            # still points toward the cube (stage 0 stays below stage 1, whose floor is 1).
             distance = float(np.linalg.norm(cube - jaw_mid))
+            approach = min(1.0, 1.0 - distance / max(self.d0, np.finfo(float).eps))
             return Potential(0, {
-                "approach": _remaining(distance, self.d0),
+                "approach": approach,
                 "align": align,
             })
 
@@ -161,13 +164,6 @@ class GraspOutcomePenalties:
         return release_displacement
 
 
-def floor_contact_penalty(facts, weight: float = DISTANCE_WEIGHT) -> float:
-    """Robot on the floor: sliding along it plus pressing into it, in CUBE_HALF units, scaled by k.
-
-    Same form as the release displacement term (week11 distance_weight, PDF cube half side)."""
-    return -float(weight) * (facts.floor_drag_m + facts.floor_press_m) / CUBE_HALF
-
-
 def compute_step_reward(
     phi_prev: float,
     phi_next: float,
@@ -178,18 +174,18 @@ def compute_step_reward(
     floor_touched: bool = False,
     terminated: bool = False,
     release_displacement: float = 0.0,
-    floor_contact: float = 0.0,
 ) -> tuple[float, dict[str, float]]:
     # Episodic PBRS (Ng et al. 1999; Grzes 2017): a terminal state has potential 0. Time-limit
     # truncation is not terminal; the learner bootstraps through it.
     # Evaluation counts any robot-floor contact as a collision, so an episode that touched the floor
-    # cannot be a valid success; it earns no success bonus but keeps running (exploration).
+    # cannot be a valid success; it earns no success bonus but keeps running (exploration). That is
+    # the only floor cost: a per-contact charge made staying away from the cube (which sits on the
+    # floor) cheaper than exploring near it, before any success could pay for the risk.
     phi_after = 0.0 if terminated else phi_next
     terms = {
         "potential": DISTANCE_WEIGHT * (gamma * phi_after - phi_prev),
         "success": SUCCESS_BONUS if success and not floor_touched else 0.0,
         "failure": -FAILURE_PENALTY if failed else 0.0,
         "release_displacement": release_displacement,
-        "floor_contact": floor_contact,
     }
     return sum(terms.values()), terms

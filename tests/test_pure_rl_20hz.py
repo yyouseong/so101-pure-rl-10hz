@@ -361,7 +361,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
             np.testing.assert_allclose(obs[grip_vector_start : grip_vector_start + 3], expected)
             assert info["stage_idx"] == 0
             assert info["potential_terms"]["approach"] == pytest.approx(
-                np.clip(1.0 - np.linalg.norm(cube.xpos - env._jaw_mid()) / d0, 0.0, 1.0)
+                min(1.0, 1.0 - np.linalg.norm(cube.xpos - env._jaw_mid()) / d0)
             )
             if term or trunc:
                 break

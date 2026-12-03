@@ -20,7 +20,7 @@ from .latency import DRConfig
 from .model_cache import load_model
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
 from .reward import (
-    DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward, floor_contact_penalty,
+    DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward,
 )
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
@@ -433,13 +433,12 @@ class PureRLPickPlace20HzEnv(gym.Env):
             n_visible=self.n_visible,
         )
         release_displacement = self._grasp_penalties.observe(j, cube=cube, both_jaws=facts.both_jaws)
-        floor_contact = floor_contact_penalty(facts, self._grasp_penalties.weight)
         prev_phi = self._phi
         self._phi = potential.value
         reward, terms = compute_step_reward(
             prev_phi, self._phi, gamma=self.gamma, success=j.success, failed=bool(j.failure_reason),
             floor_touched=self._robot_floor,
-            terminated=j.terminated, release_displacement=release_displacement, floor_contact=floor_contact,
+            terminated=j.terminated, release_displacement=release_displacement,
         )
         # Built after the potential update so the privileged references match this step's Phi.
         obs = self._observation(q_obs_prev, facts)

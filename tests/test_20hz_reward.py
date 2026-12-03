@@ -152,7 +152,6 @@ def test_scripted_trajectory_potential_and_return(successful_trajectory) -> None
             info["phi_prev"], info["phi"], gamma=gamma, success=info["is_success"],
             failed=bool(info["failure_reason"]),
             terminated=bool(info["is_success"] or info["failure_reason"]), release_displacement=0.0,
-            floor_contact=info["reward_terms"]["floor_contact"],
         )[0]
         for i, (_, info) in enumerate(success)
     )
@@ -165,7 +164,8 @@ def test_scripted_trajectory_potential_and_return(successful_trajectory) -> None
         low = Potential(stage, {"term": 0}).value
         high = Potential(stage, {"term": 1}).value
         assert 0 <= low == stage <= high == stage + INNER_WIDTH < stage + 1 <= 5
-    assert all(0 <= info["phi"] < 5 for _, info in success)
+    # Stage 0 may go below 0 (approach beyond the start distance); every later stage sits at or above its floor.
+    assert all(info["phi"] < 5 and (info["stage_idx"] == 0 or info["phi"] >= info["stage_idx"]) for _, info in success)
     for _, info in success:
         if info["stage_idx"] == 1:
             squeeze, align = info["potential_terms"]["squeeze"], info["potential_terms"]["align"]
@@ -344,14 +344,21 @@ def test_squeeze_rewards_closing_after_both_jaw_contact() -> None:
     assert grasp(0.9).terms["squeeze"] == 0.0
 
 
-def test_floor_contact_penalty_charges_sliding_and_pressing() -> None:
-    from pure_rl.reward import floor_contact_penalty
+def test_approach_keeps_pointing_at_the_cube_beyond_the_start_distance() -> None:
+    judge = PickPlaceJudge()
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
+    cube = np.zeros(3)
 
-    assert floor_contact_penalty(StepFacts()) == 0.0
-    assert floor_contact_penalty(StepFacts(floor_drag_m=CUBE_HALF)) == pytest.approx(-DISTANCE_WEIGHT)
-    assert floor_contact_penalty(StepFacts(floor_drag_m=0.5 * CUBE_HALF, floor_press_m=0.5 * CUBE_HALF)) == (
-        pytest.approx(-DISTANCE_WEIGHT)
-    )
+    def at(distance):
+        return potential.observe(
+            judge, both_jaws=False, cube=cube, jaw_mid=np.array([distance, 0.0, 0.0]),
+            closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=0.0, n_visible=0,
+        )
+
+    assert at(0.0).terms["approach"] == pytest.approx(1.0)
+    assert at(0.1).terms["approach"] == pytest.approx(0.0)
+    assert at(0.2).terms["approach"] == pytest.approx(-1.0)
+    assert at(0.3).value < at(0.2).value < at(0.1).value < 1.0
 
 
 def test_dragging_a_jaw_along_the_floor_is_measured() -> None:
