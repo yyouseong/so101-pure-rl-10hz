@@ -1,4 +1,4 @@
-"""Staged level reward (v16: v14 with the two-jaw approach of B8) for contact-judged pick-and-place."""
+"""Staged level reward with a partial lift signal before a judged lift."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -9,7 +9,7 @@ from .judge import PickPlaceJudge
 from .kinematics import CUBE_HALF, TARGET_XY
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v16-pdf-hold"
+REWARD_VERSION = "v19"
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
 N_STAGES = 4  # approach, close, carry, release
@@ -132,16 +132,16 @@ def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float
 
 
 class PickPlacePotential:
-    """Four stages, each with its own score (reward v16 = v14 with the B8 approach). The stage comes from the current state and
+    """Four stages, each with its own score. The stage comes from the current state and
     the judge's PDF latches, never from a stage reached earlier, so leaving a stage's condition drops
     the level at once (a stage cannot be banked and then abandoned).
 
     1 approach  until the cube centre is between the jaws:  closeness(e_pair, its value at the ready pose)
     2 close     until both jaws hold the cube:              closing fraction of the MJCF gripper range,
                                                              antipodal alignment of the jaws to the cube faces
-    3 carry     while both jaws hold it or it is lifted:    lifted (0 / 1), closeness(3-D distance to the
-                                                             placed pose, distance at the lift); both 0 while
-                                                             the cube is on the floor. Touching the floor
+    3 carry     while both jaws hold it or it is lifted:    fraction of substeps with an airborne grasp
+                                                             before lift; once lifted, 1 and closeness to
+                                                             the placed pose. Touching the floor
                                                              outside the target cancels the lift (judge), so
                                                              the score resets and the reference is re-taken
                                                              at the next lift
@@ -181,6 +181,7 @@ class PickPlacePotential:
         cube_rot: np.ndarray,
         grip: float,
         n_visible: int,
+        airborne_grasp_fraction: float = 0.0,
     ) -> Potential:
         if not judge.lifted:
             self.d_lift = None
@@ -199,7 +200,7 @@ class PickPlacePotential:
             })
         if both_jaws or judge.lifted:
             if not judge.lifted:
-                return Potential(2, {"lifted": 0.0, "closeness": 0.0})
+                return Potential(2, {"lifted": airborne_grasp_fraction, "closeness": 0.0})
             d_place = float(np.linalg.norm(cube - self.place_pose))
             if self.d_lift is None:
                 self.d_lift = d_place

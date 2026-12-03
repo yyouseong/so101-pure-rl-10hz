@@ -159,7 +159,9 @@ def test_scripted_trajectory_levels_and_return(successful_trajectory) -> None:
     # Simultaneous-contact substeps: 0 without a both-jaw step, at most the 25 physics substeps.
     for _, info in success:
         assert (info["both_jaw_substeps"] > 0) == info["both_jaws"]
-        assert 0 <= info["both_jaw_substeps"] <= env_frame_skip()
+        assert 0 <= info["airborne_grasp_substeps"] <= info["both_jaw_substeps"] <= FRAME_SKIP
+        if info["stage_idx"] == 2 and not info["has_lifted"]:
+            assert info["potential_terms"]["lifted"] == info["airborne_grasp_substeps"] / FRAME_SKIP
         frac = info["both_jaw_substep_frac"]
         assert frac is None or 0.0 < frac <= 1.0
     for _, info in success:
@@ -464,10 +466,27 @@ def test_ready_pose_is_clear_and_sees_the_cube_over_dev_seeds() -> None:
         env.close()
 
 
-def env_frame_skip() -> int:
-    from pure_rl.action import FRAME_SKIP
+def test_partial_lift_requires_two_jaws_and_no_floor_in_the_same_sample(monkeypatch) -> None:
+    env = PureRLPickPlace20HzEnv()
+    try:
+        env.reset(seed=SCRIPTED_SEED)
+        contacts = env.mon.contacts
+        samples = iter([(True, True), (False, False), (True, False)])
 
-    return FRAME_SKIP
+        def sample(data):
+            both_jaws, on_floor = next(samples, (False, True))
+            return contacts(data) | dict(fixed=True, moving=both_jaws, cube_floor=on_floor, robot_cube=True)
+
+        monkeypatch.setattr(env.mon, "contacts", sample)
+        _, reward, terminated, truncated, info = env.step(np.zeros(env.action_space.shape))
+        assert not terminated and not truncated and info["stage_idx"] == 2
+        assert not info["reached_lift"] and not info["is_success"]
+        assert info["airborne_grasp_substeps"] == 1
+        assert info["both_jaw_substeps"] == 2
+        assert info["potential_terms"] == {"lifted": 1 / FRAME_SKIP, "closeness": 0.0}
+        assert reward == pytest.approx((2 + 1 / (2 * FRAME_SKIP)) / N_STAGES)
+    finally:
+        env.close()
 
 
 HALF = np.full(3, CUBE_HALF)

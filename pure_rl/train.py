@@ -352,6 +352,8 @@ def main() -> None:
             "collision": "collision_rate",
             "robot_floor_rate": "robot_floor_rate",
             "grasp_rate": "grasp_rate",
+            "airborne_grasp_rate": "airborne_grasp_rate",
+            "peak_airborne_grasp_frac": "mean_peak_airborne_grasp_frac",
             "both_jaw_substep_frac": "mean_both_jaw_substep_frac",
             "grasp_depth_m": "mean_grasp_depth_m",
             "release_displacement_m": "mean_release_displacement_m",

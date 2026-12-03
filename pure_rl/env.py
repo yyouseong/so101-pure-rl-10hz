@@ -435,6 +435,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         potential = self._potential.observe(
             j,
             both_jaws=facts.both_jaws,
+            airborne_grasp_fraction=facts.airborne_grasp_substeps / FRAME_SKIP,
             between_jaws=cube_between_jaws(self._jaw_pivot(), self._gripperframe(), self._moving_fingertip(), cube),
             cube=cube,
             pair_distance=self._pair_distance,
@@ -489,6 +490,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "retreated": j.retreated,
             "both_jaws": facts.both_jaws,
             "both_jaw_substeps": facts.both_jaw_substeps,
+            "airborne_grasp_substeps": facts.airborne_grasp_substeps,
             # B8 metric: share of the physics substeps of the both-jaw steps that kept both jaws on.
             "both_jaw_substep_frac": (
                 self._both_jaw_substeps / (FRAME_SKIP * self._both_jaw_steps) if self._both_jaw_steps else None

@@ -33,6 +33,7 @@ class StepFacts:
     moving_jaw: bool = False
     both_jaws: bool = False
     both_jaw_substeps: int = 0  # Physics substeps of the step with both jaws on the cube (B8 metric)
+    airborne_grasp_substeps: int = 0  # Both jaws on the cube and the cube off the board in the same sample
     cube_floor: bool | None = None
     robot_cube: bool | None = None
     robot_obstacle: bool | None = None
@@ -162,8 +163,10 @@ class SimStepContacts:
         f = self.facts
         f.fixed_jaw |= c["fixed"]
         f.moving_jaw |= c["moving"]
-        f.both_jaws |= c["fixed"] and c["moving"]
-        f.both_jaw_substeps += int(c["fixed"] and c["moving"])
+        both_jaws = c["fixed"] and c["moving"]
+        f.both_jaws |= both_jaws
+        f.both_jaw_substeps += int(both_jaws)
+        f.airborne_grasp_substeps += int(both_jaws and not c["cube_floor"])
         f.cube_floor |= c["cube_floor"]
         f.robot_cube |= c["robot_cube"]
         f.robot_obstacle |= c["robot_obstacle"]

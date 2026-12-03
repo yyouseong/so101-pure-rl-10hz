@@ -5,7 +5,7 @@ SO-101 로봇팔로 큐브를 집어 목표 위치에 놓는 텀프로젝트(Adv
 
 - **제어 주기:** 20 Hz(한 스텝 50 ms, 에피소드 600 step = 30 s). 저장소 이름의 `10hz`는 예전 설계의 흔적이며, 현재 설계는 20 Hz입니다.
 - **학습:** week11 하이퍼파라미터의 SB3 `SAC("MlpPolicy")`. 교사는 특권 관측 85D로 학습하고(Go-Explore 방식 학습 리셋), DAgger로 학생(57D, 실물 배포용)에 증류합니다.
-- **보상:** `pure_rl/reward.py`의 `REWARD_VERSION` v16(v14의 4단계 보상에서 0단계 접근 항만 양쪽 집게–맞은편 옆면 거리로 바꿈, 계획서 B8).
+- **보상:** `pure_rl/reward.py`의 `REWARD_VERSION` v19. v16 수정판의 양쪽 집게 접근 항을 쓰고, 정식 lift 전에는 양쪽 집게가 큐브를 잡고 작업판에서 떨어진 물리 substep 비율을 보상합니다.
 - **제약:** `docs/TERM_PROJECT.pdf`와 교수님 답변(`docs/KakaoTalk_261202_001003.jpg`)만 따릅니다. 설계 근거는 `docs/redesign_plan.md`에 있습니다.
 
 ## 디렉터리 구조
@@ -22,7 +22,7 @@ so101-pure-rl-10hz/
 │   └── real_controller.py      # 실물 실행 / MuJoCo loopback
 ├── real_deploy/                # 실물 어댑터: ROS 2 backend, 하이브리드 비전(YOLO+HSV), 호모그래피 보정, config/
 ├── scripts/run_round.sh        # teacher / distill / gates 실행 래퍼
-├── tests/                      # pytest (현재 81개)
+├── tests/                      # pytest
 ├── week11_sac/                 # week11 기본 SAC 패키지 (기준선, 무수정)
 ├── config.yaml                 # week11 기준선 설정
 ├── models/                     # week11 기본 MuJoCo 모델 (무수정)
@@ -43,7 +43,7 @@ so101-pure-rl-10hz/
 
 ```bash
 pip install -r requirements.txt pytest
-PYTHONPATH=. python -m pytest -q tests          # 81개 통과 확인
+MUJOCO_GL=egl PYTHONPATH=. python -m pytest -q tests
 python -m pure_rl.inspect_environment           # 관측·행동 공간 확인
 ```
 

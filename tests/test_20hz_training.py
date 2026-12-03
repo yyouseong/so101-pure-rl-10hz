@@ -84,6 +84,7 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
             "collision_rate": 1 / 30 if first_lift else 0.0,
             "mean_grasp_depth_m": 0.02, "mean_release_displacement_m": 0.003,
             "robot_floor_rate": 0.0, "grasp_rate": 0.5, "mean_both_jaw_substep_frac": 0.25,
+            "airborne_grasp_rate": 0.3, "mean_peak_airborne_grasp_frac": 0.1,
             "mean_margin_mm": 4.0, "mean_max_stage": 4.0, "mean_rms_da": 0.2,
         }, []
 
@@ -112,6 +113,8 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
     assert float(rows[-1]["clean_robot_floor_rate"]) == 0.0
     assert float(rows[-1]["clean_grasp_rate"]) == 0.5
     assert float(rows[-1]["latency_both_jaw_substep_frac"]) == 0.25
+    assert float(rows[-1]["clean_airborne_grasp_rate"]) == 0.3
+    assert float(rows[-1]["latency_peak_airborne_grasp_frac"]) == 0.1
     assert rows[0]["saved_best_lift"] == "0"
     assert rows[1]["saved_best"] == "0" and rows[1]["saved_best_lift"] == "1"
     assert ("policy_best_lift", actual_steps[1]) in saved
