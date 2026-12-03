@@ -161,11 +161,16 @@ def test_scripted_trajectory_levels_and_return(successful_trajectory) -> None:
         assert (info["both_jaw_substeps"] > 0) == info["both_jaws"]
         assert 0 <= info["airborne_grasp_substeps"] <= info["both_jaw_substeps"] <= FRAME_SKIP
         if info["stage_idx"] == 2 and not info["has_lifted"]:
-            assert info["potential_terms"]["lifted"] == info["airborne_grasp_substeps"] / FRAME_SKIP
+            # v20 (default): a pre-lift stage-2 grasp is a full-step hold and carries no lift term.
+            assert info["potential_terms"]["lifted"] == 0.0 and info["both_jaw_substeps"] == FRAME_SKIP
         frac = info["both_jaw_substep_frac"]
         assert frac is None or 0.0 < frac <= 1.0
     for _, info in success:
-        if info["stage_idx"] == 1:
+        if info["stage_idx"] == 1 and "grasp_hold" in info["potential_terms"]:
+            # v20: a partial-step hold of the cube between the jaws, below the stage-2 level.
+            assert 0 < info["both_jaw_substeps"] < FRAME_SKIP
+            assert info["phi"] == pytest.approx((1.0 + info["potential_terms"]["grasp_hold"]) / N_STAGES)
+        elif info["stage_idx"] == 1:
             closing, align = info["potential_terms"]["closing"], info["potential_terms"]["align"]
             assert 0.0 <= closing < 1.0 and 0.0 <= align <= 1.0
             assert info["phi"] == pytest.approx((1.0 + (closing + align) / 2) / N_STAGES)
@@ -248,7 +253,8 @@ def _observe(potential, judge, *, both_jaws=False, between_jaws=False, cube=np.z
 
 
 def test_carry_pays_the_lift_and_3d_closeness_and_resets_on_floor_contact_outside() -> None:
-    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
+    # v19 rule: any both-jaw contact enters stage 2 (v20 adds the between-jaws condition, tested below).
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0, reward_version="v19")
     goal = potential.place_pose
     judge = PickPlaceJudge()
     start = goal + [-0.1, 0.0, 0.0]
@@ -326,7 +332,7 @@ def test_floor_contact_withholds_the_success_bonus_only() -> None:
 
 def test_close_stage_pays_closing_with_the_cube_between_the_jaws_only() -> None:
     judge = PickPlaceJudge()
-    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0, reward_version="v19")
     assert _observe(potential, judge, between_jaws=True, grip=1.0).terms["closing"] == pytest.approx(0.0)
     half = _observe(potential, judge, between_jaws=True, grip=0.0)
     assert half.stage == 1 and half.terms["closing"] == pytest.approx(0.5)
@@ -421,6 +427,8 @@ def test_training_archive_waits_for_a_grasp_at_the_saved_pose(monkeypatch) -> No
     env = PureRLPickPlace20HzEnv(eval_mode=False, dr_config=DRConfig.clean(), visited_state_resets=True)
     try:
         env.reset(seed=SCRIPTED_SEED, options={"reset_stage": "ready"})
+        # The archive rule is about a one-sample touch scoring stage 2, which v19 allows at the ready pose.
+        env._potential.reward_version = "v19"
         scene_contacts = env.mon.contacts
         for keep_at_boundary in (False, True):
             samples = iter(range(FRAME_SKIP + 1))
@@ -596,3 +604,45 @@ def test_stage_zero_needs_open_jaws_around_the_cube() -> None:
     half_open = _observe(potential, judge, distance=0.01, grip=0.0)
     assert half_open.terms["open_approach"] == pytest.approx(open_near.terms["open_approach"] / 2)
     assert closed_near.value < open_far.value < open_near.value < 1.0 / N_STAGES
+
+
+
+def _observe_v20(version="v20", *, both_jaws=False, between_jaws=False, fraction=0.0, grip=0.0, distance=0.05, gap=0.04):
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0, reward_version=version)
+    return potential.observe(
+        PickPlaceJudge(), both_jaws=both_jaws, between_jaws=between_jaws, cube=np.zeros(3),
+        pair_distance=lambda: distance, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=grip,
+        n_visible=0, both_jaw_fraction=fraction, jaw_gap=gap,
+    )
+
+
+def test_v20_counts_a_grasp_only_with_the_cube_between_the_jaws() -> None:
+    """v16ph reached its 'grasps' with closed jaws pressed on the outside of the cube."""
+    outside = _observe_v20(both_jaws=True, between_jaws=False, fraction=1.0, grip=-1.0)
+    no_contact = _observe_v20(both_jaws=False, between_jaws=False, grip=-1.0)
+    assert outside.stage == 0 and outside == no_contact
+    # Inside the jaws: 0, 1 and 25 simultaneous substeps score in that order (docs/NEXT_RUN.md check 1).
+    before = _observe_v20(between_jaws=True, grip=-0.5)
+    zero = _observe_v20(both_jaws=True, between_jaws=True, fraction=0.0, grip=-0.5)
+    one = _observe_v20(both_jaws=True, between_jaws=True, fraction=1 / FRAME_SKIP, grip=-0.5)
+    full = _observe_v20(both_jaws=True, between_jaws=True, fraction=1.0, grip=-0.5)
+    assert zero.value == pytest.approx(before.value)
+    assert before.value < one.value < full.value == pytest.approx(2 / N_STAGES)
+    assert full.stage == 2 and one.stage == 1
+    # L = L_before + f (L_grasp - L_before)
+    f = 7 / FRAME_SKIP
+    mid = _observe_v20(both_jaws=True, between_jaws=True, fraction=f, grip=-0.5)
+    assert mid.value == pytest.approx(before.value + f * (2 / N_STAGES - before.value))
+    assert 1 / N_STAGES <= mid.value < 2 / N_STAGES
+    # v19 keeps paying an outside contact as a grasp: the exploit v20 removes.
+    assert _observe_v20("v19", both_jaws=True, between_jaws=False, grip=-1.0).stage == 2
+
+
+def test_v20_fit_pays_opening_only_until_the_cube_fits_between_the_tips() -> None:
+    closed = _observe_v20("v20-fit", grip=-1.0, gap=0.0056)
+    fits = _observe_v20("v20-fit", grip=0.0, gap=2 * CUBE_HALF)
+    wide = _observe_v20("v20-fit", grip=1.0, gap=0.136)
+    assert closed.terms["fit_approach"] == pytest.approx(closeness(0.05, 0.1) * 0.0056 / (2 * CUBE_HALF))
+    assert fits.terms["fit_approach"] == pytest.approx(closeness(0.05, 0.1)) == wide.terms["fit_approach"]
+    # v20 itself keeps the v16 approach in stage 0.
+    assert _observe_v20("v20", grip=-1.0, gap=0.0056).terms == {"approach": pytest.approx(closeness(0.05, 0.1))}

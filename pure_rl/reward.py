@@ -1,4 +1,4 @@
-"""Staged rewards for the v18 approach and v19 lift experiments."""
+"""Staged rewards for the v18 approach, v19 lift and v20 enclosed-grasp experiments."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -9,8 +9,8 @@ from .judge import PickPlaceJudge
 from .kinematics import CUBE_HALF, TARGET_XY
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v19"
-REWARD_VERSIONS = ("v18", REWARD_VERSION)
+REWARD_VERSION = "v20"
+REWARD_VERSIONS = ("v18", "v19", REWARD_VERSION, "v20-fit")
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
 N_STAGES = 4  # approach, close, carry, release
@@ -148,6 +148,8 @@ class PickPlacePotential:
                                                              multiplied by opening only in v18
     2 close     until both jaws hold the cube:              closing fraction of the MJCF gripper range,
                                                              antipodal alignment of the jaws to the cube faces
+    v20: before the formal lift, both jaws count only with the cube between them; a partial-step
+         hold interpolates from the stage-1 level to the stage-2 level by the both-jaw substep fraction
     3 carry     while both jaws hold it or it is lifted:    airborne grasp fraction before lift in v19
                                                              and 0 in v18; once lifted, 1 and closeness to
                                                              the placed pose. Touching the floor
@@ -181,6 +183,15 @@ class PickPlacePotential:
             np.zeros(3),
         )
 
+    def _close_terms(self, grip: float, closing_axis: np.ndarray, cube_rot: np.ndarray, span: float) -> dict[str, float]:
+        """Stage-1 terms: closing fraction of the MJCF gripper range and antipodal alignment."""
+        # Strictly below 1: the fully closed limit is never reached with a cube between the jaws.
+        closing = _unit((self.grip_upper - grip) / span)
+        return {
+            "closing": min(closing, 1.0 - np.finfo(float).eps),
+            "align": antipodal_alignment(closing_axis, cube_rot),
+        }
+
     def observe(
         self,
         judge: PickPlaceJudge,
@@ -194,6 +205,8 @@ class PickPlacePotential:
         grip: float,
         n_visible: int,
         airborne_grasp_fraction: float = 0.0,
+        both_jaw_fraction: float = 0.0,
+        jaw_gap: float = float("inf"),
     ) -> Potential:
         if not judge.lifted:
             self.d_lift = None
@@ -210,6 +223,23 @@ class PickPlacePotential:
                 "visibility": _unit(n_visible / N_VISIBILITY_RAYS),
                 "hold": judge.hold_fraction,
             })
+        v20 = self.reward_version in ("v20", "v20-fit")
+        span = max(self.grip_upper - self.grip_lower, np.finfo(float).eps)
+        if v20 and not judge.lifted and both_jaws:
+            # v20: before the formal lift, a both-jaw contact counts only with the cube between the
+            # jaws. v16ph (1M, seed 20060, DEV 100-114) reached its "grasps" with the gripper at the
+            # closed limit and the cube outside the jaws in all 140 both-jaw steps: closed jaws pressed
+            # on a face, which can never lift. Such contacts now score as the stage below.
+            if between_jaws:
+                before = self._close_terms(grip, closing_axis, cube_rot, span)
+                inner = sum(before.values()) / len(before)
+                hold = _unit(both_jaw_fraction)
+                if hold >= 1.0:
+                    # Both jaws on the cube for all FRAME_SKIP substeps: the stage-2 grasp level.
+                    return Potential(2, {"lifted": 0.0, "closeness": 0.0})
+                # L = L_before + f (L_grasp - L_before), L_grasp = 2 / N_STAGES (docs/NEXT_RUN.md).
+                return Potential(1, {"grasp_hold": inner + hold * (1.0 - inner)})
+            both_jaws = False
         if both_jaws or judge.lifted:
             if not judge.lifted:
                 lift_progress = airborne_grasp_fraction if self.reward_version == "v19" else 0.0
@@ -219,19 +249,18 @@ class PickPlacePotential:
                 self.d_lift = d_place
             return Potential(2, {"lifted": 1.0, "closeness": closeness(d_place, self.d_lift)})
         if between_jaws:
-            span = max(self.grip_upper - self.grip_lower, np.finfo(float).eps)
-            # Strictly below 1: the fully closed limit is never reached with a cube between the jaws.
-            closing = _unit((self.grip_upper - grip) / span)
-            return Potential(1, {
-                "closing": min(closing, 1.0 - np.finfo(float).eps),
-                "align": antipodal_alignment(closing_axis, cube_rot),
-            })
+            return Potential(1, self._close_terms(grip, closing_axis, cube_rot, span))
         # Evaluate the expensive jaw geometry only in stage 0. v19 retains the v16 approach so
         # the lift signal can be compared separately from v18's opening multiplier.
         approach = closeness(pair_distance(), self.d0)
-        if self.reward_version == "v19":
+        if self.reward_version in ("v19", "v20"):
             return Potential(0, {"approach": approach})
-        span = max(self.grip_upper - self.grip_lower, np.finfo(float).eps)
+        if self.reward_version == "v20-fit":
+            # Jaw-tip gap against the cube width (PDF 25 mm): full once the cube fits between the tips,
+            # so opening wider earns nothing. v18 paid the open fraction of the whole range; its pilot
+            # opened to the 1.75 rad limit, swung the moving jaw away and never reached stage 1.
+            fit = _unit(jaw_gap / (2.0 * CUBE_HALF))
+            return Potential(0, {"fit_approach": approach * fit})
         opening = _unit((grip - self.grip_lower) / span)
         return Potential(0, {"open_approach": approach * opening})
 

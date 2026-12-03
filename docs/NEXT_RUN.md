@@ -2,6 +2,135 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
+## 다음 실험 v20 — 정식 lift 전 파지 유지 보상 (`reward-v20-enclosed-hold`)
+
+v20은 초안의 유지 보간에 "큐브가 집게 사이에 있을 때만 파지로 센다"는 조건을 더한 버전이다. `pure_rl/config.yaml`의 기본 `reward_version`이 `v20`이다. 학습은 이 서버가 아닌 다른 PC에서 한다.
+
+### 30만 step 비교 결과 (2026-12-04)
+
+학습 seed `20060`, 준비 자세 DEV seed `100–129`의 clean·latency 각 30회 기준이다. v18과 v19는 300k 학습을 완료했다. 세 버전 모두 최종 성공은 0회였다.
+
+| 버전 | 양쪽 집게 접촉 clean / latency | 로봇–작업판 충돌 clean / latency | 정식 lift 합계 |
+|---|---:|---:|---:|
+| v16 수정판 `108b797` | 15/30 · 14/30 | 2/30 · 0/30 | 0/60 |
+| v18 | 0/30 · 0/30 | 0/30 · 0/30 | 0/60 |
+| v19 | 8/30 · 14/30 | 2/30 · 2/30 | 0/60 |
+
+v18은 마지막 DEV에서도 1단계에 들어간 회차가 없었다. v19는 양쪽 집게 접촉을 유지한 채 잠깐 작업판에서 떨어진 회차가 4/60이었고 정식 lift로 이어지지 않았다. 다음 비교의 대조군은 같은 시점에 가장 많은 파지에 도달한 v16 수정판으로 잡는다. 원자료는 각 worktree의 `teacher_v16ph_s20060`, `teacher_v18_pilot_s20060`, `teacher_v19_pilot_s20060` 실행 폴더에 있는 `evaluations/history.csv`다.
+
+### 초안만으로는 부족한 이유 (2026-12-04 진단)
+
+v16 수정판 1M 정책(`teacher_v16ph_s20060` 최신 체크포인트)을 DEV `100–114` clean으로 다시 돌렸다.
+
+| 항목 | 값 |
+|---|---|
+| 양쪽 집게 접촉이 있었던 회차 | 11/15 |
+| 양쪽 집게 접촉 step 합계 | 140 |
+| 그중 그리퍼가 닫힌 한계(−0.175 rad, 열린 한계 1.745)였던 step | 140/140 |
+| 그중 큐브가 집게 사이에 있던 step(`reward.cube_between_jaws`) | 0/140 |
+| 1단계 진입 | 없음 |
+
+`grasp_rate`가 센 "파지"는 끝까지 닫은 집게로 큐브 바깥을 누른 것이다. 이 자세로는 들 수 없다. 초안의 유지 보간만 넣으면 이 누르기를 더 오래 유지할수록 보상이 오르므로 같은 꼼수를 강화한다. 앞선 v16 950k 추적에서도 그리퍼를 닫은 채 머무는 같은 양상이 있었다(접근 항 약 0.8).
+
+### 변경할 보상
+
+현재는 양쪽 집게가 물리 substep 한 번만 동시에 닿아도 해당 제어 step에 2단계 기본 점수 `0.5`를 받는다. 앞선 v16 재평가에서는 최초 양쪽 접촉 38회 중 17회가 그 제어 step의 끝에서 이미 끊겼다. 이번 실험은 순간 접촉과 같은 step 내에서 유지된 접촉을 보상에서 구분한다.
+
+정식 lift 전에는 `f = both_jaw_substeps / FRAME_SKIP`를 계산한다. `L_before`는 현재 자세에 양쪽 접촉을 적용하기 전의 보상 점수다. 큐브가 집게 사이에 있으면 기존 오므리기 점수, 그 밖에서는 기존 접근 점수를 쓴다. 이 점수와 v16 수정판의 정식 lift 전 2단계 점수 `L_grasp = 2 / N_STAGES` 사이를 보간한다.
+
+`L = L_before + f × (L_grasp − L_before)`
+
+`f`는 기존 25개 물리 substep에서 센 접촉 비율이다. 과제의 거리·시간 조건, 제어 주기, 관절 제한, 종료 보상, 정식 lift와 PDF 성공 판정, 재시작 상태 저장 규칙은 기존 값을 사용한다. 정식 lift 이후에는 기존 운반·해제 보상을 적용한다.
+
+### 구현 (`reward_version: v20`)
+
+정식 lift 전에는 큐브가 집게 사이에 있을 때만 양쪽 집게 접촉을 파지로 센다. 판정은 기존 집게 쐐기 검사다(MJCF 움직이는 집게 힌지, `gripperframe`·`moving_fingertip` site, PDF 큐브 절반 크기). 그 뒤에 위 보간을 적용한다. `L_before`는 1단계 점수(`closing`, `align`), `L_grasp = 2 / N_STAGES`다. 초안과 달리 큐브가 집게 밖일 때는 보간하지 않는다.
+
+| 상태 (정식 lift 전) | 점수 | 단계 표시 |
+|---|---|---|
+| 양쪽 접촉, 큐브가 집게 밖 | 0단계 접근 점수(가산 없음) | 0 |
+| 큐브가 집게 사이, 양쪽 접촉 없음 (`f = 0`) | 1단계 점수 | 1 |
+| 큐브가 집게 사이, `0 < f < 1` | `L_before + f(L_grasp − L_before)` | 1, 항 이름 `grasp_hold` |
+| 큐브가 집게 사이, 25 substep 모두 접촉 (`f = 1`) | 2단계 수준 0.5 | 2 |
+
+- `f = 1`일 때만 단계 표시가 2이므로 Go-Explore의 2단계 저장 상태에는 한 step 내내 감싼 파지만 들어간다.
+- 0단계는 v16 접근 항이다(v19와 같음). 정식 lift, 운반, 해제, PDF 성공 판정, 저장 시 파지 재확인은 바꾸지 않았다.
+- v19의 공중 파지(airborne) 항은 쓰지 않는다. 대조군이 v16 수정판이기 때문이다.
+
+### 두 번째 실험군 (`reward_version: v20-fit`, 선택)
+
+v20에 0단계 점수 `approach × fit`을 더한다. `fit = min(집게 끝 간격 / 큐브 폭, 1)`이다. 간격은 `gripperframe`와 `moving_fingertip` site 사이 거리, 큐브 폭은 `2 × CUBE_HALF`(PDF 25 mm)다.
+
+| 그리퍼 각도 | 집게 끝 간격 |
+|---|---:|
+| −0.175 rad (닫힌 한계) | 5.6 mm |
+| 0 rad | 19.2 mm |
+| 0.2 rad (준비 자세) | 35.1 mm |
+| 1.745 rad (열린 한계) | 135.8 mm |
+
+- v18은 접근 항에 그리퍼 전체 범위의 개방 비율을 곱했다. pilot은 1.75 rad까지 열었고 움직이는 집게가 바깥으로 돌아 `e_pair`가 100 mm 이상에 머물렀다. 300k 동안 1단계에 들어가지 못했다(250k 추적: 큐브에서 100–200 mm 위에 머묾, `open_approach` 0.4–0.5).
+- `fit`은 큐브가 들어갈 만큼 벌어지면 더 오르지 않는다. 그래서 더 많이 열어도 얻는 것이 없다.
+- 0단계도 바꾸므로 두 번째 실험군으로만 돌린다.
+
+### 새 지표
+
+- `enclosed_grasp_rate`: 큐브가 집게 사이에 있는 상태에서 양쪽 집게가 큐브에 닿은 회차 비율. 평가 요약과 `history.csv`(`clean_enclosed_grasp_rate`, `latency_enclosed_grasp_rate`)에 남는다.
+- `grasp_rate`는 기존 정의를 유지한다. 두 값을 같이 보면 바깥 누르기가 얼마나 되는지 알 수 있다.
+
+### 제약 확인
+
+- 제약은 `TERM_PROJECT.pdf`와 교수님 답변뿐이다.
+- 정책은 여전히 EEF xyz + 손목 + 그리퍼를 출력하고(week11 구조) 그리퍼도 스스로 정한다. 스크립트·고전 제어, residual RL, 사전 계산 행동은 없다.
+- 새 보상 항은 특권 교사 보상에서 MJCF 형상(site, 집게 힌지), PDF 큐브 크기, 시뮬레이터 접촉 substep만 쓴다. 학생 57D 관측에는 아무것도 더하지 않았다.
+- 손으로 정한 상수는 없다. `FRAME_SKIP`, `N_STAGES`, `CUBE_HALF`는 week11·PDF·모델 값이다. week11 하이퍼파라미터, 20 Hz, PDF 제한도 그대로다.
+
+### 테스트
+
+테스트: 100개 통과
+
+새 테스트는 다음을 확인한다.
+- 큐브 밖 접촉은 접촉이 없을 때와 같은 점수다.
+- 동시 접촉 0/1/25 substep 순서로 점수가 오르고, 0은 1단계 점수, 25는 2단계 수준이다.
+- 보간식이 맞다.
+- v19는 여전히 바깥 접촉에 점수를 준다.
+- `v20-fit`의 `fit`은 큐브 폭에서 1로 멈춘다.
+
+### 다른 PC에서 실행
+
+```bash
+git clone -b reward-v20-enclosed-hold https://github.com/yyouseong/so101-pure-rl-10hz.git && cd so101-pure-rl-10hz
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt pytest
+PYTHONPATH=. MUJOCO_GL=egl python -m pytest -q tests
+mkdir -p outputs
+
+# pilot: seed 20060, 300k, 50k마다 검증
+PYTHONPATH=. nohup python -m pure_rl.train --obs-mode privileged --seed 20060 --run-name teacher_v20_pilot_s20060 --steps 300000 --val-offset 50000 > outputs/teacher_v20_pilot_s20060.log 2>&1 &
+```
+
+- 두 번째 실험군은 설정 파일을 복사해 `reward_version: v20-fit`으로 바꾸고 `--config <파일>`을 넘긴다. 실행 이름은 `teacher_v20fit_pilot_s20060`이다.
+- `n_envs`와 `eval_workers`는 그 PC의 코어 수에 맞춘다(설정의 `training` 절, 또는 `--n-envs`).
+- 대조군 v16 수정판의 300k 값은 위 표에 있으므로 다시 돌리지 않는다.
+
+### 확인 순서와 판단 기준
+
+1. 보상 검증에서 동일한 자세의 동시 접촉을 0개, 1개, 25개로 바꿔 점수가 순서대로 올라가는지 확인한다. 0개는 기존 접근·오므리기 점수와 같고, 25개는 기존 2단계 점수와 같아야 한다. 정식 lift·성공 판정도 기존 사례와 대조한다.
+2. 학습 seed `20060`에서 기존 12개 env와 50k 검증 간격을 쓰고 300k에 v16 수정판과 비교한다. 준비 자세 DEV `100–129`의 clean·latency를 각각 보고하며, 양쪽 집게 접촉률, `both_jaw_substep_frac`, `lift_rate`, `robot_floor_rate`를 함께 기록한다. 공식 seed `0–9`는 최종 영상에 사용한다.
+3. 정식 lift가 반복되고 작업판 접촉률이 대조군 수준이면 `20036`, `20048`에서도 재현성을 확인한다. 접촉 지속만 늘고 정식 lift가 계속 0이면, 저장된 정책의 파지 직후 상승 명령과 실제 큐브 높이, IK·충돌 거부 기록을 대조해 들어 올리기 시도와 파지 이탈을 구분한다.
+
+**300k 판단 (같은 seed, DEV `100–129` clean·latency):**
+
+| 순서 | 지표 |
+|---|---|
+| 1차 | `enclosed_grasp_rate`, 1단계 진입(`max_stage`) |
+| 2차 | `both_jaw_substep_frac`, `lift_rate`, `robot_floor_rate` |
+
+| 결과 | 다음 행동 |
+|---|---|
+| 감싼 파지가 clean·latency 모두 반복되고 `lift_rate > 0`, `robot_floor_rate`가 대조군 수준 | seed `20036`, `20048`에서 재현 확인 |
+| 감싼 파지는 나오지만 lift가 0 | 위 3번 진단(상승 명령과 큐브 높이, IK·충돌 거부 기록) |
+| 감싼 파지가 계속 0 | `v20-fit` 실험군 결과를 우선한다 |
+
 ## v19 파지 후 들어 올리기 실험 (`reward-v19-lift`)
 
 - 대조군은 v16 수정판(`108b797`)이다. 이 브랜치는 2단계에서 정식 lift 전 `lifted` 항 하나를 바꾼다. 각 정책 step에서 **두 집게가 동시에 큐브에 닿고 큐브가 작업판에서 떨어져 있던 물리 substep 수 / `FRAME_SKIP`**를 쓴다. 기존 2단계 평균을 적용하므로 정식 lift 이후 운반 점수와 PDF 판정은 기존 식을 사용한다.
