@@ -436,9 +436,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
         prev_phi = self._phi
         self._phi = potential.value
         reward, terms = compute_step_reward(
-            prev_phi, self._phi, gamma=self.gamma, success=j.success, failed=bool(j.failure_reason),
-            floor_touched=self._robot_floor,
-            terminated=j.terminated, release_displacement=release_displacement,
+            prev_phi, self._phi, success=j.success, failed=bool(j.failure_reason),
+            floor_touched=self._robot_floor, release_displacement=release_displacement,
         )
         # Built after the potential update so the privileged references match this step's Phi.
         obs = self._observation(q_obs_prev, facts)

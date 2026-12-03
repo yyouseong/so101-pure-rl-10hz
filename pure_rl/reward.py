@@ -1,4 +1,4 @@
-"""Potential-based shaping for contact-judged pick-and-place."""
+"""Staged progress reward for contact-judged pick-and-place."""
 
 from dataclasses import dataclass
 
@@ -9,7 +9,7 @@ from .kinematics import CUBE_HALF, TARGET_HALF, TARGET_XY
 from .timing import HOLD_STEPS_REQUIRED
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v9"
+REWARD_VERSION = "v10"
 DISTANCE_WEIGHT = 10.0  # week11 config.yaml reward.distance_weight
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
@@ -113,10 +113,9 @@ class PickPlacePotential:
             # still points toward the cube (stage 0 stays below stage 1, whose floor is 1).
             distance = float(np.linalg.norm(cube - jaw_mid))
             approach = min(1.0, 1.0 - distance / max(self.d0, np.finfo(float).eps))
-            return Potential(0, {
-                "approach": approach,
-                "align": align,
-            })
+            # Alignment counts once the jaws touch (stage 1): rolling the wrist far from the cube
+            # earned up to the full term at once and the v9 teacher chased it instead of the cube.
+            return Potential(0, {"approach": approach})
 
         d_place = float(np.linalg.norm(cube - self.place_pose))
         if self.d_lift is None:
@@ -168,22 +167,28 @@ def compute_step_reward(
     phi_prev: float,
     phi_next: float,
     *,
-    gamma: float,
     success: bool,
     failed: bool,
     floor_touched: bool = False,
-    terminated: bool = False,
     release_displacement: float = 0.0,
 ) -> tuple[float, dict[str, float]]:
-    # Episodic PBRS (Ng et al. 1999; Grzes 2017): a terminal state has potential 0. Time-limit
-    # truncation is not terminal; the learner bootstraps through it.
-    # Evaluation counts any robot-floor contact as a collision, so an episode that touched the floor
-    # cannot be a valid success; it earns no success bonus but keeps running (exploration). That is
-    # the only floor cost: a per-contact charge made staying away from the cube (which sits on the
-    # floor) cheaper than exploring near it, before any success could pay for the risk.
-    phi_after = 0.0 if terminated else phi_next
+    """k * (Phi' - Phi) plus the week11 success / failure terms.
+
+    Not potential-based shaping. PBRS, k (gamma Phi' - Phi), pays progress back through -k (1 - gamma) Phi
+    on every step it is held, so once the critic learns that payback the progress signal is gone
+    (the v9 teacher's toward/away Q gap shrank from 0.066 to 0.028 by 300k steps). Here progress is
+    paid once when made and charged once when lost; holding it costs nothing. The undiscounted
+    episode return is k (Phi_T - Phi_0) plus bonuses, so the learner wants to end high, early.
+    Holding any stage earns 0, so success (+100) is preferred over holding; failing costs 100 and
+    never pays. Trade-off: a gain followed n steps later by the same loss nets k dPhi (1 - gamma^n) > 0,
+    e.g. about +0.5 for a grasp dropped 5 steps later, small next to the kept gain of a lift.
+
+    Evaluation counts any robot-floor contact as a collision, so an episode that touched the floor
+    cannot be a valid success; it earns no success bonus but keeps running (exploration). That is
+    the only floor cost.
+    """
     terms = {
-        "potential": DISTANCE_WEIGHT * (gamma * phi_after - phi_prev),
+        "progress": DISTANCE_WEIGHT * (phi_next - phi_prev),
         "success": SUCCESS_BONUS if success and not floor_touched else 0.0,
         "failure": -FAILURE_PENALTY if failed else 0.0,
         "release_displacement": release_displacement,

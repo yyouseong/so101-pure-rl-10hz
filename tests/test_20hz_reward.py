@@ -149,9 +149,8 @@ def test_scripted_trajectory_potential_and_return(successful_trajectory) -> None
     # Replay the same shallow grasp and judge outcomes with a stationary cube after placement.
     no_shove_return = sum(
         gamma**i * compute_step_reward(
-            info["phi_prev"], info["phi"], gamma=gamma, success=info["is_success"],
-            failed=bool(info["failure_reason"]),
-            terminated=bool(info["is_success"] or info["failure_reason"]), release_displacement=0.0,
+            info["phi_prev"], info["phi"], success=info["is_success"],
+            failed=bool(info["failure_reason"]), release_displacement=0.0,
         )[0]
         for i, (_, info) in enumerate(success)
     )
@@ -169,12 +168,13 @@ def test_scripted_trajectory_potential_and_return(successful_trajectory) -> None
     for _, info in success:
         if info["stage_idx"] == 1:
             squeeze, align = info["potential_terms"]["squeeze"], info["potential_terms"]["align"]
+            assert "align" not in next(i for _, i in success if i["stage_idx"] == 0)["potential_terms"]
             assert 0.0 <= squeeze <= 1.0 and 0.0 <= align <= 1.0
             assert info["phi"] == pytest.approx(1.0 + INNER_WIDTH * (squeeze + align) / 2)
 
-    reward, terms = compute_step_reward(1.0, 2.0, gamma=gamma, success=False, failed=True)
+    reward, terms = compute_step_reward(1.0, 2.0, success=False, failed=True)
     assert terms["failure"] == -FAILURE_PENALTY
-    assert reward == pytest.approx(DISTANCE_WEIGHT * (gamma * 2 - 1) - FAILURE_PENALTY)
+    assert reward == pytest.approx(DISTANCE_WEIGHT * (2 - 1) - FAILURE_PENALTY)
 
 
 def test_latency_loopback_replays_successful_physics_trajectory(successful_trajectory) -> None:
@@ -271,12 +271,14 @@ def test_grip_hold_potential_measures_net_slip_in_the_gripperframe() -> None:
         env.close()
 
 
-def test_terminal_state_has_zero_potential_but_truncation_bootstraps() -> None:
-    gamma = 0.99
-    _, terminal = compute_step_reward(2.5, 2.6, gamma=gamma, success=False, failed=True, terminated=True)
-    assert terminal["potential"] == pytest.approx(-DISTANCE_WEIGHT * 2.5)
-    _, ongoing = compute_step_reward(2.5, 2.6, gamma=gamma, success=False, failed=False, terminated=False)
-    assert ongoing["potential"] == pytest.approx(DISTANCE_WEIGHT * (gamma * 2.6 - 2.5))
+def test_progress_is_paid_once_and_holding_it_costs_nothing() -> None:
+    _, up = compute_step_reward(2.5, 2.6, success=False, failed=False)
+    assert up["progress"] == pytest.approx(DISTANCE_WEIGHT * 0.1)
+    _, hold = compute_step_reward(2.6, 2.6, success=False, failed=False)
+    assert hold["progress"] == 0.0
+    _, terminal = compute_step_reward(2.5, 2.6, success=False, failed=True)
+    assert terminal["progress"] == pytest.approx(DISTANCE_WEIGHT * 0.1)  # no terminal zeroing
+    assert terminal["failure"] == -FAILURE_PENALTY
 
 
 def test_displacement_is_charged_after_a_lifted_placement_when_the_jaws_do_not_hold() -> None:
@@ -318,13 +320,11 @@ def test_a_dropped_cube_loses_its_lift() -> None:
 
 
 def test_floor_contact_withholds_the_success_bonus_only() -> None:
-    clean, clean_terms = compute_step_reward(4.4, 4.5, gamma=0.99, success=True, failed=False, terminated=True)
-    touched, touched_terms = compute_step_reward(
-        4.4, 4.5, gamma=0.99, success=True, failed=False, terminated=True, floor_touched=True
-    )
+    clean, clean_terms = compute_step_reward(4.4, 4.5, success=True, failed=False)
+    touched, touched_terms = compute_step_reward(4.4, 4.5, success=True, failed=False, floor_touched=True)
     assert clean_terms["success"] == SUCCESS_BONUS and touched_terms["success"] == 0.0
     assert clean - touched == pytest.approx(SUCCESS_BONUS)
-    assert touched_terms["potential"] == clean_terms["potential"]
+    assert touched_terms["progress"] == clean_terms["progress"]
 
 
 def test_squeeze_rewards_closing_after_both_jaw_contact() -> None:
