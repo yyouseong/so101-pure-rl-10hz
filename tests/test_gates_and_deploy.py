@@ -7,6 +7,7 @@ import os
 os.environ.setdefault("MUJOCO_GL", "egl")
 
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,28 +21,31 @@ import pure_rl.evaluate as evaluate_mod
 import pure_rl.real_controller as rc_mod
 import pure_rl.visualize as visualize_mod
 from pure_rl import gates as G
-from pure_rl.env import DRConfig, PureRLPickPlace10HzEnv
+from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv
 from pure_rl.evaluate import evaluate_policy_on_seeds, load_policy_cpu
-from pure_rl.observation import OBSERVATION_SIZE
+from pure_rl.observation import ACTOR_OBS_SIZE
 from pure_rl.real_controller import (
     PureRLControllerConfig,
-    PureRLLoopbackBackend,
     PureRLRealController,
     load_policy_for_deploy,
 )
-from pure_rl.shield import MAX_VEL_NOMINAL
+from pure_rl.action import DRIVER_MAX_VEL_RAD_S, JOINT_NAMES
+from pure_rl.kinematics import CUBE_HALF
+from pure_rl.timing import DT
 from pure_rl.visualization import EpisodeVideoWriter, SceneRenderer, hud_lines, submission_frame
-from real_deploy.hybrid_vision import VisionDetection
+from real_deploy.homography_calib import calibrate_from_mujoco_camera
+from real_deploy.hybrid_vision import HybridCubeVision, VisionDetection
+from real_deploy.ros2_backend import CommunicationTimeoutError, ROS2RobotBackend
 
 
 @pytest.fixture()
 def env():
-    environment = PureRLPickPlace10HzEnv(eval_mode=True)
+    environment = PureRLPickPlace20HzEnv(eval_mode=True)
     yield environment
     environment.close()
 
 
-def _tiny_sac(environment: PureRLPickPlace10HzEnv, path: Path, version: str | None) -> Path:
+def _tiny_sac(environment: PureRLPickPlace20HzEnv, path: Path, version: str | None) -> Path:
     model = SAC(
         "MlpPolicy",
         environment,
@@ -59,21 +63,17 @@ def _tiny_sac(environment: PureRLPickPlace10HzEnv, path: Path, version: str | No
     return path.with_suffix(".zip")
 
 
-def test_threshold_counts_match_design() -> None:
-    assert G._need(30, G.CLEAN_FRAC) == 29
-    assert G._need(30, G.STD_FRAC) == 28
-    assert G._need(30, G.HARD_FRAC) == 25
-    assert G._need(30, G.LOOPBACK_FRAC) == 28
-    assert G._need(30, G.RIGID_FRAC) == 27
-    assert G._need(3, G.CLEAN_FRAC) == 3
+def test_threshold_counts_match_pdf() -> None:
+    assert G._need(30, G.PASS_FRAC) == 24
+    assert G._need(10, G.PASS_FRAC) == 8
 
 
-def test_gate0_zero_and_random_pass(env: PureRLPickPlace10HzEnv) -> None:
+def test_gate0_zero_and_random_pass(env: PureRLPickPlace20HzEnv) -> None:
     res = G.gate0_authenticity(env, [100, 101], evaluate_policy_on_seeds)
     assert res.passed is True, res.to_dict()
 
 
-def test_gate1_portability_on_standard_sac(env: PureRLPickPlace10HzEnv, tmp_path: Path) -> None:
+def test_gate1_portability_on_standard_sac(env: PureRLPickPlace20HzEnv, tmp_path: Path) -> None:
     zip_path = _tiny_sac(env, tmp_path / "p", env.environment_version)
     res = G.gate1_portability(zip_path, env)
     by_name = {c.name: c.passed for c in res.criteria}
@@ -84,7 +84,7 @@ def test_gate1_portability_on_standard_sac(env: PureRLPickPlace10HzEnv, tmp_path
     assert by_name["CPU vs GPU max|Δa|"] in (True, None)
 
 
-def test_version_check_is_strict(env: PureRLPickPlace10HzEnv, tmp_path: Path) -> None:
+def test_version_check_is_strict(env: PureRLPickPlace20HzEnv, tmp_path: Path) -> None:
     missing = _tiny_sac(env, tmp_path / "missing", None)
     wrong = _tiny_sac(env, tmp_path / "wrong", "other_env_v0")
     for path in (missing, wrong):
@@ -107,30 +107,54 @@ def test_gate5_judgement() -> None:
     assert G.gate5_official({"successes": 7}, few).passed is False
 
 
-def test_loopback_controller_short_episode() -> None:
-    class ZeroPolicy:
-        def predict(self, obs, deterministic=True):
-            assert obs.shape == (66,) and obs.dtype == np.float32
-            return np.zeros(6, dtype=np.float32), None
+@pytest.mark.parametrize("mode", ["hybrid", "hsv_only"])
+def test_real_vision_requires_yolo_even_for_an_unobstructed_contour(env, mode: str) -> None:
+    env.reset(seed=100)
+    homography = calibrate_from_mujoco_camera(env.model, env.data, cube_height_offset_m=2 * CUBE_HALF)
+    vision = HybridCubeVision(homography, mode=mode)
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    xy = (0.31, 0.02)
+    u, v = np.rint(homography.world_xy_to_pixel(*xy, height_offset_m=2 * CUBE_HALF)).astype(int)
+    bbox = [u - 3, v - 3, u + 4, v + 4]
+    frame[v - 3:v + 4, u - 3:u + 4] = [0, 170, 0]
 
-    backend = PureRLLoopbackBackend(latency_ms=50.0, vel_scale=0.7)
-    ctrl = PureRLRealController(
-        vision=backend.vision, policy_model=ZeroPolicy(), config=PureRLControllerConfig(max_time_s=1.0)
-    )
-    try:
-        spawn = backend.reset(100)
-        res = ctrl.run_episode(backend)
-        assert res.init_contour_area_px > 0.0, "cube must be detected by the stretched top camera"
-        assert 110.0 <= res.effective_min_area_px <= 200.0
-        assert res.n_steps == 10 and not res.success
-        assert res.sim_metrics["spawn"][:2] == pytest.approx(spawn[:2])
-        assert res.rms_da == 0.0
-    finally:
-        ctrl.close()
-        backend.close()
+    detected = vision.detect(frame, yolo_detected=True, yolo_bbox=bbox)
+    assert 0 < detected.contour_area_px < 80  # Small positive contour admitted by YOLO.
+    observed, yaw, visible = vision.update_observation(detected)
+    assert visible and observed == pytest.approx(xy, abs=0.002)
+
+    occluded = vision.detect(frame, yolo_detected=False, yolo_bbox=bbox)
+    held, held_yaw, visible = vision.update_observation(occluded)
+    assert not visible and held_yaw == yaw
+    np.testing.assert_array_equal(held, observed)
 
 
-def test_visualization_frames_and_video(env: PureRLPickPlace10HzEnv, tmp_path: Path) -> None:
+def test_ros_backend_retains_ordered_feedback_and_clears_yolo_bbox(monkeypatch) -> None:
+    backend = ROS2RobotBackend.__new__(ROS2RobotBackend)
+    backend._lock = threading.Lock()
+    backend._last_joint_time = None
+    backend._yolo_conf = 0.0
+    backend.comm_timeout_s = 0.5
+    clock = 10.0
+    monkeypatch.setattr("real_deploy.ros2_backend.time.monotonic", lambda: clock)
+    with pytest.raises(CommunicationTimeoutError, match="No joint state"):
+        backend.get_joint_positions()
+
+    positions = np.arange(len(JOINT_NAMES), dtype=float)
+    backend._on_joint_state(SimpleNamespace(name=JOINT_NAMES[::-1], position=positions[::-1]))
+    np.testing.assert_array_equal(backend.get_joint_positions(), positions)
+    clock += 1.0
+    with pytest.raises(CommunicationTimeoutError, match="stale"):
+        backend.get_joint_positions()
+
+    backend._on_yolo_detected(SimpleNamespace(data=True))
+    backend._on_yolo_bbox(SimpleNamespace(data=[12, 13, 24, 25]))
+    assert backend.get_yolo_detection() == (True, [12.0, 13.0, 24.0, 25.0], 0.0)
+    backend._on_yolo_detected(SimpleNamespace(data=False))
+    assert backend.get_yolo_detection() == (False, None, 0.0)
+
+
+def test_visualization_frames_and_video(env: PureRLPickPlace20HzEnv, tmp_path: Path) -> None:
     _, info = env.reset(seed=100)
     renderer = SceneRenderer(env)
     try:
@@ -186,31 +210,27 @@ def _crit(g: G.GateResult, name: str) -> G.Criterion:
     return next(c for c in g.criteria if c.name == name)
 
 
-def _run_gate2(counts=(29, 28, 25), **mode_overrides: dict) -> G.GateResult:
+def _run_gate2(counts=(24, 24), **mode_overrides: dict) -> G.GateResult:
     results = {
         mode: (_summary(mode, k, **mode_overrides.get(mode, {})), [])
-        for mode, k in zip(("clean", "std_stress", "hard_stress"), counts)
+        for mode, k in zip(("clean", "latency"), counts)
     }
     g, summaries, _ = G.gate2_performance(object(), None, DEV30, _dev_only_evaluate(results, []))
-    assert set(summaries) == {"clean", "std_stress", "hard_stress"}
+    assert set(summaries) == {"clean", "latency"}
     return g
 
 
 def test_gate2_passes_exactly_at_count_thresholds() -> None:
     assert _run_gate2().passed is True
-    # Hard-Stress collisions are reported in the summary but are not a Gate 2 criterion.
-    assert _run_gate2(hard_stress={"collision_rate": 0.1}).passed is True
 
 
 @pytest.mark.parametrize(
     "counts, overrides, failing",
     [
-        ((28, 28, 25), {}, "clean success"),
-        ((29, 27, 25), {}, "std_stress success"),
-        ((29, 28, 24), {}, "hard_stress success"),
-        ((29, 28, 25), {"clean": {"mean_margin_mm": 5.99}}, "clean mean margin"),
-        ((29, 28, 25), {"std_stress": {"collision_rate": 1 / 30}}, "std_stress collision"),
-        ((29, 28, 25), {"hard_stress": {"monitor_hit_rate": 1 / 30}}, "hard_stress monitor hit"),
+        ((23, 24), {}, "clean success"),
+        ((24, 23), {}, "latency success"),
+        ((24, 24), {"clean": {"collision_rate": 1 / 30}}, "clean collision"),
+        ((24, 24), {"latency": {"collision_rate": 1 / 30}}, "latency collision"),
     ],
 )
 def test_gate2_fails_below_threshold(counts, overrides, failing) -> None:
@@ -219,34 +239,20 @@ def test_gate2_fails_below_threshold(counts, overrides, failing) -> None:
     assert [c.name for c in g.criteria if c.passed is False] == [failing]
 
 
-def _run_gate3(k: int, far: int, injected: int = 9, collisions: int = 0):
-    rows = [
-        {
-            "seed": seed,
-            "is_success": i < k,
-            "spawn_x": 0.32 if i < far else 0.28,
-            "empty_grip_injected": i < injected,
-            "collision": i < collisions,
-        }
-        for i, seed in enumerate(G.GATE3_SEEDS)
-    ]
+def test_gate3_is_diagnostic() -> None:
+    rows = [{"cube_displaced": i == 0} for i in range(len(G.GATE3_SEEDS))]
     calls: list = []
-    g, _, _ = G.gate3_recovery(object(), None, _dev_only_evaluate({"gate3_recovery": ({"successes": k}, rows)}, calls))
-    return g, calls
-
-
-def test_gate3_judgement() -> None:
-    g, calls = _run_gate3(k=6, far=2)
+    g, _, _ = G.gate3_recovery(
+        object(), None, _dev_only_evaluate({"gate3_recovery": ({"successes": 0}, rows)}, calls)
+    )
     assert g.passed is True
-    assert calls == [("gate3_recovery", G.GATE3_SEEDS, {"empty_grip_disp_m": G.GATE3_DISP_M})]
-    assert _run_gate3(k=5, far=2)[0].passed is False  # < 6/9
-    assert _run_gate3(k=6, far=1)[0].passed is False  # < 2 far successes
-    assert _run_gate3(k=9, far=9, injected=8)[0].passed is False  # displacement must hit every episode
-    assert _run_gate3(k=9, far=9, collisions=1)[0].passed is False
+    assert calls == [("gate3_recovery", G.GATE3_SEEDS, {"cube_displacement_m": G.GATE3_DISP_M})]
+    assert _crit(g, "displacements injected").value == f"1/{len(rows)}"
 
 
 class _FakeLoopbackBackend:
-    def __init__(self, *, latency_ms: float, vel_scale: float, **_kw: Any) -> None:
+    def __init__(self, *, dr_config: DRConfig, **_kw: Any) -> None:
+        assert dr_config.enabled
         self.vision = object()
         self.seed = -1
 
@@ -261,7 +267,7 @@ class _FakeLoopbackBackend:
 
 def _fake_controller_cls(n_fail: int = 0, rms_da: float = 0.10, **sm_extra: Any):
     class _FakeController:
-        def __init__(self, *, vision: Any, policy_model: Any, config: PureRLControllerConfig) -> None:
+        def __init__(self, **_kwargs) -> None:
             pass
 
         def run_episode(self, backend: _FakeLoopbackBackend) -> SimpleNamespace:
@@ -285,59 +291,25 @@ def _fake_controller_cls(n_fail: int = 0, rms_da: float = 0.10, **sm_extra: Any)
     return _FakeController
 
 
-def _run_gate4(monkeypatch, *, clean_k: int = 30, rigid_k: int = 30, pass_clean: bool = True, **ctrl_kw: Any):
+def _run_gate4(monkeypatch, **ctrl_kw: Any):
     monkeypatch.setattr(rc_mod, "PureRLLoopbackBackend", _FakeLoopbackBackend)
     monkeypatch.setattr(rc_mod, "PureRLRealController", _fake_controller_cls(**ctrl_kw))
-    clean = _summary("clean", clean_k)
-    results = {
-        "clean": (clean, [{"mode": "clean"}] * 30),
-        "gate4_rigid_q5": (_summary("gate4_rigid_q5", rigid_k), [{"mode": "gate4_rigid_q5"}] * 30),
-    }
-    calls: list = []
-    g, summaries, rows = G.gate4_loopback(
-        object(), None, DEV30, _dev_only_evaluate(results, calls), clean if pass_clean else None, log=lambda _m: None
-    )
-    return g, summaries, rows, calls
+    return G.gate4_loopback(object(), SimpleNamespace(config_path=None), DEV30, log=lambda _m: None)
 
 
-@pytest.mark.parametrize(
-    "clean_k, rigid_k, drop_ok",
-    [(30, 30, True), (30, 29, True), (30, 28, False), (29, 28, True), (29, 27, False)],
-)
-def test_gate4_rigid_stop_drop_allows_exactly_one_of_thirty(monkeypatch, clean_k, rigid_k, drop_ok) -> None:
-    g, _, _, _ = _run_gate4(monkeypatch, clean_k=clean_k, rigid_k=rigid_k)
-    assert _crit(g, "rigid-stop drop vs clean").passed is drop_ok
-    assert _crit(g, "rigid-stop success").passed is (rigid_k >= 27)
-    assert g.passed is (drop_ok and rigid_k >= 27)
-
-
-def test_gate4_standalone_runs_and_stores_clean(monkeypatch) -> None:
-    g, summaries, rows, calls = _run_gate4(monkeypatch, pass_clean=False)
-    assert g.passed is True
-    assert [c[0] for c in calls] == ["clean", "gate4_rigid_q5"]
-    assert summaries["clean"]["successes"] == 30
-    assert set(summaries) == {"gate4_loopback_50ms", "gate4_loopback_80ms", "clean", "gate4_rigid_q5"}
-    assert sum(r["mode"] == "clean" for r in rows) == 30  # summaries and rows stay consistent
-
-    _, summaries2, _, calls2 = _run_gate4(monkeypatch, pass_clean=True)
-    assert [c[0] for c in calls2] == ["gate4_rigid_q5"]  # Gate 2's clean result is reused
-    assert "clean" not in summaries2
-
-
-def test_gate4_loopback_thresholds(monkeypatch) -> None:
-    assert _run_gate4(monkeypatch, n_fail=2)[0].passed is True  # 28/30
-    g, _, _, _ = _run_gate4(monkeypatch, n_fail=3)  # 27/30
-    assert _crit(g, "loopback 50 ms success").passed is False
-    assert _crit(g, "loopback 80 ms success").passed is False
-    g, _, _, _ = _run_gate4(monkeypatch, rms_da=0.25)
-    assert _crit(g, "loopback 50 ms RMS(Δa) max").passed is False
+def test_gate4_loopback_threshold_and_reported_oscillation(monkeypatch) -> None:
+    g, summaries, rows = _run_gate4(monkeypatch, n_fail=6, rms_da=0.5)
+    assert g.passed and len(rows) == 30
+    assert summaries["gate4_loopback"]["successes"] == 24
+    assert summaries["gate4_loopback"]["mean_rms_da"] == 0.5
+    assert not _run_gate4(monkeypatch, n_fail=7)[0].passed
 
 
 @pytest.mark.parametrize("flag", ["abnormal_collision", "robot_floor", "monitor_hit"])
 def test_gate4_collision_flag_sources(monkeypatch, flag) -> None:
-    g, _, rows, _ = _run_gate4(monkeypatch, **{flag: True})
-    assert _crit(g, "loopback 50 ms collision").passed is False
-    assert all(r["collision"] for r in rows if r["mode"].startswith("gate4_loopback"))
+    g, _, rows = _run_gate4(monkeypatch, **{flag: True})
+    assert _crit(g, "loopback collision").passed is False
+    assert all(r["collision"] for r in rows)
 
 
 # =============================================================================
@@ -352,9 +324,9 @@ def test_arm_io_default_speed_is_refused() -> None:
     with pytest.raises(ValueError, match="arm_io"):
         PureRLControllerConfig(driver_mode="arm_io")
     with pytest.raises(ValueError, match="arm_io"):
-        PureRLControllerConfig(driver_mode="arm_io", override_max_vel_rad_s=tuple(0.99 * MAX_VEL_NOMINAL))
-    ok = PureRLControllerConfig(driver_mode="arm_io", override_max_vel_rad_s=tuple(MAX_VEL_NOMINAL))
-    assert np.allclose(ok.effective_max_vel_rad_s, MAX_VEL_NOMINAL)
+        PureRLControllerConfig(driver_mode="arm_io", override_max_vel_rad_s=tuple(0.99 * DRIVER_MAX_VEL_RAD_S))
+    ok = PureRLControllerConfig(driver_mode="arm_io", override_max_vel_rad_s=tuple(DRIVER_MAX_VEL_RAD_S))
+    assert np.allclose(ok.effective_max_vel_rad_s, DRIVER_MAX_VEL_RAD_S)
     assert PureRLControllerConfig().driver_mode == "arm_driver"
 
 
@@ -381,15 +353,17 @@ def dummy_policy(tmp_path: Path) -> Path:
 @pytest.mark.parametrize(
     "argv",
     [
+        ["--official-seeds"],
+        ["--official-seeds", "--record-mp4", "final.mp4", "--episodes", "3"],
         ["--gates", "5"],
         ["--gates", "2,5"],
-        ["--official-seeds", "--gates", "0,5"],
-        ["--official-seeds", "--gates", "2"],
+        ["--official-seeds", "--record-mp4", "final.mp4", "--gates", "0,5"],
+        ["--official-seeds", "--record-mp4", "final.mp4", "--gates", "2"],
         ["--gates", "6"],
     ],
 )
 def test_evaluate_cli_official_seed_gating(monkeypatch, dummy_policy: Path, argv: list[str]) -> None:
-    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace10HzEnv", _Forbidden)
+    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace20HzEnv", _Forbidden)
     monkeypatch.setattr(evaluate_mod, "load_policy_cpu", _Forbidden)
     monkeypatch.setattr(evaluate_mod, "evaluate_policy_on_seeds", _forbidden_eval)
     monkeypatch.setattr(sys, "argv", ["evaluate", "--policy", str(dummy_policy), *argv])
@@ -416,7 +390,7 @@ def test_evaluate_cli_dev_gates_use_dev_seeds_and_skip_recorder(monkeypatch, dum
         g.add("ok", 1, "1", True)
         return g, {"clean": _summary("clean", len(seeds), n=len(seeds))}, []
 
-    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace10HzEnv", _FakeEnv)
+    monkeypatch.setattr(evaluate_mod, "PureRLPickPlace20HzEnv", _FakeEnv)
     monkeypatch.setattr(evaluate_mod, "load_policy_cpu", lambda _path, _env: object())
     monkeypatch.setattr(evaluate_mod, "SubmissionRecorder", _Forbidden)
     monkeypatch.setattr(G, "gate2_performance", _fake_gate2)
@@ -443,36 +417,42 @@ def test_sim_loopback_cli_refuses_official_seeds(monkeypatch, argv: list[str]) -
 
 
 def test_visualize_cli_refuses_official_seeds(monkeypatch) -> None:
-    monkeypatch.setattr(visualize_mod, "PureRLPickPlace10HzEnv", _Forbidden)
+    monkeypatch.setattr(visualize_mod, "PureRLPickPlace20HzEnv", _Forbidden)
     monkeypatch.setattr(sys, "argv", ["visualize", "--no-gui", "--seed", "3"])
     with pytest.raises(SystemExit) as exc:
         visualize_mod.main()
     assert exc.value.code == 2
 
 
+def test_visualize_cli_renders_a_dev_scene(monkeypatch, tmp_path) -> None:
+    image = tmp_path / "dev.png"
+    monkeypatch.setattr(sys, "argv", ["visualize", "--no-gui", "--seed", "100", "--save-png", str(image)])
+    visualize_mod.main()
+    assert cv2.imread(str(image)).shape == (480, 1920, 3)
+
+
 # =============================================================================
-# 1:1 66D observation parity: PureRLPickPlace10HzEnv vs PureRLRealController
+# 1:1 57D observation parity: PureRLPickPlace20HzEnv vs PureRLRealController
 # =============================================================================
 class _EnvLatchVision:
     """Vision stub reporting the env's own latch, so only the observation pipeline is compared
     (camera/pixel error is covered by the Gate 4 loopback, not by this parity test)."""
 
-    def __init__(self, environment: PureRLPickPlace10HzEnv) -> None:
+    def __init__(self, environment: PureRLPickPlace20HzEnv) -> None:
         self.env = environment
-        self.latch = SimpleNamespace(min_area_px=0.0)
 
-    def reset_latch(self) -> None:
+    def reset_observation(self) -> None:
         pass
 
     def _det(self) -> VisionDetection:
-        xy = self.env._latched_xy
-        return VisionDetection(detected=True, x_m=float(xy[0]), y_m=float(xy[1]), contour_area_px=400.0)
+        xy = self.env.cube_observation.xy
+        return VisionDetection(detected=True, x_m=float(xy[0]), y_m=float(xy[1]), yaw_mod_90_rad=self.env.cube_observation.yaw, contour_area_px=400.0)
 
     def detect(self, _frame: np.ndarray, **_kw: Any) -> VisionDetection:
         return self._det()
 
-    def update_latch(self, _det: VisionDetection, _tcp_xy: np.ndarray, *, force: bool = False):
-        return self.env._latched_xy.copy(), float(self.env._latched_yaw), bool(self.env._is_latched)
+    def update_observation(self, _det: VisionDetection):
+        return self.env.cube_observation.xy.copy(), float(self.env.cube_observation.yaw), self.env.all_visible
 
     def check_cube_in_target(self, _frame: np.ndarray, *, det: VisionDetection | None = None, **_kw: Any):
         return False, -99.0, det if det is not None else self._det()
@@ -495,12 +475,12 @@ class _RecordingPolicy:
 
 
 class _LockstepEnvBackend:
-    """Backend whose sensors are the env itself: every completed 5-tick 50 Hz command block
+    """Backend whose sensors are the env itself: every completed 5-tick 100 Hz command block
     advances the env by exactly one ``env.step`` with the action the controller just took."""
 
     is_simulated = True
 
-    def __init__(self, environment: PureRLPickPlace10HzEnv, policy: _RecordingPolicy, ticks_per_step: int) -> None:
+    def __init__(self, environment: PureRLPickPlace20HzEnv, policy: _RecordingPolicy, ticks_per_step: int) -> None:
         self.env = environment
         self.policy = policy
         self.ticks_per_step = ticks_per_step
@@ -532,7 +512,7 @@ class _LockstepEnvBackend:
         return np.zeros((480, 640, 3), dtype=np.uint8)
 
     def get_yolo_detection(self):
-        return False, None, 0.0
+        return self.env.cube_observation.all_visible, None, 0.0
 
     def publish_debug_image(self, _frame: np.ndarray) -> None:
         pass
@@ -548,18 +528,18 @@ class _LockstepEnvBackend:
             self.ctrl_q_to.append(np.asarray(q6, dtype=np.float64).copy())
             obs, _, _, _, _ = self.env.step(self.policy.actions[-1])
             self.env_obs.append(obs)
-            self.env_q_cmd.append(self.env.cmd_state.q_cmd.copy())
+            self.env_q_cmd.append(self.env.q_target.copy())
 
 
 @pytest.mark.parametrize("seed", [101, 117])
 def test_observation_parity_env_vs_real_controller(seed: int) -> None:
     n_steps = 15
-    environment = PureRLPickPlace10HzEnv(eval_mode=True, dr_config=DRConfig.clean())
+    environment = PureRLPickPlace20HzEnv(eval_mode=True, dr_config=DRConfig.clean())
     policy = _RecordingPolicy(n_steps, seed=seed)
     ctrl = PureRLRealController(
         vision=_EnvLatchVision(environment),
         policy_model=policy,
-        config=PureRLControllerConfig(max_time_s=n_steps * 0.1),
+        config=PureRLControllerConfig(max_time_s=n_steps * DT),
     )
     backend = _LockstepEnvBackend(environment, policy, ctrl.config.ticks_per_step)
     try:
@@ -570,10 +550,10 @@ def test_observation_parity_env_vs_real_controller(seed: int) -> None:
 
         ctrl_obs = np.asarray(policy.seen)
         env_obs = np.asarray(backend.env_obs[:n_steps])
-        assert ctrl_obs.shape == env_obs.shape == (n_steps, OBSERVATION_SIZE)
+        assert ctrl_obs.shape == env_obs.shape == (n_steps, ACTOR_OBS_SIZE)
         assert ctrl_obs.dtype == env_obs.dtype == np.float32
         np.testing.assert_allclose(ctrl_obs, env_obs, rtol=0.0, atol=1e-6)
-        # the shared shield produced the same joint command on both sides
+        # the shared action interface produced the same joint command on both sides
         np.testing.assert_allclose(
             np.asarray(backend.ctrl_q_to), np.asarray(backend.env_q_cmd), rtol=0.0, atol=1e-9
         )

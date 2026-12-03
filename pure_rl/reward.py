@@ -1,277 +1,196 @@
-"""Potential-based shaped reward for the 10 Hz pure-RL Pick-and-Place MDP (design doc §3.4).
+"""Staged progress reward for contact-judged pick-and-place."""
 
-Follows Week 11's ``(reward, terms)`` breakdown contract:
-    ``abs(sum(terms.values()) - reward) < 1e-12``
-All weights are read from ``config.yaml``'s ``reward`` section (with defaults matching
-``RewardWeights``, the Phase 2 reward version).
-
-Phase 2 changes (v2.0):
-- ``prog_gamma = 1.0``: the progress term ``prog_scale * (prog_gamma * Phi' - Phi)`` telescopes
-  exactly, so holding a state no longer "bleeds" ``(1 - gamma) * Phi`` per step (which made idling
-  in high-potential states net-negative and long carries costly). SAC's own Bellman discount stays
-  in ``training.gamma`` (0.99).
-- Collision penalties are separated: robot<->floor (light, -0.20), robot<->monitor (-1.5) and
-  robot<->other obstacle (-1.5). Legacy callers that only set ``any_robot_obstacle_in_step`` get
-  ``obstacle_collision_penalty``.
-- Stage 0 potential is pocket-centered and C^0-continuous, bounded in ``[0, 0.95] < 1.0``.
-  Its distance term is multi-scale: ``0.25 * (1 - clip(d / 0.22)) + 0.25 * exp(-12 d)`` (in
-  ``[0, 0.50]``), giving a stronger far-approach gradient than the former ``0.50 * exp(-10 d)``.
-
-Phase 2C exploration balance (weights only; potential, terms and collision penalties unchanged):
-``prog_scale 3.0 -> 4.0``, ``smooth_diff_coef 0.02 -> 0.005``, ``smooth_mag_coef 0.003 -> 0.001``.
-"""
-
-from __future__ import annotations
-
-from dataclasses import asdict, dataclass, fields
-from typing import Any, Mapping, Optional, Union
+from dataclasses import dataclass
 
 import numpy as np
 
-REWARD_VERSION = "v2.0"
-GAMMA = 0.99  # SAC Bellman discount (training.gamma); NOT used by the progress term anymore.
+from .judge import PickPlaceJudge
+from .kinematics import CUBE_HALF, TARGET_HALF, TARGET_XY
+from .timing import HOLD_STEPS_REQUIRED
+from .vision import N_VISIBILITY_RAYS
 
-# Keys that may still appear in older ``reward:`` config sections; accepted and mapped/ignored.
-_LEGACY_REWARD_KEYS = ("gamma", "collision_penalty")
+REWARD_VERSION = "v10"
+DISTANCE_WEIGHT = 10.0  # week11 config.yaml reward.distance_weight
+SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
+FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
+
+# PDF cube side / target side gives every stage the same sub-unit width.
+INNER_WIDTH = CUBE_HALF / TARGET_HALF
 
 
 @dataclass(frozen=True)
-class RewardWeights:
-    """All reward weights (Phase 2 defaults; mirrored in ``config.yaml``'s ``reward`` section)."""
+class Potential:
+    stage: int
+    terms: dict[str, float]
 
-    prog_gamma: float = 1.0
-    prog_scale: float = 4.0  # Phase 2C (was 3.0)
-    lift_milestone: float = 3.0
-    lift_reset_penalty: float = -1.5
-    quality_margin_coef: float = 0.20
-    quality_margin_cap_mm: float = 12.5
-    quality_yaw_coef: float = 0.80
-    floor_collision_penalty: float = -0.20
-    monitor_collision_penalty: float = -1.5
-    obstacle_collision_penalty: float = -1.5
-    monitor_soft_mm: float = 25.0
-    monitor_soft_coef: float = 0.5
-    push_coef: float = 0.02
-    push_deadzone_mm: float = 2.0
-    shield_hard_penalty: float = 0.05
-    shield_vel_coef: float = 0.03
-    time_penalty: float = -0.02
-    smooth_diff_coef: float = 0.005  # Phase 2C (was 0.02)
-    smooth_mag_coef: float = 0.001  # Phase 2C (was 0.003)
-    success_bonus: float = 20.0
-    out_of_ws_penalty: float = -3.0
-
-    @classmethod
-    def from_config(
-        cls, config: Optional[Union["RewardWeights", Mapping[str, Any]]] = None
-    ) -> "RewardWeights":
-        """Build from a ``reward:`` mapping (missing keys -> defaults; unknown keys -> error)."""
-        if config is None:
-            return cls()
-        if isinstance(config, RewardWeights):
-            return config
-        known = {f.name for f in fields(cls)}
-        unknown = [k for k in config if k not in known and k not in _LEGACY_REWARD_KEYS]
-        if unknown:
-            raise KeyError(f"Unknown reward config keys: {sorted(unknown)}")
-        values = {k: float(v) for k, v in config.items() if k in known}
-        # Legacy single ``collision_penalty`` -> obstacle penalty (only if not given explicitly).
-        if "collision_penalty" in config and "obstacle_collision_penalty" not in config:
-            values["obstacle_collision_penalty"] = float(config["collision_penalty"])
-        return cls(**values)
-
-    def as_dict(self) -> dict[str, float]:
-        return {k: float(v) for k, v in asdict(self).items()}
+    @property
+    def value(self) -> float:
+        if not self.terms:
+            return float(self.stage)
+        return self.stage + INNER_WIDTH * sum(self.terms.values()) / len(self.terms)
 
 
-DEFAULT_REWARD_WEIGHTS = RewardWeights()
-DEFAULT_REWARD_CONFIG: dict[str, float] = DEFAULT_REWARD_WEIGHTS.as_dict()
+def _unit(value: float) -> float:
+    return float(np.clip(value, 0.0, 1.0))
 
 
-@dataclass
-class PotentialInput:
-    """Ground-truth judge/geometry state at one 10 Hz step boundary (reward-only)."""
-
-    has_lifted: bool
-    resting_inside: bool
-    fully_released: bool
-    bottom_xy_inside: bool
-    both_jaws: bool
-    hold_steps: int
-    q_grip: float
-    d3_eef_cube: float
-    dxy_eef_cube: float
-    dxy_cube_tgt: float
-    h_bottom: float
-    margin_mm: float
-    psi_ee: float
-    psi_cube: float
-    # Distance from the in-jaw grasp pocket point to the cube center (reward-only geometry).
-    # ``None`` -> falls back to ``d3_eef_cube`` for legacy callers.
-    d_pocket: Optional[float] = None
+def _remaining(distance: float, reference: float) -> float:
+    return _unit(1.0 - distance / max(reference, np.finfo(float).eps))
 
 
-@dataclass
-class RewardStepInput:
-    phi_prev: float
-    phi_next: float
-    is_success: bool
-    out_of_workspace: bool
-    prev_has_lifted: bool
-    has_lifted: bool
-    lift_milestone_paid: bool
-    both_jaws: bool
-    margin_mm: float
-    final_yaw: float
-    any_robot_obstacle_in_step: bool
-    step_min_mon_clr_mm: float
-    cube_xy_disp_mm: float
-    shield_hard: bool
-    shield_vel_scale: float
-    action: np.ndarray
-    prev_action: np.ndarray
-    # Phase 2: separated contact categories (any substep of this 10 Hz step).
-    any_robot_floor_in_step: bool = False
-    any_monitor_hit_in_step: bool = False
-    any_other_obstacle_in_step: bool = False
+def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float:
+    """1 when the jaw closing axis is normal to a pair of opposite cube side faces (parallel-jaw
+    antipodal grasp, Nguyen 1988); 0 on a cube diagonal (45 deg, the farthest a horizontal axis can be
+    from a face normal under the cube's 90 deg symmetry) and for a vertical axis.
+
+    cos(2 theta) = 2 cos^2(theta) - 1 of the angle theta to the nearest side-face normal, so the whole
+    0..1 range is used by horizontal axes. Side faces are the cube's local x / y."""
+    axis = np.asarray(closing_axis, dtype=float)
+    axis = axis / max(float(np.linalg.norm(axis)), np.finfo(float).eps)
+    rot = np.asarray(cube_rot, dtype=float).reshape(3, 3)
+    cos_theta = max(abs(float(axis @ rot[:, 0])), abs(float(axis @ rot[:, 1])))
+    return _unit(2.0 * cos_theta * cos_theta - 1.0)
 
 
-def _clip01(x: float) -> float:
-    return float(min(1.0, max(0.0, x)))
+class PickPlacePotential:
+    """Keep the episode's start distance and the most recent valid grasp and lift references."""
 
+    def __init__(self, d0: float, board_top: float, grip_upper: float, grip_lower: float) -> None:
+        self.d0 = d0
+        self.place_pose = np.r_[TARGET_XY, board_top + CUBE_HALF]  # Upright cube on the MJCF board
+        self.grip_upper = grip_upper
+        self.grip_lower = grip_lower
+        self.d_lift: float | None = None
+        self.grip_at_grasp: float | None = None
+        # Gripper angle when the lifted cube first rests inside the target; stage 3 opens from it.
+        self.grip_at_place: float | None = None
+        # Cube centre in the gripperframe at the lift step; stage 2 measures net slip from it.
+        self.rel_at_lift: np.ndarray | None = None
+        self.had_both_jaws = False
 
-def compute_potential(inp: PotentialInput) -> tuple[float, int]:
-    """Monotone stage potential Phi(s) in [0, 6]; strict Stage 5 -> 0 ``if/elif`` order.
-
-    Stage 0 is bounded in ``[0, 0.95]`` (strictly below Stage 1's floor of 1.0).
-    """
-    if inp.has_lifted and inp.resting_inside and inp.fully_released:
-        phi = (
-            5.0
-            + 0.40 * _clip01(inp.dxy_eef_cube / 0.090)
-            + 0.60 * _clip01(inp.hold_steps / 21.0)
+    def references(self) -> tuple[float, float, float, float, np.ndarray]:
+        """Latched values Phi depends on, so a privileged observation can make Phi Markov."""
+        return (
+            self.d0,
+            0.0 if self.d_lift is None else self.d_lift,
+            0.0 if self.grip_at_grasp is None else self.grip_at_grasp,
+            0.0 if self.grip_at_place is None else self.grip_at_place,
+            np.zeros(3) if self.rel_at_lift is None else self.rel_at_lift.copy(),
         )
-        return float(phi), 5
-    elif inp.has_lifted and inp.resting_inside:
-        open_term = 0.55 * _clip01((inp.q_grip - 0.05) / 0.20)
-        sep_term = (
-            0.35 * _clip01((inp.d3_eef_cube - 0.015) / 0.020) if inp.q_grip >= 0.20 else 0.0
-        )
-        return float(4.0 + open_term + sep_term), 4
-    elif inp.has_lifted and inp.bottom_xy_inside:
-        phi = (
-            3.0
-            + 0.70 * float(np.exp(-30.0 * max(0.0, inp.h_bottom - 0.010)))
-            + 0.20 * _clip01(inp.margin_mm / 12.5)
-        )
-        return float(phi), 3
-    elif inp.has_lifted:
-        phi = (
-            2.0
-            + 0.65 * float(np.exp(-10.0 * inp.dxy_cube_tgt))
-            + 0.25 * 0.5 * (1.0 + float(np.cos(4.0 * inp.psi_cube)))
-        )
-        return float(phi), 2
-    elif inp.both_jaws:
-        return float(1.0 + 0.90 * _clip01(inp.h_bottom / 0.030)), 1
-    else:
-        # Pocket-centered, C^0-continuous approach potential in [0, 0.95].
-        # Multi-scale distance term in [0, 0.50]: a linear ramp (zero beyond 220 mm) keeps a constant
-        # far-approach gradient (1.14 / m) where the exponential has flattened, plus a sharper
-        # exp(-12 d) near the cube. dist (0.50) + yaw (0.20) + grip (<= 0.25) <= 0.95 < 1.0.
-        d_pocket = float(inp.d3_eef_cube if inp.d_pocket is None else inp.d_pocket)
-        dist_term = 0.25 * (1.0 - _clip01(d_pocket / 0.22)) + 0.25 * float(np.exp(-12.0 * d_pocket))
-        open_frac = _clip01((inp.q_grip - 0.15) / 0.30)
-        close_frac = _clip01((0.45 - inp.q_grip) / 0.40)
-        in_pocket = _clip01((0.028 - d_pocket) / 0.020)  # 0 at >=28 mm, 1 at <=8 mm
-        grip_term = 0.10 * (1.0 - in_pocket) * open_frac + 0.25 * in_pocket * close_frac
-        phi = (
-            dist_term
-            + 0.20 * 0.5 * (1.0 + float(np.cos(4.0 * (inp.psi_ee - inp.psi_cube))))
-            + grip_term
-        )
-        return float(phi), 0
+
+    def observe(
+        self,
+        judge: PickPlaceJudge,
+        *,
+        both_jaws: bool,
+        cube: np.ndarray,
+        jaw_mid: np.ndarray,
+        closing_axis: np.ndarray,
+        cube_rot: np.ndarray,
+        cube_in_gripperframe: np.ndarray,
+        grip: float,
+        n_visible: int,
+    ) -> Potential:
+        if both_jaws and (self.grip_at_grasp is None or (not self.had_both_jaws and not judge.lifted)):
+            self.grip_at_grasp = grip
+        self.had_both_jaws = both_jaws
+        align = antipodal_alignment(closing_axis, cube_rot)
+        if not (judge.lifted and judge.resting_inside):
+            self.grip_at_place = None
+        if not judge.lifted:
+            self.d_lift = None
+            self.rel_at_lift = None
+            if both_jaws:
+                # Squeeze: closing from the grasp angle toward the MJCF closed limit (mirror of opening).
+                grasp = self.grip_at_grasp
+                squeeze = (grasp - grip) / max(grasp - self.grip_lower, np.finfo(float).eps)
+                # The grasp keeps its alignment term: a grasp across a cube diagonal or the top face
+                # scores lower than one across a face pair, so regrasping it is not a pure loss.
+                return Potential(1, {"squeeze": _unit(squeeze), "align": align})
+            # Approach: midpoint of the two jaw sites (gripperframe on the fixed jaw face,
+            # moving_fingertip on the moving jaw) to the cube centre.
+            # Not clipped at 0: beyond the start distance the term goes negative, so every position
+            # still points toward the cube (stage 0 stays below stage 1, whose floor is 1).
+            distance = float(np.linalg.norm(cube - jaw_mid))
+            approach = min(1.0, 1.0 - distance / max(self.d0, np.finfo(float).eps))
+            # Alignment counts once the jaws touch (stage 1): rolling the wrist far from the cube
+            # earned up to the full term at once and the v9 teacher chased it instead of the cube.
+            return Potential(0, {"approach": approach})
+
+        d_place = float(np.linalg.norm(cube - self.place_pose))
+        if self.d_lift is None:
+            self.d_lift = d_place
+        if self.rel_at_lift is None:
+            self.rel_at_lift = np.asarray(cube_in_gripperframe, dtype=float).copy()
+        if not judge.resting_inside:
+            # Net slip as a potential term: contact jitter cancels, only net motion in the grip counts.
+            slip = float(np.linalg.norm(np.asarray(cube_in_gripperframe) - self.rel_at_lift))
+            return Potential(2, {"carry": _remaining(d_place, self.d_lift), "grip_hold": _remaining(slip, CUBE_HALF)})
+        if self.grip_at_place is None:
+            self.grip_at_place = grip
+        if not judge.released:
+            # Opening from the angle held at placement: squeezing earlier leaves no dead zone here.
+            place = self.grip_at_place
+            opening = (grip - place) / max(self.grip_upper - place, np.finfo(float).eps)
+            return Potential(3, {"opening": _unit(opening)})
+        return Potential(4, {
+            "visibility": _unit(n_visible / N_VISIBILITY_RAYS),
+            "hold": _unit(judge.hold_steps / HOLD_STEPS_REQUIRED),
+        })
+
+
+class GraspOutcomePenalties:
+    """Release displacement: cube xy motion, once a lifted cube has rested inside the target,
+    on steps where the two jaws do not hold it (opening pushes, retreat bumps). Moving the cube
+    while both jaws still hold it is repositioning, not a release disturbance. A cube pushed into
+    the target without a lift never starts the charge."""
+
+    def __init__(self, cube: np.ndarray, weight: float = DISTANCE_WEIGHT) -> None:
+        self.weight = float(weight)  # default week11 distance_weight; config reward.outcome_penalty_weight for sweeps
+        self.prev_xy = cube[:2].copy()
+        self.has_placed = False
+        self.release_displacement_m: float | None = None
+
+    def observe(self, judge: PickPlaceJudge, *, cube: np.ndarray, both_jaws: bool) -> float:
+        self.has_placed |= judge.lifted and judge.resting_inside
+        release_displacement = 0.0
+        if self.has_placed and not both_jaws:
+            displacement_m = float(np.linalg.norm(cube[:2] - self.prev_xy))
+            self.release_displacement_m = (self.release_displacement_m or 0.0) + displacement_m
+            release_displacement = -self.weight * displacement_m / CUBE_HALF
+
+        self.prev_xy[:] = cube[:2]
+        return release_displacement
 
 
 def compute_step_reward(
-    inp: RewardStepInput,
-    config: Optional[Union[RewardWeights, Mapping[str, Any]]] = None,
-) -> tuple[float, dict[str, float], bool]:
-    """Compute step reward, additive ``terms`` dict (``sum(terms) == reward``), and paid flag."""
-    w = RewardWeights.from_config(config)
+    phi_prev: float,
+    phi_next: float,
+    *,
+    success: bool,
+    failed: bool,
+    floor_touched: bool = False,
+    release_displacement: float = 0.0,
+) -> tuple[float, dict[str, float]]:
+    """k * (Phi' - Phi) plus the week11 success / failure terms.
 
-    phi_next_eff = 0.0 if inp.out_of_workspace else float(inp.phi_next)
-    r_prog = float(w.prog_scale) * (float(w.prog_gamma) * phi_next_eff - float(inp.phi_prev))
+    Not potential-based shaping. PBRS, k (gamma Phi' - Phi), pays progress back through -k (1 - gamma) Phi
+    on every step it is held, so once the critic learns that payback the progress signal is gone
+    (the v9 teacher's toward/away Q gap shrank from 0.066 to 0.028 by 300k steps). Here progress is
+    paid once when made and charged once when lost; holding it costs nothing. The undiscounted
+    episode return is k (Phi_T - Phi_0) plus bonuses, so the learner wants to end high, early.
+    Holding any stage earns 0, so success (+100) is preferred over holding; failing costs 100 and
+    never pays. Trade-off: a gain followed n steps later by the same loss nets k dPhi (1 - gamma^n) > 0,
+    e.g. about +0.5 for a grasp dropped 5 steps later, small next to the kept gain of a lift.
 
-    # Edge-triggered milestones (anti-farming)
-    r_milestone = 0.0
-    paid = bool(inp.lift_milestone_paid)
-    if inp.has_lifted and not paid:
-        r_milestone += float(w.lift_milestone)
-        paid = True
-    if inp.prev_has_lifted and not inp.has_lifted:
-        r_milestone += float(w.lift_reset_penalty)
-
-    # Placement quality (success step only)
-    r_quality = 0.0
-    if inp.is_success:
-        r_quality = float(w.quality_margin_coef) * float(
-            np.clip(inp.margin_mm, 0.0, float(w.quality_margin_cap_mm))
-        ) + float(w.quality_yaw_coef) * float(np.cos(4.0 * inp.final_yaw))
-
-    # Safety / physics: separated contact categories (legacy single flag as fallback)
-    any_floor = bool(inp.any_robot_floor_in_step)
-    any_monitor = bool(inp.any_monitor_hit_in_step)
-    any_other = bool(inp.any_other_obstacle_in_step)
-    if any_floor or any_monitor or any_other:
-        r_collision = (
-            float(w.floor_collision_penalty) * float(any_floor)
-            + float(w.monitor_collision_penalty) * float(any_monitor)
-            + float(w.obstacle_collision_penalty) * float(any_other)
-        )
-    elif inp.any_robot_obstacle_in_step:
-        r_collision = float(w.obstacle_collision_penalty)
-    else:
-        r_collision = 0.0
-
-    clr = float(inp.step_min_mon_clr_mm)
-    soft_mm = float(w.monitor_soft_mm)
-    r_monitor = -float(w.monitor_soft_coef) * (soft_mm - clr) / soft_mm if clr < soft_mm else 0.0
-    r_push = 0.0
-    if (not inp.has_lifted) and (not inp.both_jaws):
-        r_push = -float(w.push_coef) * max(
-            0.0, float(inp.cube_xy_disp_mm) - float(w.push_deadzone_mm)
-        )
-    r_shield = -float(w.shield_hard_penalty) * float(bool(inp.shield_hard)) - float(
-        w.shield_vel_coef
-    ) * (1.0 - float(inp.shield_vel_scale))
-    r_time = float(w.time_penalty)
-
-    # CAPS temporal smoothing + magnitude regularisation
-    a = np.asarray(inp.action, dtype=np.float64).reshape(-1)
-    a_prev = np.asarray(inp.prev_action, dtype=np.float64).reshape(-1)
-    r_smooth_diff = -float(w.smooth_diff_coef) * float(np.sum((a - a_prev) ** 2))
-    r_smooth_mag = -float(w.smooth_mag_coef) * float(np.sum(a**2))
-
-    # Terminal
-    r_term = 0.0
-    if inp.is_success:
-        r_term += float(w.success_bonus)
-    if inp.out_of_workspace:
-        r_term += float(w.out_of_ws_penalty)
-
-    terms: dict[str, float] = {
-        "prog": float(r_prog),
-        "milestone": float(r_milestone),
-        "quality": float(r_quality),
-        "collision": float(r_collision),
-        "monitor": float(r_monitor),
-        "push": float(r_push),
-        "shield": float(r_shield),
-        "time": float(r_time),
-        "smooth_diff": float(r_smooth_diff),
-        "smooth_mag": float(r_smooth_mag),
-        "terminal": float(r_term),
+    Evaluation counts any robot-floor contact as a collision, so an episode that touched the floor
+    cannot be a valid success; it earns no success bonus but keeps running (exploration). That is
+    the only floor cost.
+    """
+    terms = {
+        "progress": DISTANCE_WEIGHT * (phi_next - phi_prev),
+        "success": SUCCESS_BONUS if success and not floor_touched else 0.0,
+        "failure": -FAILURE_PENALTY if failed else 0.0,
+        "release_displacement": release_displacement,
     }
-    total = float(sum(terms.values()))
-    return total, terms, paid
+    return sum(terms.values()), terms

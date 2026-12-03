@@ -1,13 +1,13 @@
-"""Top / Front / 3/4 camera overlay renderer for the 10 Hz Pick-and-Place env (design doc §7.1).
+"""Top / Front / 3/4 camera overlay renderer for the 20 Hz Pick-and-Place env (docs/archive/pure_rl_10hz_design.md §7.1).
 
-* ``top_view_bgr``    : top camera + spawn region, 50x50 mm target, GT cube box, latched (observed)
+* ``top_view_bgr``    : top camera + spawn region, 50x50 mm target, GT cube box, last observed
                         cube, TCP marker and HUD lines.
 * ``front_view_bgr``  : the robot's ``front_view`` camera.
 * ``external_view_bgr``: fixed external 3/4 view ``MjvCamera(lookat=[0.31, 0, 0.08], distance=0.72,
                         azimuth=140, elevation=-28)``.
 * ``submission_frame``: 3/4 + top dual layout with the mandatory HUD
                         (Trial # / Seed / elapsed time / Hold 0.00~2.00 s).
-* ``EpisodeVideoWriter``: 1.0x (10 fps = one frame per 0.10 s control step) MP4 writer.
+* ``EpisodeVideoWriter``: 1.0x (20 fps = one frame per 0.05 s control step) MP4 writer.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import cv2
 import mujoco
 import numpy as np
 
+from .timing import CONTROL_HZ, DT
 from .kinematics import CUBE_HALF, SPAWN_X, SPAWN_Y, SURFACE_Z, TARGET_HALF, TARGET_XY
 
 FRAME_W = 640
@@ -79,7 +80,7 @@ class CameraProjector:
 
 
 class SceneRenderer:
-    """Offscreen renderer bound to one ``PureRLPickPlace10HzEnv`` (EGL compatible)."""
+    """Offscreen renderer bound to one ``PureRLPickPlace20HzEnv`` (EGL compatible)."""
 
     def __init__(self, environment: Any, width: int = FRAME_W, height: int = FRAME_H) -> None:
         self.env = environment
@@ -135,13 +136,13 @@ class SceneRenderer:
         hull = cv2.convexHull(np.rint(uv).astype(np.int32))
         cv2.polylines(frame, [hull], True, CUBE_COLOR, 2, cv2.LINE_AA)
 
-        # latched (observed) cube position used by the policy
-        lxy = np.asarray(getattr(self.env, "_latched_xy", TARGET_XY), dtype=np.float64)
+        # last observed cube position used by the policy
+        lxy = np.asarray(self.env.cube_observation.xy, dtype=np.float64)
         luv = self._top.project(data, np.array([[lxy[0], lxy[1], SURFACE_Z + 2 * CUBE_HALF]]))[0]
         cv2.drawMarker(frame, tuple(int(round(v)) for v in luv), LATCH_COLOR, cv2.MARKER_TILTED_CROSS, 14, 2)
 
         # TCP (ground truth gripper frame)
-        tcp = data.site_xpos[self.env.ik.sid_tcp].copy()
+        tcp = data.site_xpos[self.env.action_interface.sid_eef].copy()
         tuv = self._top.project(data, tcp[None, :])[0]
         cv2.drawMarker(frame, tuple(int(round(v)) for v in tuv), TCP_COLOR, cv2.MARKER_DIAMOND, 12, 2)
 
@@ -160,7 +161,7 @@ def hud_lines(
     title: str = "",
 ) -> list[str]:
     hold_steps = int(info.get("hold_steps", 0))
-    hold_s = max(0, hold_steps - 1) * 0.10
+    hold_s = hold_steps * DT
     elapsed = float(info.get("elapsed_time_s", 0.0))
     head = []
     if title:
@@ -171,7 +172,7 @@ def hud_lines(
         f"{trial_s} | {seed_s} | t={elapsed:5.2f}s | Hold {hold_s:4.2f}/2.00s",
         (
             f"stage={info.get('stage_idx', 0)} lifted={bool(info.get('has_lifted', False))} "
-            f"latched={bool(info.get('is_latched', False))} margin={float(info.get('margin_mm', -99.0)):+.1f}mm"
+            f"visible={bool(info.get('observation_visible', True))} margin={float(info.get('margin_mm', -99.0)):+.1f}mm"
         ),
     ]
     if action is not None:
@@ -226,9 +227,9 @@ def summary_card(rows: Sequence[dict[str, Any]], size_wh: tuple[int, int], title
 
 
 class EpisodeVideoWriter:
-    """1.0x MP4 writer: one frame per 0.10 s control step at 10 fps (no speed-up, no edits)."""
+    """1.0x MP4 writer: one frame per 0.05 s control step at 20 fps (no speed-up, no edits)."""
 
-    def __init__(self, path: str | Path, fps: float = 10.0) -> None:
+    def __init__(self, path: str | Path, fps: float = CONTROL_HZ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fps = float(fps)

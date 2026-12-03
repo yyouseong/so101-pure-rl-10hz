@@ -1,0 +1,219 @@
+"""20 Hz action interface shared by the simulator and the real controller (week11 structure).
+
+Action (6D, each in [-1, 1]):
+  0:3  ``gripperframe`` position change in base_link xyz -> 3-joint DLS IK (week11 ``_solve_ik``)
+  3:6  direct joint changes of wrist_flex, wrist_roll and gripper (week11 ``max_joint_delta_rad``)
+
+Every constant below comes from the course material; the source is noted next to it.
+No task logic lives here: the module only maps a policy action to a joint target and refuses a
+target whose pose would touch the environment (simulator collision query, no distance margin).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+import mujoco
+import numpy as np
+
+JOINT_NAMES = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+IK_JOINTS = 3  # week11 IK_JOINT_NAMES = shoulder_pan, shoulder_lift, elbow_flex
+ACTION_DIM = 6
+
+# Control period: week11 config.yaml control.frame_skip 25 x model timestep 0.002 s = 50 ms (20 Hz).
+FRAME_SKIP = 25
+# week11 config.yaml control.action_scale_m
+ACTION_SCALE_XYZ_M = np.array([0.008, 0.008, 0.005], dtype=np.float64)
+# week11 config.yaml control.max_joint_delta_rad (per-step joint change limit)
+MAX_JOINT_DELTA_RAD = 0.22
+# week11 config.yaml control.ik_iterations / ik_damping / max_accepted_ik_error_m
+IK_ITERATIONS = 45
+IK_DAMPING = 0.015
+IK_MAX_ACCEPTED_ERROR_M = 0.01
+# week11 env.py _solve_ik: per-iteration joint update clip and convergence tolerance
+IK_ITER_STEP_CLIP_RAD = 0.12
+IK_CONVERGED_M = 1.0e-5
+# week11 env.py step(): requested-move retry scales when IK error is too large
+IK_RETRY_SCALES = (1.0, 0.5, 0.25, 0.125)
+# week11 config.yaml task.workspace.eef_x / eef_y / eef_z lower bound (base_link, m).
+# The week11 z upper bound (0.035) belongs to the push task; lifting needs more, so z has no upper
+# bound here (the IK reach and the joint ranges limit it).
+EEF_LOW = np.array([0.15, -0.14, 0.008], dtype=np.float64)
+EEF_HIGH = np.array([0.40, 0.14, np.inf], dtype=np.float64)
+# Ready pose: week6 lecture.md FK example joints (pan 0, lift -0.80, elbow 0.60, wrist_flex 1.20,
+# roll 0) with the week11 initial gripper 0.2 rad. The gripper starts 106 mm above the board with
+# the fingers pointing down; the week11 initial_qpos (push task) starts the TCP at cube height.
+READY_QPOS = np.array([0.0, -0.80, 0.60, 1.20, 0.0, 0.2], dtype=np.float64)
+# week6 arm_driver (lecture.md 1.2 / real_deploy.yaml driver.profiles.arm_driver.max_vel_rad_s):
+# joint speed limit and 100 Hz control loop. The simulator applies the same rate limit.
+DRIVER_MAX_VEL_RAD_S = np.array([1.0, 1.0, 1.0, 1.5, 2.0, 2.0], dtype=np.float64)
+DRIVER_CONTROL_HZ = 100.0
+
+
+@dataclass
+class ActionResult:
+    q_target: np.ndarray  # 6 joint targets sent to the driver
+    ik_error_m: float
+    ik_rejected: bool  # week11 meaning: no retry scale reached the accepted IK error
+    collision_rejected: bool  # target pose would touch the environment -> previous target kept
+
+
+class ActionInterface:
+    """Maps a 6D policy action to joint targets with week11 IK and a simulator collision check."""
+
+    def __init__(self, model: mujoco.MjModel) -> None:
+        self.model = model
+        self._ik_data = mujoco.MjData(model)
+        self._col_data = mujoco.MjData(model)
+        self.jid = [int(model.joint(n).id) for n in JOINT_NAMES]
+        self.qadr = np.array([int(model.jnt_qposadr[j]) for j in self.jid], dtype=np.int64)
+        self.dadr = np.array([int(model.jnt_dofadr[j]) for j in self.jid], dtype=np.int64)
+        self.ranges = np.array([model.jnt_range[j] for j in self.jid], dtype=np.float64)
+        self.sid_eef = int(model.site("gripperframe").id)
+        self.sid_base = int(model.site("baseframe").id)
+        self.robot_root = int(model.body_rootid[int(model.site_bodyid[self.sid_base])])
+        cube_bid = int(model.body("object_cube").id)
+        geom_root = model.body_rootid[model.geom_bodyid]
+        collidable = (model.geom_contype != 0) | (model.geom_conaffinity != 0)
+        self.is_robot_geom = geom_root == self.robot_root
+        self.is_obstacle_geom = collidable & ~self.is_robot_geom & (model.geom_bodyid != cube_bid)
+        # Driver ticks per control step: FRAME_SKIP x MJCF timestep x week6 100 Hz.
+        self.driver_ticks = round(FRAME_SKIP * float(model.opt.timestep) * DRIVER_CONTROL_HZ)
+
+    # ---- frames -------------------------------------------------------------------------
+    @staticmethod
+    def _base_pose(data: mujoco.MjData, sid_base: int) -> tuple[np.ndarray, np.ndarray]:
+        return data.site_xpos[sid_base].copy(), data.site_xmat[sid_base].reshape(3, 3).copy()
+
+    def eef_base(self, data: mujoco.MjData) -> np.ndarray:
+        """``gripperframe`` position in base_link coordinates."""
+        p, r = self._base_pose(data, self.sid_base)
+        return r.T @ (data.site_xpos[self.sid_eef] - p)
+
+    def eef_for_joints(self, q_meas: np.ndarray) -> np.ndarray:
+        """Reconstruct the measured gripperframe from joint feedback."""
+        d = self._ik_data
+        d.qpos[self.qadr] = q_meas
+        mujoco.mj_kinematics(self.model, d)
+        return self.eef_base(d)
+
+    # ---- IK (week11 _solve_ik, generalised to the current wrist joints) -------------------
+    def _solve_ik(self, qpos: np.ndarray, target_base: np.ndarray) -> tuple[np.ndarray, float]:
+        d = self._ik_data
+        d.qpos[:] = qpos
+        d.qvel[:] = 0.0
+        mujoco.mj_kinematics(self.model, d)
+        p, r = self._base_pose(d, self.sid_base)
+        target_world = p + r @ target_base
+        jac = np.zeros((3, self.model.nv), dtype=np.float64)
+        ik_adr = self.qadr[:IK_JOINTS]
+        ik_dof = self.dadr[:IK_JOINTS]
+        joint_target = d.qpos[ik_adr].copy()
+        err_norm = float("inf")
+        for _ in range(IK_ITERATIONS):
+            mujoco.mj_kinematics(self.model, d)
+            mujoco.mj_comPos(self.model, d)
+            err = target_world - d.site_xpos[self.sid_eef]
+            err_norm = float(np.linalg.norm(err))
+            if err_norm < IK_CONVERGED_M:
+                break
+            jac[:] = 0.0
+            mujoco.mj_jacSite(self.model, d, jac, None, self.sid_eef)
+            red = jac[:, ik_dof]
+            delta = red.T @ np.linalg.solve(red @ red.T + IK_DAMPING**2 * np.eye(3), err)
+            delta = np.clip(delta, -IK_ITER_STEP_CLIP_RAD, IK_ITER_STEP_CLIP_RAD)
+            joint_target = np.clip(joint_target + delta, self.ranges[:IK_JOINTS, 0], self.ranges[:IK_JOINTS, 1])
+            d.qpos[ik_adr] = joint_target
+        return joint_target.copy(), err_norm
+
+    # ---- collision query -------------------------------------------------------------------
+    def touches_environment(self, qpos: np.ndarray, q_target: np.ndarray) -> bool:
+        """True if the robot at joint pose ``q_target`` (cube where it is now) touches any
+        non-robot, non-cube geom (floor, monitor, frame, baskets)."""
+        d = self._col_data
+        d.qpos[:] = qpos
+        d.qpos[self.qadr] = q_target
+        d.qvel[:] = 0.0
+        # Geometry and contacts only; the query never needs dynamics.
+        mujoco.mj_kinematics(self.model, d)
+        mujoco.mj_collision(self.model, d)
+        for i in range(d.ncon):
+            c = d.contact[i]
+            g1, g2 = int(c.geom1), int(c.geom2)
+            if (self.is_robot_geom[g1] and self.is_obstacle_geom[g2]) or (
+                self.is_robot_geom[g2] and self.is_obstacle_geom[g1]
+            ):
+                return True
+        return False
+
+    def path_touches_environment(self, qpos: np.ndarray, q_command: np.ndarray, q_target: np.ndarray) -> bool:
+        """Query the target and every week6 driver command of the next control step.
+
+        The driver rate-limits each joint separately, so the commanded path leaves the straight
+        IK path and can dip below a contact-free target.
+        """
+        if self.touches_environment(qpos, q_target):
+            return True
+        command = np.asarray(q_command, dtype=np.float64)
+        for _ in range(self.driver_ticks):
+            command = driver_rate_limit(command, q_target, 1.0 / DRIVER_CONTROL_HZ)
+            if self.touches_environment(qpos, command):
+                return True
+        return False
+
+    # ---- main mapping ----------------------------------------------------------------------
+    def compute_target(
+        self,
+        qpos: np.ndarray,
+        action: np.ndarray,
+        q_meas: np.ndarray,
+        eef_meas_base: np.ndarray,
+        q_prev_target: Optional[np.ndarray] = None,
+    ) -> ActionResult:
+        """``qpos``: full simulator state used for IK / collision geometry (the real controller
+        passes a model state built from measured joints). ``q_meas`` / ``eef_meas_base``: measured
+        joints and measured ``gripperframe`` position the action is applied to (week11: relative
+        to the current EEF, never to an accumulated command). The collision query replays the
+        rate-limited driver ticks of the coming control step from ``q_meas``, which the simulator
+        and the real controller share."""
+        a = np.clip(np.asarray(action, dtype=np.float64).reshape(ACTION_DIM), -1.0, 1.0)
+        q_meas = np.asarray(q_meas, dtype=np.float64).reshape(6)
+        q_prev = q_meas.copy() if q_prev_target is None else np.asarray(q_prev_target, dtype=np.float64)
+
+        # Wrist and gripper: direct joint change (week11 max_joint_delta_rad), MJCF joint range.
+        q_new = q_meas.copy()
+        q_new[3:] = np.clip(q_meas[3:] + a[3:] * MAX_JOINT_DELTA_RAD, self.ranges[3:, 0], self.ranges[3:, 1])
+
+        # Position: week11 target relative to the measured EEF, workspace clip, retry scales.
+        eef = np.asarray(eef_meas_base, dtype=np.float64).reshape(3)
+        target = np.clip(eef + a[:3] * ACTION_SCALE_XYZ_M, EEF_LOW, EEF_HIGH)
+        requested = target - eef
+        ik_q = np.array(qpos, dtype=np.float64)
+        ik_q[self.qadr] = q_new
+        accepted = q_meas[:IK_JOINTS].copy()
+        best_err = float("inf")
+        ik_rejected = True
+        for scale in IK_RETRY_SCALES:
+            jt, err = self._solve_ik(ik_q, eef + scale * requested)
+            best_err = min(best_err, err)
+            if err > IK_MAX_ACCEPTED_ERROR_M:
+                continue
+            accepted = np.clip(jt, q_meas[:IK_JOINTS] - MAX_JOINT_DELTA_RAD, q_meas[:IK_JOINTS] + MAX_JOINT_DELTA_RAD)
+            best_err = err
+            ik_rejected = False
+            break
+        q_new[:IK_JOINTS] = accepted
+
+        if self.path_touches_environment(qpos, q_meas, q_new):
+            # Keep the previous target when the driver can follow it without contact; otherwise
+            # hold the measured pose.
+            fallback = q_meas if self.path_touches_environment(qpos, q_meas, q_prev) else q_prev
+            return ActionResult(q_target=fallback.copy(), ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=True)
+        return ActionResult(q_target=q_new, ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=False)
+
+
+def driver_rate_limit(ctrl: np.ndarray, q_target: np.ndarray, dt: float) -> np.ndarray:
+    """week6 arm_driver: per control tick the command moves at most ``max_vel * dt`` toward the target."""
+    step = DRIVER_MAX_VEL_RAD_S * float(dt)
+    return np.asarray(ctrl, dtype=np.float64) + np.clip(np.asarray(q_target) - np.asarray(ctrl), -step, step)

@@ -14,7 +14,8 @@ from typing import Any, Optional
 
 import numpy as np
 
-from pure_rl.kinematics import JOINT_NAMES
+from pure_rl.action import DRIVER_CONTROL_HZ, JOINT_NAMES
+from pure_rl.latency import JOINT_STATE_PERIOD_S
 
 DRIVER_PROFILES: dict[str, dict[str, Any]] = {
     "arm_io": {
@@ -32,8 +33,8 @@ DRIVER_PROFILES: dict[str, dict[str, Any]] = {
         "joint_target_topic": "/joint_targets",
         "torque_mode": "topic_bool",
         "torque_endpoint": "/safety/torque_enable",
-        "publish_hz": 50.0,
-        "control_hz": 50.0,
+        "publish_hz": 1 / JOINT_STATE_PERIOD_S,  # Week 6 joint state rate
+        "control_hz": DRIVER_CONTROL_HZ,  # Week 6 hardware control rate
         "command_timeout_ms": 300.0,
         "max_vel_rad_s": [1.0, 1.0, 1.0, 1.5, 2.0, 2.0],
     },
@@ -128,7 +129,7 @@ class ROS2RobotBackend:
             self._torque_pub = node.create_publisher(Bool, self.profile["torque_endpoint"], 10)
             self._torque_client = None
 
-        # Top camera & optional Week 7 YOLO topics
+        # Top camera and Week 7 YOLO detection topics
         node.create_subscription(Image, top_cam_topic, self._on_top_cam, qos_profile_sensor_data)
         prefix = f"/vision/{cube_class}"
         node.create_subscription(Bool, f"{prefix}/detected", self._on_yolo_detected, 10)
