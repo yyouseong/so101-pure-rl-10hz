@@ -22,7 +22,7 @@ PRIVILEGED_OBS_SIZE = ACTOR_OBS_SIZE + PRIVILEGED_EXTRA_DIM
 OBSERVATION_VERSION = "v3"
 ACTOR_ENV_VERSION = f"pure_rl_6dof_20hz_{OBSERVATION_VERSION}"
 # The teacher's grip vector changed with the moving_fingertip reference.
-TEACHER_ENV_VERSION = "pure_rl_6dof_20hz_teacher_v6"
+TEACHER_ENV_VERSION = "pure_rl_6dof_20hz_teacher_v8"
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
 _CUBE_XY_HIGH = np.array([CUBE_X[1], CUBE_Y[1]])

@@ -68,8 +68,10 @@ def test_transient_obstacle_contact_terminates_the_physics_step(monkeypatch) -> 
         assert not info["is_success"] and not info["collision_rejected"]
 
 
-def test_floor_contact_is_recorded_but_does_not_end_training_episode(monkeypatch) -> None:
+def test_floor_contact_ends_the_episode_without_the_failure_penalty(monkeypatch) -> None:
     _, reward, terminated, truncated, info = _step_with_contact(monkeypatch, "robot_floor")
-    assert not terminated and not truncated
-    assert not info["episode_collision"] and info["failure_reason"] == ""
+    assert terminated and not truncated
+    assert info["failure_reason"] == "floor_contact" and not info["is_success"]
     assert info["any_robot_floor"] and info["episode_robot_floor"]
+    # Ends the episode without the week11 failure penalty (v13).
+    assert info["reward_terms"]["failure"] == 0.0

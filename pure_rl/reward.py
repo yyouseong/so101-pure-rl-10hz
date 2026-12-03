@@ -9,7 +9,7 @@ from .kinematics import CUBE_HALF, TARGET_HALF, TARGET_XY
 from .timing import HOLD_STEPS_REQUIRED
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v10"
+REWARD_VERSION = "v13"
 DISTANCE_WEIGHT = 10.0  # week11 config.yaml reward.distance_weight
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
@@ -36,6 +36,21 @@ def _unit(value: float) -> float:
 
 def _remaining(distance: float, reference: float) -> float:
     return _unit(1.0 - distance / max(reference, np.finfo(float).eps))
+
+
+def jaw_segment_distance(gripperframe: np.ndarray, fingertip: np.ndarray, cube: np.ndarray) -> float:
+    """Distance from the cube centre to the segment joining the two jaw sites.
+
+    0 only when the cube centre lies between the fixed-jaw site (gripperframe) and the moving-jaw
+    site (moving_fingertip). Beyond either end it is the distance to that end. It grows linearly
+    with the offset whatever the gripper opening: the v11 excess |gf-c| + |tip-c| - |gf-tip| grew
+    only as offset^2 / (half the jaw gap), so the v11 teacher opened the gripper fully to score.
+    """
+    gf, tip, c = (np.asarray(v, dtype=float) for v in (gripperframe, fingertip, cube))
+    seg = tip - gf
+    length_sq = float(seg @ seg)
+    t = 0.0 if length_sq <= 0.0 else float(np.clip((c - gf) @ seg / length_sq, 0.0, 1.0))
+    return float(np.linalg.norm(gf + t * seg - c))
 
 
 def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float:
@@ -84,7 +99,7 @@ class PickPlacePotential:
         *,
         both_jaws: bool,
         cube: np.ndarray,
-        jaw_mid: np.ndarray,
+        jaw_segment_distance: float,
         closing_axis: np.ndarray,
         cube_rot: np.ndarray,
         cube_in_gripperframe: np.ndarray,
@@ -107,12 +122,11 @@ class PickPlacePotential:
                 # The grasp keeps its alignment term: a grasp across a cube diagonal or the top face
                 # scores lower than one across a face pair, so regrasping it is not a pure loss.
                 return Potential(1, {"squeeze": _unit(squeeze), "align": align})
-            # Approach: midpoint of the two jaw sites (gripperframe on the fixed jaw face,
-            # moving_fingertip on the moving jaw) to the cube centre.
-            # Not clipped at 0: beyond the start distance the term goes negative, so every position
+            # Approach: jaw_segment_distance (cube centre between the gripperframe and
+            # moving_fingertip sites) relative to its value at reset (d0).
+            # Not clipped at 0: beyond the start value the term goes negative, so every position
             # still points toward the cube (stage 0 stays below stage 1, whose floor is 1).
-            distance = float(np.linalg.norm(cube - jaw_mid))
-            approach = min(1.0, 1.0 - distance / max(self.d0, np.finfo(float).eps))
+            approach = min(1.0, 1.0 - jaw_segment_distance / max(self.d0, np.finfo(float).eps))
             # Alignment counts once the jaws touch (stage 1): rolling the wrist far from the cube
             # earned up to the full term at once and the v9 teacher chased it instead of the cube.
             return Potential(0, {"approach": approach})

@@ -20,7 +20,7 @@ from .latency import DRConfig
 from .model_cache import load_model
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
 from .reward import (
-    DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward,
+    DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward, jaw_segment_distance,
 )
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
@@ -141,6 +141,10 @@ class PureRLPickPlace20HzEnv(gym.Env):
         """Midpoint of the two jaw sites: gripperframe (fixed jaw face) and moving_fingertip."""
         return 0.5 * (self.data.site_xpos[self.action_interface.sid_eef] + self.data.site_xpos[self._fingertip_site])
 
+    def _jaw_segment_distance(self, cube: np.ndarray) -> float:
+        """reward.jaw_segment_distance for the current jaw sites: 0 when the cube centre is between the jaws."""
+        return jaw_segment_distance(self._gripperframe(), self._moving_fingertip(), cube)
+
     def _closing_axis(self) -> np.ndarray:
         """gripperframe z: the direction the moving jaw opens along (measured on the MJCF model)."""
         return self.data.site_xmat[self.action_interface.sid_eef].reshape(3, 3)[:, 2].copy()
@@ -233,7 +237,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._history = [snap, snap.copy()]
         cube = self._cube_pos()
         self._potential = PickPlacePotential(
-            float(np.linalg.norm(cube - self._jaw_mid())),
+            self._jaw_segment_distance(cube),
             self._step_contacts.board_top,
             self.action_interface.ranges[-1, 1],
             self.action_interface.ranges[-1, 0],
@@ -425,7 +429,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             j,
             both_jaws=facts.both_jaws,
             cube=cube,
-            jaw_mid=self._jaw_mid(),
+            jaw_segment_distance=self._jaw_segment_distance(cube),
             closing_axis=self._closing_axis(),
             cube_rot=self.data.xmat[self.mon.cube_bid].reshape(3, 3),
             cube_in_gripperframe=self._cube_in_gripperframe(cube),
@@ -436,7 +440,10 @@ class PureRLPickPlace20HzEnv(gym.Env):
         prev_phi = self._phi
         self._phi = potential.value
         reward, terms = compute_step_reward(
-            prev_phi, self._phi, success=j.success, failed=bool(j.failure_reason),
+            prev_phi, self._phi, success=j.success,
+            # Floor contact ends the episode (no further reward) but without the week11 -100: v12 with
+            # -100 against about +5 of approach progress kept the teacher ~100 mm from the cube.
+            failed=bool(j.failure_reason) and j.failure_reason != "floor_contact",
             floor_touched=self._robot_floor, release_displacement=release_displacement,
         )
         # Built after the potential update so the privileged references match this step's Phi.

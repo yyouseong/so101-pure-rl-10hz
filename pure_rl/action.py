@@ -181,36 +181,46 @@ class ActionInterface:
         q_meas = np.asarray(q_meas, dtype=np.float64).reshape(6)
         q_prev = q_meas.copy() if q_prev_target is None else np.asarray(q_prev_target, dtype=np.float64)
 
-        # Wrist and gripper: direct joint change (week11 max_joint_delta_rad), MJCF joint range.
-        q_new = q_meas.copy()
-        q_new[3:] = np.clip(q_meas[3:] + a[3:] * MAX_JOINT_DELTA_RAD, self.ranges[3:, 0], self.ranges[3:, 1])
-
-        # Position: week11 target relative to the measured EEF, workspace clip, retry scales.
+        # Position: week11 target relative to the measured EEF, workspace clip.
         eef = np.asarray(eef_meas_base, dtype=np.float64).reshape(3)
         target = np.clip(eef + a[:3] * ACTION_SCALE_XYZ_M, EEF_LOW, EEF_HIGH)
         requested = target - eef
         ik_q = np.array(qpos, dtype=np.float64)
-        ik_q[self.qadr] = q_new
-        accepted = q_meas[:IK_JOINTS].copy()
         best_err = float("inf")
         ik_rejected = True
+        # week11 retry scales, applied to the whole requested move (xyz and the wrist/gripper joint
+        # change): the largest scale whose IK error is accepted and whose driver path stays clear of
+        # the environment is taken. Before v11 a move that touched anything was dropped whole, so a
+        # policy pushing into the floor froze in place: every action gave the same next state.
         for scale in IK_RETRY_SCALES:
+            q_new = self._wrist_gripper(q_meas, scale * a[3:])
+            ik_q[self.qadr] = q_new
             jt, err = self._solve_ik(ik_q, eef + scale * requested)
             best_err = min(best_err, err)
             if err > IK_MAX_ACCEPTED_ERROR_M:
                 continue
-            accepted = np.clip(jt, q_meas[:IK_JOINTS] - MAX_JOINT_DELTA_RAD, q_meas[:IK_JOINTS] + MAX_JOINT_DELTA_RAD)
-            best_err = err
             ik_rejected = False
-            break
-        q_new[:IK_JOINTS] = accepted
+            q_new[:IK_JOINTS] = np.clip(jt, q_meas[:IK_JOINTS] - MAX_JOINT_DELTA_RAD, q_meas[:IK_JOINTS] + MAX_JOINT_DELTA_RAD)
+            if not self.path_touches_environment(qpos, q_meas, q_new):
+                return ActionResult(q_target=q_new, ik_error_m=err, ik_rejected=False, collision_rejected=False)
+        # No accepted position move is clear: hold the measured position joints (the week11 result
+        # when IK fails) and apply the wrist/gripper change at the largest clear scale.
+        for scale in IK_RETRY_SCALES:
+            q_new = self._wrist_gripper(q_meas, scale * a[3:])
+            q_new[:IK_JOINTS] = q_meas[:IK_JOINTS]
+            if not self.path_touches_environment(qpos, q_meas, q_new):
+                # A clear move with every position move refused by IK is the week11 IK rejection.
+                return ActionResult(q_target=q_new, ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=not ik_rejected)
+        # Keep the previous target when the driver can follow it without contact; otherwise hold
+        # the measured pose.
+        fallback = q_meas if self.path_touches_environment(qpos, q_meas, q_prev) else q_prev
+        return ActionResult(q_target=fallback.copy(), ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=True)
 
-        if self.path_touches_environment(qpos, q_meas, q_new):
-            # Keep the previous target when the driver can follow it without contact; otherwise
-            # hold the measured pose.
-            fallback = q_meas if self.path_touches_environment(qpos, q_meas, q_prev) else q_prev
-            return ActionResult(q_target=fallback.copy(), ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=True)
-        return ActionResult(q_target=q_new, ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=False)
+    def _wrist_gripper(self, q_meas: np.ndarray, a_joint: np.ndarray) -> np.ndarray:
+        """Wrist and gripper: direct joint change (week11 max_joint_delta_rad), MJCF joint range."""
+        q_new = q_meas.copy()
+        q_new[3:] = np.clip(q_meas[3:] + a_joint * MAX_JOINT_DELTA_RAD, self.ranges[3:, 0], self.ranges[3:, 1])
+        return q_new
 
 
 def driver_rate_limit(ctrl: np.ndarray, q_target: np.ndarray, dt: float) -> np.ndarray:
