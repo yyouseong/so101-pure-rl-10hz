@@ -6,7 +6,10 @@ import mujoco
 import numpy as np
 
 from .kinematics import CUBE_X, CUBE_Y, SceneMonitor
-from .timing import EPISODE_TIME_LIMIT_S, HOLD_STEPS_REQUIRED, MAX_STEPS
+from .action import FRAME_SKIP
+from .timing import EPISODE_TIME_LIMIT_S, HOLD_SUBSTEPS_REQUIRED, MAX_STEPS
+
+JUDGE_VERSION = "pdf-hold-substeps"
 
 
 def target_contains_bottom(margin_mm: float) -> bool:
@@ -29,20 +32,21 @@ class StepFacts:
     fixed_jaw: bool = False
     moving_jaw: bool = False
     both_jaws: bool = False
+    both_jaw_substeps: int = 0  # Physics substeps of the step with both jaws on the cube (B8 metric)
     cube_floor: bool | None = None
     robot_cube: bool | None = None
     robot_obstacle: bool | None = None
     robot_floor: bool = False
-    # Horizontal sliding of robot geoms while they touch the floor, summed over substeps (m),
-    # and the deepest robot-floor penetration of the step (m).
-    floor_drag_m: float = 0.0
-    floor_press_m: float = 0.0
     robot_monitor: bool = False
     other_obstacle: bool = False
     floor_outside: bool = False
     out_of_workspace: bool = False
     margin_mm: float = float("-inf")
     all_visible: bool = False
+    # Consecutive supported, in-target and released samples at each end of the step.
+    # Unobserved intervals contribute no hold time.
+    hold_prefix_substeps: int = 0
+    hold_suffix_substeps: int = 0
 
 
 class PickPlaceJudge:
@@ -57,8 +61,8 @@ class PickPlaceJudge:
         self.resting_inside = False
         self.released = False
         self.retreated = False
-        self.hold_steps = 0
-        self.max_hold_steps = 0
+        self.hold_substeps = 0
+        self.max_hold_substeps = 0
         self.success = False
         self.collision = False
         self.floor_contact = False
@@ -67,6 +71,8 @@ class PickPlaceJudge:
 
     def advance(self, facts: StepFacts) -> None:
         self.n_steps += 1
+        carry_in = self.hold_substeps
+        lifted_at_start = self.lifted
         # Failure = robot touching an obstacle (monitor, frame, baskets) or the floor (board): the
         # evaluation counts floor contact as a collision. v12 ends training episodes on floor contact
         # too: the v11 teacher rested a jaw on the floor for ~280 of 600 steps at no training cost.
@@ -97,10 +103,29 @@ class PickPlaceJudge:
         self.resting_inside = facts.cube_floor is True and target_contains_bottom(facts.margin_mm)
         self.released = facts.robot_cube is False
         self.retreated = facts.all_visible
-        holding = self.lifted and self.resting_inside and self.released and self.retreated
-        self.hold_steps = self.hold_steps + 1 if holding else 0
-        self.max_hold_steps = max(self.max_hold_steps, self.hold_steps)
-        self.success = not self.failure_reason and self.hold_steps >= HOLD_STEPS_REQUIRED and self.n_steps <= MAX_STEPS
+        # The prefix can complete a hold even if it breaks later in this control step.
+        prefix_hold = carry_in + facts.hold_prefix_substeps if lifted_at_start else 0
+        if not self.lifted or not self.resting_inside:
+            self.hold_substeps = 0
+        elif facts.hold_suffix_substeps == FRAME_SKIP:
+            self.hold_substeps = carry_in + FRAME_SKIP
+        else:
+            self.hold_substeps = facts.hold_suffix_substeps
+        step_max = max(prefix_hold, self.hold_substeps)
+        self.max_hold_substeps = max(self.max_hold_substeps, step_max)
+        self.success = not self.failure_reason and step_max >= HOLD_SUBSTEPS_REQUIRED and self.n_steps <= MAX_STEPS
+
+    @property
+    def hold_fraction(self) -> float:
+        return min(1.0, self.hold_substeps / HOLD_SUBSTEPS_REQUIRED)
+
+    @property
+    def hold_steps(self) -> int:
+        return self.hold_substeps // FRAME_SKIP
+
+    @property
+    def max_hold_steps(self) -> int:
+        return self.max_hold_substeps // FRAME_SKIP
 
     @property
     def terminated(self) -> bool:
@@ -118,16 +143,15 @@ class SimStepContacts:
         self.scene = scene
         # Top of the MJCF floor box (the workspace board).
         self.board_top = scene.model.geom_pos[scene.floor_gid, 2] + scene.model.geom_size[scene.floor_gid, 2]
-        self._prev_geom_xy: np.ndarray | None = None
         self.clear()
 
     def restart(self) -> None:
-        """New episode: forget substep geometry and step facts."""
-        self._prev_geom_xy = None
+        """New episode: forget the step facts."""
         self.clear()
 
     def clear(self) -> None:
         self.facts = StepFacts(cube_floor=False, robot_cube=False, robot_obstacle=False)
+        self._substeps = 0
 
     def _outside(self, data: mujoco.MjData) -> bool:
         cube = data.xpos[self.scene.cube_bid]
@@ -139,23 +163,25 @@ class SimStepContacts:
         f.fixed_jaw |= c["fixed"]
         f.moving_jaw |= c["moving"]
         f.both_jaws |= c["fixed"] and c["moving"]
+        f.both_jaw_substeps += int(c["fixed"] and c["moving"])
         f.cube_floor |= c["cube_floor"]
         f.robot_cube |= c["robot_cube"]
         f.robot_obstacle |= c["robot_obstacle"]
         f.robot_floor |= c["robot_floor"]
         f.robot_monitor |= c["monitor_hit"]
         f.other_obstacle |= c["other_obstacle"]
+        inside = False
         if c["cube_floor"] and not f.floor_outside:
-            f.floor_outside |= not target_contains_bottom(self.scene.target_margin_mm(data))
+            inside = target_contains_bottom(self.scene.target_margin_mm(data))
+            f.floor_outside = not inside
+        if inside and not c["robot_cube"]:
+            if f.hold_prefix_substeps == self._substeps:
+                f.hold_prefix_substeps += 1
+            f.hold_suffix_substeps += 1
+        else:
+            f.hold_suffix_substeps = 0
+        self._substeps += 1
         f.out_of_workspace |= self._outside(data)
-        geoms, penetration = self.scene.robot_floor_contacts(data)
-        geom_xy = data.geom_xpos[:, :2].copy()
-        if geoms.size:
-            f.floor_press_m = max(f.floor_press_m, penetration)
-            if self._prev_geom_xy is not None:
-                slide = np.linalg.norm(geom_xy[geoms] - self._prev_geom_xy[geoms], axis=1)
-                f.floor_drag_m += float(np.max(slide))
-        self._prev_geom_xy = geom_xy
 
     def finish(self, data: mujoco.MjData, all_visible: bool) -> StepFacts:
         f = self.facts

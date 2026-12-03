@@ -2,7 +2,7 @@ image_size:
 - 640
 - 480
 surface_z_m: -0.0048495945
-default_cube_height_offset_m: 0.015
+default_cube_height_offset_m: 0.025  # PDF cube top above the board
 camera_pos_world:
 - 0.29084
 - 0.03815

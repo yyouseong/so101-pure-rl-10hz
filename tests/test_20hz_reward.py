@@ -4,14 +4,15 @@ import mujoco
 import numpy as np
 import pytest
 
-from pure_rl.action import ACTION_SCALE_XYZ_M, DRIVER_MAX_VEL_RAD_S, MAX_JOINT_DELTA_RAD, READY_QPOS
+from pure_rl.action import ACTION_SCALE_XYZ_M, DRIVER_MAX_VEL_RAD_S, FRAME_SKIP, MAX_JOINT_DELTA_RAD, READY_QPOS
 from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv
 from pure_rl.judge import PickPlaceJudge, StepFacts
 from pure_rl.kinematics import CUBE_HALF, SURFACE_Z, TARGET_XY
 from pure_rl.real_controller import PureRLLoopbackBackend, PureRLRealController
 from pure_rl.reward import (
-    DISTANCE_WEIGHT, FAILURE_PENALTY, INNER_WIDTH, SUCCESS_BONUS,
-    GraspOutcomePenalties, PickPlacePotential, Potential, compute_step_reward, jaw_segment_distance,
+    FAILURE_PENALTY, N_STAGES, SUCCESS_BONUS,
+    PickPlacePotential, Potential, ReleaseDisplacementMonitor, closeness, compute_step_reward,
+    cube_between_jaws, jaw_wedge, pair_distance, side_face_distances,
 )
 from pure_rl.timing import DT, HOLD_STEPS_REQUIRED
 
@@ -55,12 +56,11 @@ def _scripted_episode(outcome: str, actions: list[np.ndarray] | None = None):
                 if has_rested_inside:
                     travel = np.linalg.norm((env._cube_pos() - cube_before)[:2])
                     release_displacement_m += travel
-                    assert terms["release_displacement"] == pytest.approx(-DISTANCE_WEIGHT * travel / CUBE_HALF)
                     assert info["release_displacement_m"] == pytest.approx(release_displacement_m)
                 else:
-                    assert terms["release_displacement"] == 0.0
                     assert info["release_displacement_m"] is None
-                assert "slip" not in terms
+                assert set(terms) == {"stage_level", "success", "failure"}
+                assert reward >= 0.0  # no step reward below zero (reward v14)
                 results.append((reward, info))
                 done = terminated or truncated
                 assert not info["episode_collision"]
@@ -116,7 +116,7 @@ def _scripted_episode(outcome: str, actions: list[np.ndarray] | None = None):
         move(waypoint(hover, pinch), 12, settle=True)
         release_start = len(results)
         move(waypoint(hover, release_open), 28, settle=True)
-        assert any(info["reward_terms"]["release_displacement"] < 0.0 for _, info in results[release_start:])
+        assert any(info["release_displacement_m"] for _, info in results[release_start:])
         move(waypoint(hover + [0, -.018, 0], release_open), 15, settle=True)
         move(waypoint(destination + [0, -.018, lift], release_open), 15, settle=True)
         move(waypoint(destination + [-.08, -.018, lift], release_open), 60)
@@ -132,49 +132,52 @@ def successful_trajectory():
     return _scripted_episode("success", actions), actions
 
 
-def test_scripted_trajectory_potential_and_return(successful_trajectory) -> None:
+def test_scripted_trajectory_levels_and_return(successful_trajectory) -> None:
     success, _ = successful_trajectory
     assert success[-1][1]["reward_terms"]["success"] == SUCCESS_BONUS
     assert success[-1][1]["hold_steps"] == HOLD_STEPS_REQUIRED
     assert success[-1][1]["is_success"]
     stages = [info["stage_idx"] for _, info in success]
-    assert stages[0] == 0 and {1, 2, 4}.issubset(stages)
+    assert stages[0] == 0 and {1, 2, 3}.issubset(stages)
     for (_, prev), (reward, info) in zip(success, success[1:]):
-        if info["stage_idx"] != prev["stage_idx"]:
+        if info["stage_idx"] > prev["stage_idx"]:
             assert info["phi"] > prev["phi"]
         assert reward == pytest.approx(sum(info["reward_terms"].values()))
+        assert info["reward_terms"]["stage_level"] == pytest.approx(info["phi"])
+    # Every state of a stage scores inside its own band, below every state of the next stage.
+    assert all(
+        info["stage_idx"] / N_STAGES <= info["phi"] < (info["stage_idx"] + 1) / N_STAGES for _, info in success
+    )
+    for stage in range(N_STAGES):
+        assert Potential(stage, {"term": 0.0}).value == pytest.approx(stage / N_STAGES)
+        assert Potential(stage, {"term": 1.0}).value == pytest.approx((stage + 1) / N_STAGES)
+    # B8/v18: the open two-jaw approach climbs while the open jaws come down around the cube and
+    # peaks on the last step before the cube centre is between the jaws.
+    approach = [info["potential_terms"]["open_approach"] for _, info in success if info["stage_idx"] == 0]
+    first_close = next(i for i, (_, info) in enumerate(success) if info["stage_idx"] == 1)
+    assert len(approach) == first_close and approach[-1] == max(approach) > approach[0]
+    # Simultaneous-contact substeps: 0 without a both-jaw step, at most the 25 physics substeps.
+    for _, info in success:
+        assert (info["both_jaw_substeps"] > 0) == info["both_jaws"]
+        assert 0 <= info["both_jaw_substeps"] <= env_frame_skip()
+        frac = info["both_jaw_substep_frac"]
+        assert frac is None or 0.0 < frac <= 1.0
+    for _, info in success:
+        if info["stage_idx"] == 1:
+            closing, align = info["potential_terms"]["closing"], info["potential_terms"]["align"]
+            assert 0.0 <= closing < 1.0 and 0.0 <= align <= 1.0
+            assert info["phi"] == pytest.approx((1.0 + (closing + align) / 2) / N_STAGES)
 
     gamma = 0.99  # week11 config.yaml training.gamma
     success_return = sum(gamma**i * r for i, (r, _) in enumerate(success))
-    # Replay the same shallow grasp and judge outcomes with a stationary cube after placement.
-    no_shove_return = sum(
-        gamma**i * compute_step_reward(
-            info["phi_prev"], info["phi"], success=info["is_success"],
-            failed=bool(info["failure_reason"]), release_displacement=0.0,
-        )[0]
-        for i, (_, info) in enumerate(success)
-    )
-    assert success_return < no_shove_return
     for scenario in ("push", "hold"):
         failure = _scripted_episode(scenario)
         assert not any(info["is_success"] for _, info in failure)
         assert sum(gamma**i * r for i, (r, _) in enumerate(failure)) < success_return
-    for stage in range(5):
-        low = Potential(stage, {"term": 0}).value
-        high = Potential(stage, {"term": 1}).value
-        assert 0 <= low == stage <= high == stage + INNER_WIDTH < stage + 1 <= 5
-    # Stage 0 may go below 0 (approach beyond the start distance); every later stage sits at or above its floor.
-    assert all(info["phi"] < 5 and (info["stage_idx"] == 0 or info["phi"] >= info["stage_idx"]) for _, info in success)
-    for _, info in success:
-        if info["stage_idx"] == 1:
-            squeeze, align = info["potential_terms"]["squeeze"], info["potential_terms"]["align"]
-            assert "align" not in next(i for _, i in success if i["stage_idx"] == 0)["potential_terms"]
-            assert 0.0 <= squeeze <= 1.0 and 0.0 <= align <= 1.0
-            assert info["phi"] == pytest.approx(1.0 + INNER_WIDTH * (squeeze + align) / 2)
 
-    reward, terms = compute_step_reward(1.0, 2.0, success=False, failed=True)
+    reward, terms = compute_step_reward(0.6, success=False, failed=True)
     assert terms["failure"] == -FAILURE_PENALTY
-    assert reward == pytest.approx(DISTANCE_WEIGHT * (2 - 1) - FAILURE_PENALTY)
+    assert reward == pytest.approx(0.6 - FAILURE_PENALTY)
 
 
 def test_latency_loopback_replays_successful_physics_trajectory(successful_trajectory) -> None:
@@ -214,19 +217,19 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
         placed = potential.place_pose
         judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
         potential.observe(
-            judge, both_jaws=True, cube=placed, jaw_segment_distance=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
+            judge, both_jaws=True, between_jaws=True, cube=placed, pair_distance=lambda: 0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
         )
 
         # Placement latches the closed grip angle; opening is measured from it.
         judge.advance(StepFacts(both_jaws=True, cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
         placing = potential.observe(
-            judge, both_jaws=True, cube=placed, jaw_segment_distance=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
+            judge, both_jaws=True, between_jaws=True, cube=placed, pair_distance=lambda: 0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
         )
         assert placing.stage == 3 and placing.terms["opening"] == 0.0
         for _ in range(HOLD_STEPS_REQUIRED):
             judge.advance(StepFacts(cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
             holding = potential.observe(
-                judge, both_jaws=False, cube=placed, jaw_segment_distance=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=(lower + upper) / 2,
+                judge, both_jaws=False, between_jaws=True, cube=placed, pair_distance=lambda: 0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=(lower + upper) / 2,
                 n_visible=N_VISIBILITY_RAYS,
             )
             assert holding.stage == 3 and holding.terms["opening"] == pytest.approx(0.5)
@@ -235,76 +238,68 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
         model.close()
 
 
-def test_grip_hold_potential_measures_net_slip_in_the_gripperframe() -> None:
-    env = PureRLPickPlace20HzEnv()
-    try:
-        env.reset(seed=100)
-        site = env.data.site("gripperframe")
-        held_relative = np.array([-CUBE_HALF, 0.0, CUBE_HALF])
-        potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
-        judge = PickPlaceJudge()
-        judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
-        assert judge.lifted
-
-        def observe(cube):
-            return potential.observe(
-                judge, both_jaws=True, cube=cube, jaw_segment_distance=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3),
-                cube_in_gripperframe=env._cube_in_gripperframe(cube), grip=0.0, n_visible=0,
-            )
-
-        held_cube = site.xpos + site.xmat.reshape(3, 3) @ held_relative
-        assert observe(held_cube).terms["grip_hold"] == pytest.approx(1.0)
-        # Move and rotate the arm while keeping the same gripper-relative cube centre.
-        pan = env.action_interface.qadr[0]
-        env.data.qpos[pan] = env.action_interface.ranges[0, 1]
-        mujoco.mj_kinematics(env.model, env.data)
-        rotated_cube = site.xpos + site.xmat.reshape(3, 3) @ held_relative
-        assert not np.allclose(held_cube, rotated_cube)
-        assert observe(rotated_cube).terms["grip_hold"] == pytest.approx(1.0)
-        # A back-and-forth jitter leaves no lasting cost; a net slip of CUBE_HALF empties the term.
-        jitter = rotated_cube + site.xmat.reshape(3, 3) @ [0.0, 0.0, 0.5 * CUBE_HALF]
-        assert observe(jitter).terms["grip_hold"] == pytest.approx(0.5)
-        assert observe(rotated_cube).terms["grip_hold"] == pytest.approx(1.0)
-        slipped_cube = rotated_cube + site.xmat.reshape(3, 3) @ [0.0, 0.0, CUBE_HALF]
-        assert observe(slipped_cube).terms["grip_hold"] == pytest.approx(0.0)
-    finally:
-        env.close()
+def _observe(potential, judge, *, both_jaws=False, between_jaws=False, cube=np.zeros(3), distance=0.0, grip=0.0):
+    return potential.observe(
+        judge, both_jaws=both_jaws, between_jaws=between_jaws, cube=cube, pair_distance=lambda: distance,
+        closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=grip, n_visible=0,
+    )
 
 
-def test_progress_is_paid_once_and_holding_it_costs_nothing() -> None:
-    _, up = compute_step_reward(2.5, 2.6, success=False, failed=False)
-    assert up["progress"] == pytest.approx(DISTANCE_WEIGHT * 0.1)
-    _, hold = compute_step_reward(2.6, 2.6, success=False, failed=False)
-    assert hold["progress"] == 0.0
-    _, terminal = compute_step_reward(2.5, 2.6, success=False, failed=True)
-    assert terminal["progress"] == pytest.approx(DISTANCE_WEIGHT * 0.1)  # no terminal zeroing
-    assert terminal["failure"] == -FAILURE_PENALTY
+def test_carry_pays_the_lift_and_3d_closeness_and_resets_on_floor_contact_outside() -> None:
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
+    goal = potential.place_pose
+    judge = PickPlaceJudge()
+    start = goal + [-0.1, 0.0, 0.0]
+    # Grasped on the floor: carry stage, but no score change until the cube leaves the floor.
+    judge.advance(StepFacts(both_jaws=True, cube_floor=True, robot_cube=True, margin_mm=-10.0))
+    on_floor = _observe(potential, judge, both_jaws=True, cube=start)
+    assert on_floor.stage == 2 and on_floor.terms == {"lifted": 0.0, "closeness": 0.0}
+    # Lifted: the lift term, and closeness 1/2 at the lift distance (the reference).
+    judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
+    lifted = _observe(potential, judge, both_jaws=True, cube=start + [0, 0, CUBE_HALF])
+    assert lifted.terms["lifted"] == 1.0 and lifted.terms["closeness"] == pytest.approx(0.5)
+    nearer = _observe(potential, judge, both_jaws=True, cube=goal + [0, 0, CUBE_HALF])
+    assert nearer.value > lifted.value > on_floor.value
+    # Touching the floor outside the target cancels the lift: back to the on-floor score.
+    judge.advance(StepFacts(both_jaws=True, cube_floor=True, robot_cube=True, floor_outside=True, margin_mm=-10.0))
+    reset = _observe(potential, judge, both_jaws=True, cube=goal + [-0.05, 0, 0])
+    assert not judge.lifted and reset.value == pytest.approx(on_floor.value)
+    # The next lift takes a new reference distance.
+    judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
+    relift = _observe(potential, judge, both_jaws=True, cube=goal + [-0.05, 0, CUBE_HALF])
+    assert relift.terms["closeness"] == pytest.approx(0.5)
+    assert potential.d_lift == pytest.approx(np.linalg.norm([-0.05, 0, CUBE_HALF]))
 
 
-def test_displacement_is_charged_after_a_lifted_placement_when_the_jaws_do_not_hold() -> None:
+def test_step_reward_is_the_level_and_never_negative() -> None:
+    for level in (0.0, 0.3, 0.99):
+        reward, _ = compute_step_reward(level, success=False, failed=False)
+        assert reward == pytest.approx(level) and reward >= 0.0
+    # Success must beat staying just below it forever: the best stream left is below 1 / (1 - gamma).
+    gamma = 0.99  # week11 config.yaml training.gamma
+    assert SUCCESS_BONUS >= 1.0 / (1.0 - gamma)
+
+
+def test_release_displacement_is_measured_after_a_lifted_placement_when_the_jaws_do_not_hold() -> None:
     judge = PickPlaceJudge()
     placed = np.r_[TARGET_XY, SURFACE_Z + CUBE_HALF]
-    just_before = placed - [CUBE_HALF, 0.0, 0.0]
-    penalties = GraspOutcomePenalties(just_before)
+    monitor = ReleaseDisplacementMonitor(placed - [CUBE_HALF, 0.0, 0.0])
 
-    # Pushed into the target without a lift: never charged.
+    # Pushed into the target without a lift: never measured.
     judge.advance(StepFacts(cube_floor=True, robot_cube=True, margin_mm=0.0))
-    assert judge.resting_inside and not judge.lifted
-    assert penalties.observe(judge, cube=placed, both_jaws=False) == 0.0
-    assert not penalties.has_placed
+    monitor.observe(judge, cube=placed, both_jaws=False)
+    assert not monitor.has_placed and monitor.release_displacement_m is None
 
-    # Lift, then place: repositioning with both jaws is free, an open-jaw shove is charged.
+    # Lift, then place: repositioning with both jaws is not counted, an open-jaw shove is.
     judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
-    lifted = placed + [0.0, 0.0, CUBE_HALF]
-    assert penalties.observe(judge, cube=lifted, both_jaws=True) == 0.0
+    monitor.observe(judge, cube=placed + [0.0, 0.0, CUBE_HALF], both_jaws=True)
     judge.advance(StepFacts(both_jaws=True, cube_floor=True, robot_cube=True, margin_mm=0.0))
-    assert judge.lifted and judge.resting_inside
-    assert penalties.observe(judge, cube=placed, both_jaws=True) == 0.0
-    assert penalties.has_placed
-    nudged = placed + [0.0, CUBE_HALF, 0.0]
-    assert penalties.observe(judge, cube=nudged, both_jaws=True) == 0.0
+    monitor.observe(judge, cube=placed, both_jaws=True)
+    assert monitor.has_placed and monitor.release_displacement_m is None
+    monitor.observe(judge, cube=placed + [0.0, CUBE_HALF, 0.0], both_jaws=True)
     judge.advance(StepFacts(cube_floor=True, robot_cube=True, margin_mm=0.0))
-    assert penalties.observe(judge, cube=placed, both_jaws=False) == pytest.approx(-DISTANCE_WEIGHT)
+    monitor.observe(judge, cube=placed, both_jaws=False)
+    assert monitor.release_displacement_m == pytest.approx(CUBE_HALF)
 
 
 def test_a_dropped_cube_loses_its_lift() -> None:
@@ -320,81 +315,62 @@ def test_a_dropped_cube_loses_its_lift() -> None:
 
 
 def test_floor_contact_withholds_the_success_bonus_only() -> None:
-    clean, clean_terms = compute_step_reward(4.4, 4.5, success=True, failed=False)
-    touched, touched_terms = compute_step_reward(4.4, 4.5, success=True, failed=False, floor_touched=True)
+    clean, clean_terms = compute_step_reward(0.9, success=True, failed=False)
+    touched, touched_terms = compute_step_reward(0.9, success=True, failed=False, floor_touched=True)
     assert clean_terms["success"] == SUCCESS_BONUS and touched_terms["success"] == 0.0
     assert clean - touched == pytest.approx(SUCCESS_BONUS)
-    assert touched_terms["progress"] == clean_terms["progress"]
+    assert touched_terms["stage_level"] == clean_terms["stage_level"]
 
 
-def test_squeeze_rewards_closing_after_both_jaw_contact() -> None:
+def test_close_stage_pays_closing_with_the_cube_between_the_jaws_only() -> None:
     judge = PickPlaceJudge()
     potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
-    cube = np.zeros(3)
-
-    def grasp(grip):
-        return potential.observe(
-            judge, both_jaws=True, cube=cube, jaw_segment_distance=0.0, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=grip, n_visible=0,
-        )
-
-    assert grasp(0.5).terms["squeeze"] == pytest.approx(0.0)  # grasp angle latched
-    half = grasp(-0.25)
-    assert half.stage == 1 and half.terms["squeeze"] == pytest.approx(0.5)
-    assert grasp(-1.0).terms["squeeze"] == pytest.approx(1.0)
-    assert grasp(0.9).terms["squeeze"] == 0.0
+    assert _observe(potential, judge, between_jaws=True, grip=1.0).terms["closing"] == pytest.approx(0.0)
+    half = _observe(potential, judge, between_jaws=True, grip=0.0)
+    assert half.stage == 1 and half.terms["closing"] == pytest.approx(0.5)
+    assert _observe(potential, judge, between_jaws=True, grip=-1.0).terms["closing"] < 1.0
+    tight = _observe(potential, judge, between_jaws=True, grip=-0.9)
+    # Closing with the cube outside the jaws is still the approach stage.
+    assert _observe(potential, judge, between_jaws=False, distance=0.05, grip=-1.0).stage == 0
+    # Both jaws on the cube: the carry stage scores above any closing state.
+    grasped = _observe(potential, judge, both_jaws=True, between_jaws=True, grip=0.0)
+    assert grasped.stage == 2 and grasped.value > tight.value
 
 
-def test_jaw_segment_distance_is_zero_only_with_the_cube_between_the_jaws() -> None:
-    gf, tip = np.array([0.0, 0.0, 0.0]), np.array([0.06, 0.0, 0.0])
-    assert jaw_segment_distance(gf, tip, np.array([0.02, 0.0, 0.0])) == pytest.approx(0.0)
-    # Beside the jaws: the perpendicular offset, the same for any opening (v11 excess shrank with it).
-    assert jaw_segment_distance(gf, tip, np.array([0.03, 0.01, 0.0])) == pytest.approx(0.01)
-    assert jaw_segment_distance(gf, 4 * tip, np.array([0.03, 0.01, 0.0])) == pytest.approx(0.01)
-    # Past the moving jaw: distance to that end.
-    assert jaw_segment_distance(gf, tip, np.array([0.09, 0.0, 0.0])) == pytest.approx(0.03)
-    assert jaw_segment_distance(gf, gf, np.array([0.0, 0.02, 0.0])) == pytest.approx(0.02)
+# Jaw wedge in the xy plane: hinge at the origin, fixed-jaw site on +x, moving-jaw site on +y.
+PIVOT, GF, TIP = np.zeros(3), np.array([0.06, 0.0, 0.0]), np.array([0.0, 0.06, 0.0])
 
 
-def test_approach_keeps_pointing_at_the_cube_beyond_the_start_distance() -> None:
+def test_jaw_wedge_distance_is_the_out_of_plane_offset_inside_and_the_edge_distance_outside() -> None:
+    assert jaw_wedge(PIVOT, GF, TIP, np.array([0.02, 0.02, 0.0])) == (pytest.approx(0.0), True, pytest.approx(0.0))
+    assert jaw_wedge(PIVOT, GF, TIP, np.array([0.02, 0.02, 0.01]))[0] == pytest.approx(0.01)
+    # Beyond the tips (outside the hypotenuse): the distance to that edge.
+    distance, inside, _ = jaw_wedge(PIVOT, GF, TIP, np.array([0.04, 0.04, 0.0]))
+    assert not inside and distance == pytest.approx(np.hypot(0.01, 0.01))
+    # Closed jaws (degenerate wedge): nothing is inside.
+    assert not jaw_wedge(PIVOT, GF, GF, np.array([0.03, 0.0, 0.0]))[1]
+
+
+def test_cube_between_jaws_needs_the_wedge_to_cut_the_cube() -> None:
+    assert cube_between_jaws(PIVOT, GF, TIP, np.array([0.02, 0.02, 0.0]))
+    assert cube_between_jaws(PIVOT, GF, TIP, np.array([0.02, 0.02, CUBE_HALF * 0.99]))
+    assert not cube_between_jaws(PIVOT, GF, TIP, np.array([0.02, 0.02, CUBE_HALF * 1.01]))
+    assert not cube_between_jaws(PIVOT, GF, TIP, np.array([0.04, 0.04, 0.0]))  # beyond the tips
+    assert not cube_between_jaws(PIVOT, GF, TIP, np.array([-0.001, 0.02, 0.0]))  # behind the fixed jaw
+
+
+def test_approach_keeps_pointing_at_the_cube_and_stays_positive() -> None:
     judge = PickPlaceJudge()
     potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
-    cube = np.zeros(3)
 
     def at(distance):
-        return potential.observe(
-            judge, both_jaws=False, cube=cube, jaw_segment_distance=distance,
-            closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=0.0, n_visible=0,
-        )
+        return _observe(potential, judge, distance=distance)
 
-    assert at(0.0).terms["approach"] == pytest.approx(1.0)
-    assert at(0.1).terms["approach"] == pytest.approx(0.0)
-    assert at(0.2).terms["approach"] == pytest.approx(-1.0)
-    assert at(0.3).value < at(0.2).value < at(0.1).value < 1.0
-
-
-def test_dragging_a_jaw_along_the_floor_is_measured() -> None:
-    env = PureRLPickPlace20HzEnv()
-    try:
-        env.reset(seed=100)
-        contacts = env._step_contacts
-        floor = env.mon.floor_gid
-        jaw = int(np.flatnonzero(env.mon.is_robot & (env.model.geom_contype != 0))[-1])
-        moves = iter([np.zeros(2), np.array([CUBE_HALF, 0.0])])
-
-        def fake_contacts(data):
-            return np.array([jaw]), 0.001
-
-        env.mon.robot_floor_contacts = fake_contacts
-        contacts.restart()
-        for shift in moves:
-            env.data.geom_xpos[jaw, :2] += shift
-            contacts.observe_substep(env.data)
-        facts = contacts.finish(env.data, True)
-        assert facts.floor_drag_m == pytest.approx(CUBE_HALF)
-        assert facts.floor_press_m == pytest.approx(0.001)
-        assert floor != jaw
-    finally:
-        env.close()
+    # grip 0 is half open in this (-1, 1) range: open_approach = closeness * 0.5 (v18).
+    assert at(0.0).terms["open_approach"] == pytest.approx(0.5)
+    assert at(0.1).terms["open_approach"] == pytest.approx(0.25)
+    assert at(0.2).terms["open_approach"] == pytest.approx(closeness(0.2, 0.1) * 0.5) == pytest.approx(1 / 6)
+    assert 0.0 < at(0.3).value < at(0.2).value < at(0.1).value < at(0.0).value <= 1.0 / N_STAGES
 
 
 def test_visited_state_resets_replay_the_policys_own_stage_entries(successful_trajectory) -> None:
@@ -410,14 +386,20 @@ def test_visited_state_resets_replay_the_policys_own_stage_entries(successful_tr
             original.append((obs, reward, info["stage_idx"]))
             if terminated or truncated:
                 break
-        assert {1, 2, 4}.issubset(env.stage_archive)
+        assert {1, 2, 3}.issubset(env.stage_archive)
         assert all(len(states) == 1 for states in env.stage_archive.values())  # first entry only
 
-        first_lift = next(i for i, (_, _, stage) in enumerate(original) if stage == 2)
-        obs, info = env._restore(2, env.stage_archive[2][0])
+        saved_state = env.stage_archive[2][0]
+        saved_step = saved_state[1]["judge"].n_steps - 1
+        e_pair0 = env._potential.d0
+        env.reset(seed=SCRIPTED_SEED + 1, options={"reset_stage": "ready"})
+        assert env._potential.d0 != e_pair0
+        obs, info = env._restore(2, saved_state)
+        # The restored episode keeps the approach scale measured at its own ready pose (B8).
+        assert env._potential.d0 == e_pair0
         assert info["reset_stage"] == "visited_stage_2" and info["stage_idx"] == 2
-        np.testing.assert_array_equal(obs, original[first_lift][0])
-        for (obs_ref, reward_ref, _), action in zip(original[first_lift + 1 :], actions[first_lift + 1 :]):
+        np.testing.assert_array_equal(obs, original[saved_step][0])
+        for (obs_ref, reward_ref, _), action in zip(original[saved_step + 1 :], actions[saved_step + 1 :]):
             obs, reward, terminated, truncated, info = env.step(action)
             assert reward == pytest.approx(reward_ref)
             np.testing.assert_allclose(obs, obs_ref)
@@ -430,6 +412,30 @@ def test_visited_state_resets_replay_the_policys_own_stage_entries(successful_tr
             _, info = env.reset()
             starts.add(info["reset_stage"])
         assert "ready" in starts and any(s.startswith("visited_stage_") for s in starts)
+    finally:
+        env.close()
+
+
+def test_training_archive_waits_for_a_grasp_at_the_saved_pose(monkeypatch) -> None:
+    env = PureRLPickPlace20HzEnv(eval_mode=False, dr_config=DRConfig.clean(), visited_state_resets=True)
+    try:
+        env.reset(seed=SCRIPTED_SEED, options={"reset_stage": "ready"})
+        scene_contacts = env.mon.contacts
+        for keep_at_boundary in (False, True):
+            samples = iter(range(FRAME_SKIP + 1))
+
+            def contacts(data):
+                sample = next(samples)
+                both = sample == 0 or (keep_at_boundary and sample == FRAME_SKIP)
+                return scene_contacts(data) | dict(fixed=both, moving=both, robot_cube=both, cube_floor=True)
+
+            monkeypatch.setattr(env.mon, "contacts", contacts)
+            _, _, terminated, truncated, info = env.step(np.zeros(env.action_space.shape))
+            assert not terminated and not truncated and info["stage_idx"] == 2
+            assert info["both_jaw_substeps"] == 1
+            assert (2 in env.stage_archive) == keep_at_boundary
+        archived = env.stage_archive[2][0][1]
+        assert archived["_reached_grasp"] and archived["_max_stage"] == 2
     finally:
         env.close()
 
@@ -457,3 +463,113 @@ def test_ready_pose_is_clear_and_sees_the_cube_over_dev_seeds() -> None:
             assert env._jaw_mid()[2] > env._cube_pos()[2] + CUBE_HALF
     finally:
         env.close()
+
+
+def env_frame_skip() -> int:
+    from pure_rl.action import FRAME_SKIP
+
+    return FRAME_SKIP
+
+
+HALF = np.full(3, CUBE_HALF)
+
+
+def _jaw_pad(centre, normal_axis: int) -> np.ndarray:
+    """Synthetic jaw: a 10 x 10 mm grid of points around ``centre`` in the plane normal to an axis."""
+    grid = np.linspace(-0.005, 0.005, 5)
+    a, b = [ax for ax in range(3) if ax != normal_axis]
+    pts = np.zeros((25, 3))
+    pts[:, a], pts[:, b] = np.repeat(grid, 5), np.tile(grid, 5)
+    return pts + centre
+
+
+def test_pair_distance_is_set_by_the_farther_jaw_and_needs_opposite_faces() -> None:
+    gap = 0.002
+    beside_plus = _jaw_pad([CUBE_HALF + gap, 0, 0], 0)
+    beside_minus = _jaw_pad([-CUBE_HALF - gap, 0, 0], 0)
+    fixed, moving = side_face_distances(beside_plus, HALF), side_face_distances(beside_minus, HALF)
+    assert fixed[0, 0] == pytest.approx(gap) and moving[0, 1] == pytest.approx(gap)
+    assert pair_distance(fixed, moving) == pytest.approx(gap)
+    # One jaw close, the other 40 mm out: the far jaw decides.
+    far = side_face_distances(_jaw_pad([-CUBE_HALF - 0.04, 0, 0], 0), HALF)
+    assert pair_distance(fixed, far) == pytest.approx(0.04)
+    # Both jaws beside the SAME face is no grasp: the best pair is then the neighbouring faces,
+    # reached only past the cube's corner (sqrt(2^2 + 7.5^2) mm for this 10 mm pad).
+    assert pair_distance(fixed, fixed) == pytest.approx(np.hypot(gap, CUBE_HALF - 0.005))
+
+
+def test_pair_distance_is_the_same_for_a_cube_turned_90_degrees() -> None:
+    rng = np.random.default_rng(3)
+    fixed_pts, moving_pts = rng.normal(0, 0.03, (40, 3)), rng.normal(0, 0.03, (40, 3))
+    turn = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    base = pair_distance(side_face_distances(fixed_pts, HALF), side_face_distances(moving_pts, HALF))
+    turned = pair_distance(side_face_distances(fixed_pts @ turn.T, HALF), side_face_distances(moving_pts @ turn.T, HALF))
+    assert turned == pytest.approx(base)
+
+
+def test_jaws_pressed_on_the_top_face_do_not_score_as_a_side_grasp() -> None:
+    inset = 0.002
+    on_top_plus = _jaw_pad([CUBE_HALF - 0.005 - inset, 0, CUBE_HALF + 0.0005], 2)
+    on_top_minus = _jaw_pad([-CUBE_HALF + 0.005 + inset, 0, CUBE_HALF + 0.0005], 2)
+    # Without the top-face rule these points are ~2 mm from the side faces' top edges.
+    assert np.all(np.isinf(side_face_distances(on_top_plus, HALF)))
+    assert pair_distance(side_face_distances(on_top_plus, HALF), side_face_distances(on_top_minus, HALF)) == np.inf
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
+    assert _observe(potential, PickPlaceJudge(), distance=np.inf).terms["open_approach"] == 0.0
+    # Jaws hanging past the edges, beside the faces, still count.
+    beside = _jaw_pad([CUBE_HALF + inset, 0, CUBE_HALF], 0)
+    assert side_face_distances(beside, HALF)[0, 0] == pytest.approx(inset)
+
+
+def test_env_pair_distance_matches_every_jaw_vertex_and_cube_symmetry() -> None:
+    env = PureRLPickPlace20HzEnv(eval_mode=False)
+    try:
+        model, data, mon = env.model, env.data, env.mon
+        centre_of = lambda: (data.geom_xpos[mon.cube_gid], data.geom_xmat[mon.cube_gid].reshape(3, 3))
+
+        def brute():
+            centre, rot = centre_of()
+            out = []
+            for mask in (mon.is_fixed_jaw, mon.is_moving_jaw):
+                pts = []
+                for g in np.flatnonzero(mask):
+                    mid = model.geom_dataid[g]
+                    v = model.mesh_vert[model.mesh_vertadr[mid] : model.mesh_vertadr[mid] + model.mesh_vertnum[mid]]
+                    pts.append(data.geom_xpos[g] + v @ data.geom_xmat[g].reshape(3, 3).T)
+                out.append(side_face_distances((np.concatenate(pts) - centre) @ rot, model.geom_size[mon.cube_gid]))
+            return out
+
+        rng = np.random.default_rng(5)
+        for seed in (101, 102, 103):
+            env.reset(seed=seed)
+            assert np.isfinite(env._potential.d0) and env._potential.d0 == env._pair_distance()
+            for _ in range(15):
+                env.step(rng.uniform(-1, 1, 6))
+                for fast, slow in zip(env._jaw_faces(data), brute()):
+                    np.testing.assert_allclose(fast, slow, rtol=0, atol=1e-12)
+            # Turning the cube by 90 deg about its vertical axis leaves e_pair unchanged.
+            before = env._pair_distance()
+            q = data.qpos[mon.cube_qadr + 3 : mon.cube_qadr + 7].copy()
+            turn = np.array([np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4)])
+            mujoco.mju_mulQuat(data.qpos[mon.cube_qadr + 3 : mon.cube_qadr + 7], q, turn)
+            mujoco.mj_kinematics(model, data)
+            assert env._pair_distance() == pytest.approx(before, abs=1e-9)
+    finally:
+        env.close()
+
+
+def test_stage_zero_needs_open_jaws_around_the_cube() -> None:
+    """v18: v16 parked closed ~20 mm from the cube; v17 (mean of the terms) opened at once and hovered
+    far above it. The product scores only open jaws that are also close."""
+    judge = PickPlaceJudge()
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
+    closed_near = _observe(potential, judge, distance=0.0, grip=-1.0)
+    open_far = _observe(potential, judge, distance=0.3, grip=1.0)
+    open_near = _observe(potential, judge, distance=0.01, grip=1.0)
+    assert set(closed_near.terms) == {"open_approach"}
+    assert closed_near.terms["open_approach"] == 0.0
+    assert open_far.terms["open_approach"] == pytest.approx(closeness(0.3, 0.1))
+    # Both halves are needed: halving either the opening or the closeness halves the score.
+    half_open = _observe(potential, judge, distance=0.01, grip=0.0)
+    assert half_open.terms["open_approach"] == pytest.approx(open_near.terms["open_approach"] / 2)
+    assert closed_near.value < open_far.value < open_near.value < 1.0 / N_STAGES

@@ -19,5 +19,5 @@ vision:
   fallback_to_hsv: true         # Use the workspace contour when a detected cube has no usable YOLO ROI
   top_cam_topic: "/top_cam"
   yolo_class_name: "cube1"       # Week 7 /vision/<class>/{detected,bbox,confidence}
-  homography_path: "real_deploy/config/homography.yaml"
+  homography_path: "real_deploy/config/homography_real.yaml"  # generated from the physical checkerboard
   color: "green"                 # 당일 조 배정 색상: green | blue | red | yellow | orange (--color로 덮어쓰기)

@@ -51,12 +51,29 @@ def _compute_validation_score(clean: Dict[str, Any], latency: Dict[str, Any]) ->
     )
 
 
+def _worker_core(seed_offset: int) -> int | None:
+    """One fixed core per training env worker, or None where affinity is unavailable.
+
+    The workers sleep while the learner runs its gradient steps. Unpinned, the scheduler wakes
+    them on other cores with cold caches, which doubled the vector step time (7 -> 17 ms for 12
+    workers on the 128-core server). Training seeds are n_envs apart, so concurrent runs map to
+    disjoint core blocks.
+    """
+    if not hasattr(os, "sched_setaffinity"):
+        return None
+    cores = sorted(os.sched_getaffinity(0))
+    return cores[seed_offset % len(cores)]
+
+
 def _make_worker(
     config_path: str | None,
     seed_offset: int,
     obs_mode: str = "actor",
+    pin_core: int | None = None,
 ) -> Callable[[], PureRLPickPlace20HzEnv]:
     def _init() -> PureRLPickPlace20HzEnv:
+        if pin_core is not None:
+            os.sched_setaffinity(0, {pin_core})
         return PureRLPickPlace20HzEnv(
             config_path=config_path,
             eval_mode=False,
@@ -101,7 +118,7 @@ def main() -> None:
         "--obs-mode",
         choices=OBS_MODES,
         default="actor",
-        help="actor (deployable 57D) or privileged (82D teacher; DAgger-only, never deployable).",
+        help="actor (deployable 57D) or privileged (85D teacher; DAgger-only, never deployable).",
     )
     parser.add_argument(
         "--init-ent-coef",
@@ -110,6 +127,8 @@ def main() -> None:
         help="Initial value of the auto entropy coefficient (ent_coef='auto_<v>').",
     )
     parser.add_argument("--threads", type=int, default=None)
+    parser.add_argument("--core-offset", type=int, default=0,
+                        help="Shift the pinned env-worker cores (seed + rank + offset); the seeds stay the same")
     args = parser.parse_args()
 
     if args.steps is not None and args.steps <= 0:
@@ -232,8 +251,9 @@ def main() -> None:
             info_keywords=info_keywords,
         )
     else:
+        pin = bool(training.get("pin_env_workers", False))
         fns = [
-            _make_worker(args.config, seed + rank, obs_mode)
+            _make_worker(args.config, seed + rank, obs_mode, _worker_core(seed + rank + args.core_offset) if pin else None)
             for rank in range(n_envs)
         ]
         # fork: workers share the already imported torch pages instead of importing torch again
@@ -330,6 +350,9 @@ def main() -> None:
             "success": "success_rate",
             "lift_rate": "lift_rate",
             "collision": "collision_rate",
+            "robot_floor_rate": "robot_floor_rate",
+            "grasp_rate": "grasp_rate",
+            "both_jaw_substep_frac": "mean_both_jaw_substep_frac",
             "grasp_depth_m": "mean_grasp_depth_m",
             "release_displacement_m": "mean_release_displacement_m",
             "margin_mm": "mean_margin_mm",
@@ -343,6 +366,8 @@ def main() -> None:
             self.go_no_go_pending = True
             self.best_score: tuple[float, float, float] = (-math.inf, -math.inf, -math.inf)
             self.best_step: int | None = None
+            self.best_lift_score: tuple[float, ...] | None = None
+            self.best_lift_step: int | None = None
             self.stop_step: int | None = None
             self.excluded_validation_seconds = 0.0
             self.csv_path = run_directory / "evaluations" / "history.csv"
@@ -351,7 +376,7 @@ def main() -> None:
                 csv.writer(stream).writerow([
                     "timesteps", "validation_target", "go_no_go_check",
                     *(f"{mode}_{metric}" for mode in self.modes for metric in self.metrics),
-                    "saved_best",
+                    "saved_best", "saved_best_lift",
                 ])
 
         def run_validation(self, target: int, go_no_go: bool) -> bool:
@@ -380,6 +405,19 @@ def main() -> None:
                 self.best_step = self.num_timesteps
                 self.model.save(str(run_directory / "policy_best"))
 
+            # Keep the exact evaluated teacher with the strongest lift signal for diagnosis.
+            # A collision-free model can win policy_best before any policy has learned the task.
+            saved_best_lift = False
+            if obs_mode == "privileged":
+                lift_rates = [float(result["lift_rate"]) for result in results.values()]
+                total_lift = sum(lift_rates)
+                lift_score = (min(lift_rates), total_lift, *score)
+                if total_lift > 0 and (self.best_lift_score is None or lift_score > self.best_lift_score):
+                    self.model.save(str(run_directory / "policy_best_lift"))
+                    self.best_lift_score = lift_score
+                    self.best_lift_step = self.num_timesteps
+                    saved_best_lift = True
+
             values = []
             descriptions = []
             for mode, result in results.items():
@@ -393,7 +431,9 @@ def main() -> None:
                     f"lift={result['lift_rate']:.1%} collision={result['collision_rate']:.1%}"
                 )
             with self.csv_path.open("a", newline="", encoding="utf-8") as stream:
-                csv.writer(stream).writerow([self.num_timesteps, target, int(go_no_go), *values, int(improved)])
+                csv.writer(stream).writerow([
+                    self.num_timesteps, target, int(go_no_go), *values, int(improved), int(saved_best_lift),
+                ])
             self.logger.dump(self.num_timesteps)
 
             elapsed = time.monotonic() - t0
@@ -498,6 +538,7 @@ def main() -> None:
             "stop_step": validation_callback.stop_step,
             "best_step": validation_callback.best_step,
             "best_score": list(validation_callback.best_score) if validation_callback.best_step is not None else None,
+            "best_lift_step": validation_callback.best_lift_step,
             "obs_mode": obs_mode,
             "eval_workers": eval_workers,
             "gamma": float(model.gamma),

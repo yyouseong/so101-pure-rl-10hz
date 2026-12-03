@@ -214,9 +214,11 @@ def summary_card(rows: Sequence[dict[str, Any]], size_wh: tuple[int, int], title
     for i, r in enumerate(rows):
         ok = bool(r.get("is_success", False))
         reason = r.get("failure_reason") or ("success" if ok else "timeout_30s")
+        margin = r.get("margin_mm")
+        margin_text = "--" if margin is None else f"{float(margin):+.1f}mm"
         line = (
             f"#{i + 1:02d} seed={r.get('seed')} success={ok} rule={bool(r.get('is_success_rule', False))} "
-            f"t={float(r.get('elapsed_time_s', 0.0)):5.2f}s margin={float(r.get('margin_mm', -99.0)):+.1f}mm "
+            f"t={float(r.get('elapsed_time_s', 0.0)):5.2f}s margin={margin_text} "
             f"col={bool(r.get('collision', False))} | {reason}"
         )
         outlined_text(card, line, (20, y), (80, 255, 80) if ok else (80, 80, 255), 0.5)

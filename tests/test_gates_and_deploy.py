@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 os.environ.setdefault("MUJOCO_GL", "egl")
@@ -33,7 +34,7 @@ from pure_rl.action import DRIVER_MAX_VEL_RAD_S, JOINT_NAMES
 from pure_rl.kinematics import CUBE_HALF
 from pure_rl.timing import DT
 from pure_rl.visualization import EpisodeVideoWriter, SceneRenderer, hud_lines, submission_frame
-from real_deploy.homography_calib import calibrate_from_mujoco_camera
+from real_deploy.homography_calib import HomographyCalibrator, calibrate_from_mujoco_camera, main as calibrate
 from real_deploy.hybrid_vision import HybridCubeVision, VisionDetection
 from real_deploy.ros2_backend import CommunicationTimeoutError, ROS2RobotBackend
 
@@ -66,6 +67,41 @@ def _tiny_sac(environment: PureRLPickPlace20HzEnv, path: Path, version: str | No
 def test_threshold_counts_match_pdf() -> None:
     assert G._need(30, G.PASS_FRAC) == 24
     assert G._need(10, G.PASS_FRAC) == 8
+
+
+def test_live_mode_refuses_sim_calibration_before_connecting(capsys) -> None:
+    sim_calibration = rc_mod.DEFAULT_REAL_HOMOGRAPHY_YAML.with_name("homography.yaml")
+    args = rc_mod.build_arg_parser().parse_args(["--real", "--homography", str(sim_calibration)])
+    assert rc_mod.run_real(args) == 2
+    assert "real checkerboard observations" in capsys.readouterr().out
+
+
+def test_real_calibration_parallax_uses_only_measured_camera_position(tmp_path, monkeypatch) -> None:
+    sample = HomographyCalibrator.load_yaml(rc_mod.DEFAULT_REAL_HOMOGRAPHY_YAML.with_name("homography.yaml"))
+    points = tmp_path / "points.json"
+    output = tmp_path / "real.yaml"
+    points.write_text(json.dumps({"pixel_uv": sample.pixel_points.tolist(), "world_xy_m": sample.world_points.tolist()}))
+    argv = ["--points-json", str(points), "--output", str(output)]
+    calibrate(argv)
+    plane = HomographyCalibrator.load_yaml(output)
+    assert plane.camera_pos_world is None and plane.default_cube_height_offset_m == 0.0
+    calibrate([*argv, "--camera-pos-world", *(str(value) for value in sample.camera_pos_world)])
+    measured = HomographyCalibrator.load_yaml(output)
+    assert measured.default_cube_height_offset_m == 2 * CUBE_HALF
+    assert measured.metadata["camera_position_measured"] is True
+
+    class CalibrationAccepted(Exception):
+        pass
+
+    def stop_before_connecting(**kwargs):
+        assert kwargs["vision"].homography.default_cube_height_offset_m == 2 * CUBE_HALF
+        raise CalibrationAccepted
+
+    monkeypatch.setattr(rc_mod, "_resolve_policy", lambda _args: Path("policy.zip"))
+    monkeypatch.setattr(rc_mod, "PureRLRealController", stop_before_connecting)
+    args = rc_mod.build_arg_parser().parse_args(["--real", "--homography", str(output)])
+    with pytest.raises(CalibrationAccepted):
+        rc_mod.run_real(args)
 
 
 def test_gate0_zero_and_random_pass(env: PureRLPickPlace20HzEnv) -> None:

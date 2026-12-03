@@ -52,7 +52,7 @@ from real_deploy.ros2_backend import (  # noqa: E402
 )
 
 DEFAULT_CONFIG_YAML = PROJECT_ROOT / "real_deploy" / "config" / "real_deploy.yaml"
-DEFAULT_HOMOGRAPHY_YAML = PROJECT_ROOT / "real_deploy" / "config" / "homography.yaml"
+DEFAULT_REAL_HOMOGRAPHY_YAML = PROJECT_ROOT / "real_deploy" / "config" / "homography_real.yaml"
 ENCODER_STEP_RAD = math.tau / 4096  # week6 joints.yaml feetech.ticks_per_rev
 
 
@@ -703,8 +703,26 @@ def run_real(args: argparse.Namespace) -> int:
         return 2
     vcfg = cfg_raw.get("vision", {}) or {}
     color, hsv = _load_hsv(cfg_raw, args.color or None)
-    homography_path = args.homography or vcfg.get("homography_path", DEFAULT_HOMOGRAPHY_YAML)
-    homography = HomographyCalibrator.load_yaml(PROJECT_ROOT / homography_path)
+    homography_path = PROJECT_ROOT / (args.homography or vcfg.get("homography_path") or DEFAULT_REAL_HOMOGRAPHY_YAML)
+    try:
+        homography = HomographyCalibrator.load_yaml(homography_path)
+        if homography.metadata.get("source") not in {"interactive_click", "points_json"}:
+            raise ValueError("a calibration from real checkerboard observations is required")
+        if homography.metrics is None or not homography.metrics.passed or not np.all(np.isfinite(homography.H_px_to_m)):
+            raise ValueError("the checkerboard calibration must pass reprojection validation")
+        height = homography.default_cube_height_offset_m
+        camera = homography.camera_pos_world
+        if not np.isfinite(height) or height < 0:
+            raise ValueError("parallax height must be finite and non-negative")
+        if height and (
+            homography.metadata.get("camera_position_measured") is not True
+            or camera is None or not np.all(np.isfinite(camera))
+            or camera[2] <= homography.surface_z_m + height
+        ):
+            raise ValueError("parallax correction requires a measured camera position above the projection plane")
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, np.linalg.LinAlgError) as exc:
+        print(f"[REFUSED] Camera calibration {homography_path}: {exc}. Run python -m real_deploy.homography_calib --ros-snapshot", flush=True)
+        return 2
     vision = HybridCubeVision(
         homography=homography,
         mode=str(args.vision_mode or vcfg.get("mode", "hybrid")),

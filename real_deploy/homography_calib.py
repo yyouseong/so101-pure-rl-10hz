@@ -459,7 +459,7 @@ def calibrate_from_mujoco_camera(
     capture_wh: tuple[int, int] = (1280, 720),
     output_wh: tuple[int, int] = (640, 480),
     world_points_xy: Sequence[tuple[float, float]] = DEFAULT_CHECKER_POINTS_WORLD_M,
-    cube_height_offset_m: float = 0.015,
+    cube_height_offset_m: float = 2 * CUBE_HALF,
     pixel_noise_std: float = 0.0,
     seed: int = 0,
 ) -> HomographyCalibrator:
@@ -495,7 +495,7 @@ def interactive_click_homography(
     world_points_xy: Sequence[tuple[float, float]] = DEFAULT_CHECKER_POINTS_WORLD_M,
     *,
     camera_pos_world: Optional[Sequence[float]] = None,
-    cube_height_offset_m: float = 0.015,
+    cube_height_offset_m: float = 0.0,
 ) -> HomographyCalibrator:
     """Interactive OpenCV GUI to click checkerboard intersections in order."""
     clicked: list[tuple[float, float]] = []
@@ -549,7 +549,7 @@ def interactive_click_homography(
         image_size=(w, h),
         camera_pos_world=camera_pos_world,
         default_cube_height_offset_m=cube_height_offset_m,
-        metadata={"source": "interactive_click"},
+        metadata={"source": "interactive_click", "camera_position_measured": camera_pos_world is not None},
     )
 
 
@@ -591,13 +591,17 @@ def capture_ros_top_cam_snapshot(topic: str = "/top_cam", timeout_s: float = 5.0
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="SO-101 Top-Camera Homography & HSV Calibrator")
-    parser.add_argument("--output", type=str, default="real_deploy/config/homography.yaml")
+    parser.add_argument("--output", type=Path, help="Output YAML (default: homography_real.yaml for a real camera)")
     parser.add_argument("--from-sim", action="store_true", help="Compute homography from MuJoCo top_view")
     parser.add_argument("--image", type=str, default="", help="Input BGR snapshot image path")
     parser.add_argument("--ros-snapshot", action="store_true", help="Capture live snapshot from /top_cam")
     parser.add_argument("--points-json", type=str, default="", help="JSON file with pixel_uv & optional world_xy_m")
-    parser.add_argument("--camera-z-m", type=float, default=0.51, help="Estimated camera height above base_link (m)")
-    parser.add_argument("--cube-height-offset-m", type=float, default=0.015, help="Effective parallax height (m)")
+    camera_args = parser.add_mutually_exclusive_group()
+    camera_args.add_argument("--camera-pos-world", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                             help="Measured camera position in base_link (m)")
+    camera_args.add_argument("--camera-z-m", type=float, help="Measured Z override for camera_pos_world in --points-json")
+    parser.add_argument("--cube-height-offset-m", type=float,
+                        help="Measured target height for parallax (default: PDF cube top with a known camera position)")
     parser.add_argument("--preset-color", choices=sorted(HSV_COLOR_PRESETS), default="", help="Print HSV preset")
     args = parser.parse_args(argv)
 
@@ -606,42 +610,48 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if not (args.from_sim or args.image or args.ros_snapshot or args.points_json):
             return
 
+    height = args.cube_height_offset_m
+    if height is not None and (not np.isfinite(height) or height < 0):
+        parser.error("--cube-height-offset-m must be finite and non-negative")
     if args.from_sim:
         import mujoco
         repo_root = Path(__file__).resolve().parents[1]
         model = mujoco.MjModel.from_xml_path(str(repo_root / "models_pick_place" / "pick_place_scene.xml"))
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
-        cal = calibrate_from_mujoco_camera(
-            model, data, cube_height_offset_m=args.cube_height_offset_m
-        )
-    elif args.points_json:
-        raw = json.loads(Path(args.points_json).read_text(encoding="utf-8"))
-        px_uv = raw["pixel_uv"]
-        wd_xy = raw.get("world_xy_m", DEFAULT_CHECKER_POINTS_WORLD_M)
-        cam_pos = raw.get("camera_pos_world", [0.29, 0.04, args.camera_z_m])
-        cal = HomographyCalibrator.from_correspondences(
-            px_uv,
-            wd_xy,
-            image_size=tuple(raw.get("image_size", [640, 480])),
-            camera_pos_world=cam_pos,
-            default_cube_height_offset_m=args.cube_height_offset_m,
-            metadata={"source": "points_json"},
-        )
+        cal = calibrate_from_mujoco_camera(model, data, cube_height_offset_m=2 * CUBE_HALF if height is None else height)
     else:
-        if args.ros_snapshot:
-            frame = capture_ros_top_cam_snapshot()
-        elif args.image:
-            frame = cv2.imread(args.image)
-            if frame is None:
-                raise FileNotFoundError(f"Could not read image: {args.image}")
+        raw = json.loads(Path(args.points_json).read_text(encoding="utf-8")) if args.points_json else {}
+        cam_pos = args.camera_pos_world or raw.get("camera_pos_world")
+        if args.camera_z_m is not None:
+            if cam_pos is None:
+                parser.error("--camera-z-m needs the measured camera_pos_world in --points-json; use --camera-pos-world for an image")
+            cam_pos = [*cam_pos[:2], args.camera_z_m]
+        if height is None:
+            height = 2 * CUBE_HALF if cam_pos is not None else 0.0
+        if cam_pos is not None and (len(cam_pos) != 3 or not np.all(np.isfinite(cam_pos)) or cam_pos[2] <= SURFACE_Z + height):
+            parser.error("Provide a finite measured camera position above the selected projection plane")
+        if height and cam_pos is None:
+            parser.error("Parallax correction requires a measured --camera-pos-world or camera_pos_world in --points-json")
+        if args.points_json:
+            cal = HomographyCalibrator.from_correspondences(
+                raw["pixel_uv"],
+                raw.get("world_xy_m", DEFAULT_CHECKER_POINTS_WORLD_M),
+                image_size=tuple(raw.get("image_size", [640, 480])),
+                camera_pos_world=cam_pos,
+                default_cube_height_offset_m=height,
+                metadata={"source": "points_json", "camera_position_measured": cam_pos is not None},
+            )
         else:
-            raise ValueError("Specify one of --from-sim, --image, --ros-snapshot, or --points-json.")
-        cal = interactive_click_homography(
-            frame,
-            camera_pos_world=[0.29, 0.04, args.camera_z_m],
-            cube_height_offset_m=args.cube_height_offset_m,
-        )
+            if args.ros_snapshot:
+                frame = capture_ros_top_cam_snapshot()
+            elif args.image:
+                frame = cv2.imread(args.image)
+                if frame is None:
+                    raise FileNotFoundError(f"Could not read image: {args.image}")
+            else:
+                parser.error("Specify one of --from-sim, --image, --ros-snapshot, or --points-json")
+            cal = interactive_click_homography(frame, camera_pos_world=cam_pos, cube_height_offset_m=height)
 
     assert cal.metrics is not None
     print(
@@ -652,7 +662,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise RuntimeError(
             f"Homography reprojection error exceeds 2.0 mm (max={cal.metrics.max_mm:.3f} mm). Re-calibrate!"
         )
-    out = cal.save_yaml(args.output)
+    default_name = "homography.yaml" if args.from_sim else "homography_real.yaml"
+    out = cal.save_yaml(args.output or Path("real_deploy/config") / default_name)
     print(f"[Homography] Saved to {out}")
 
 

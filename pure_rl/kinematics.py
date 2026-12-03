@@ -9,7 +9,6 @@ import numpy as np
 
 SURFACE_Z = -0.0048495945  # physicai_arm.xml floor centre z + floor half-height
 CUBE_HALF = 0.0125  # TERM_PROJECT.pdf and pick_place_scene.xml object_cube_geom
-CUBE_CENTER_Z = SURFACE_Z + CUBE_HALF + 0.0005
 TARGET_XY = np.array([0.390, 0.000], dtype=np.float64)  # TERM_PROJECT.pdf
 TARGET_HALF = 0.025  # 50 x 50 mm Advanced target square
 SPAWN_X = (0.270, 0.330)  # TERM_PROJECT.pdf
@@ -137,22 +136,6 @@ class SceneMonitor:
             )
         return out
 
-    def robot_floor_contacts(self, data: mujoco.MjData) -> tuple[np.ndarray, float]:
-        """Robot geoms touching the floor (board) and the deepest penetration (m, >= 0)."""
-        n = int(data.ncon)
-        if n == 0:
-            return np.zeros(0, dtype=np.int64), 0.0
-        g = data.contact.geom[:n]
-        g0, g1 = g[:, 0], g[:, 1]
-        r0 = self.is_robot[g0] & (g1 == self.floor_gid)
-        r1 = self.is_robot[g1] & (g0 == self.floor_gid)
-        hit = r0 | r1
-        if not hit.any():
-            return np.zeros(0, dtype=np.int64), 0.0
-        geoms = np.unique(np.concatenate([g0[r0], g1[r1]]))
-        penetration = float(max(0.0, -float(np.min(data.contact.dist[:n][hit]))))
-        return geoms, penetration
-
     def cube_corners(self, data: mujoco.MjData) -> np.ndarray:
         center = data.geom_xpos[self.cube_gid]
         rot = data.geom_xmat[self.cube_gid].reshape(3, 3)
@@ -191,3 +174,97 @@ class SceneMonitor:
             if d2 < min_d2:
                 min_d2 = d2
         return float(np.sqrt(min_d2) * 1000.0)
+
+
+class JawFaceDistances:
+    """B8 geometry: vertices of the MJCF jaw collision meshes (``fixed_jaw_collision_*`` and
+    ``moving_jaw_collision_*``), expressed in the cube geom frame each step.
+
+    The result equals reward.side_face_distances of every vertex; a bounding-sphere hierarchy only
+    skips vertices that cannot change it. Each mesh's vertices are split at the median of their
+    widest axis into groups of at most CHUNK_VERTICES (an implementation size; any value gives the
+    same result). Meshes in this model are convex pieces whose hull is their vertex set."""
+
+    CHUNK_VERTICES = 64
+
+    def __init__(self, model: mujoco.MjModel, scene: "SceneMonitor") -> None:
+        self.cube_gid = scene.cube_gid
+        self.half = model.geom_size[scene.cube_gid].copy()
+        gids = np.r_[np.flatnonzero(scene.is_fixed_jaw), np.flatnonzero(scene.is_moving_jaw)]
+        jaw_of_geom = np.r_[np.zeros(scene.is_fixed_jaw.sum(), int), np.ones(scene.is_moving_jaw.sum(), int)]
+        if not scene.is_fixed_jaw.any() or not scene.is_moving_jaw.any() or np.any(
+            model.geom_type[gids] != mujoco.mjtGeom.mjGEOM_MESH
+        ):
+            raise ValueError("Both jaws need MJCF collision meshes")
+        mesh, centres, radii, verts = [], [], [], []
+        for k, g in enumerate(gids):
+            mid = model.geom_dataid[g]
+            adr, n = model.mesh_vertadr[mid], model.mesh_vertnum[mid]
+            for chunk in self._split(model.mesh_vert[adr : adr + n].astype(float)):
+                centre = 0.5 * (chunk.min(axis=0) + chunk.max(axis=0))
+                mesh.append(k)
+                centres.append(centre)
+                radii.append(float(np.max(np.linalg.norm(chunk - centre, axis=1))))
+                verts.append(chunk)
+        self.gids = gids
+        self.mesh = np.array(mesh)
+        self.jaw = jaw_of_geom[self.mesh]  # 0 fixed, 1 moving, per chunk
+        self.centres = np.array(centres)
+        self.radii = np.array(radii)
+        self.sizes = np.array([len(v) for v in verts])
+        self.starts = np.r_[0, np.cumsum(self.sizes)[:-1]]
+        self.flat = np.concatenate(verts)
+        self.flat_mesh = np.repeat(self.mesh, self.sizes)
+
+    @classmethod
+    def _split(cls, v: np.ndarray) -> list[np.ndarray]:
+        if len(v) <= cls.CHUNK_VERTICES:
+            return [v]
+        axis = int(np.argmax(np.ptp(v, axis=0)))
+        order = np.argsort(v[:, axis], kind="stable")
+        half = len(v) // 2
+        return cls._split(v[order[:half]]) + cls._split(v[order[half:]])
+
+    def _exact(self, chunks: np.ndarray, to_cube: np.ndarray, shift: np.ndarray) -> np.ndarray:
+        """(2, 4) distances of the vertices of ``chunks`` (rows: fixed, moving)."""
+        from .reward import side_face_distances
+
+        n = self.sizes[chunks]
+        idx = np.repeat(self.starts[chunks] - np.r_[0, np.cumsum(n)[:-1]], n) + np.arange(n.sum())
+        k = self.flat_mesh[idx]
+        local = (self.flat[idx][:, None, :] @ to_cube[k])[:, 0] + shift[k]
+        jaw = np.repeat(self.jaw[chunks], n)
+        return np.stack([side_face_distances(local[jaw == j], self.half).ravel() for j in (0, 1)])
+
+    def __call__(self, data: mujoco.MjData) -> tuple[np.ndarray, np.ndarray]:
+        centre = data.geom_xpos[self.cube_gid]
+        rot = data.geom_xmat[self.cube_gid].reshape(3, 3)
+        # Geom frame -> cube frame: v (R_g^T R_c) + (x_g - x_c) R_c.
+        to_cube = data.geom_xmat[self.gids].reshape(-1, 3, 3).transpose(0, 2, 1) @ rot
+        shift = (data.geom_xpos[self.gids] - centre) @ rot
+        c = (self.centres[:, None, :] @ to_cube[self.mesh])[:, 0] + shift[self.mesh]
+        # Lower bound per chunk and face: the distance is 1-Lipschitz, every vertex lies within the
+        # chunk radius of its centre, and ignoring vertices only raises it.
+        lower = side_face_distances_unfiltered(c, self.half) - self.radii[:, None]
+        # Pass 1: per jaw and face, the chunk with the smallest bound gives an exact upper bound.
+        masked = np.where(self.jaw[:, None] == 0, lower, np.inf), np.where(self.jaw[:, None] == 1, lower, np.inf)
+        first = np.unique(np.r_[np.argmin(masked[0], axis=0), np.argmin(masked[1], axis=0)])
+        best = self._exact(first, to_cube, shift)
+        # Pass 2: only chunks whose bound beats their jaw's for some face can change the result.
+        rest = np.setdiff1d(np.flatnonzero(np.any(lower < best[self.jaw], axis=1)), first, assume_unique=True)
+        if len(rest):
+            best = np.minimum(best, self._exact(rest, to_cube, shift))
+        return best[0].reshape(2, 2), best[1].reshape(2, 2)
+
+
+def side_face_distances_unfiltered(points: np.ndarray, half: np.ndarray) -> np.ndarray:
+    """Per point, distance to the four side-face rectangles (x+, x-, y+, y-), no top-face filter."""
+    p = np.asarray(points, dtype=float)
+    over_z = np.maximum(np.abs(p[:, 2]) - half[2], 0.0) ** 2
+    cols = []
+    for axis in (0, 1):
+        lateral = np.maximum(np.abs(p[:, 1 - axis]) - half[1 - axis], 0.0) ** 2 + over_z
+        for sign in (1.0, -1.0):
+            normal = sign * p[:, axis] - half[axis]
+            cols.append(np.sqrt(normal * normal + lateral))
+    return np.stack(cols, axis=1)

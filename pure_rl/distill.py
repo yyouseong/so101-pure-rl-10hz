@@ -37,7 +37,7 @@ STD_ANCHOR_COEF = 0.01
 SMOOTH_L1_BETA = 0.1
 KEEP_FAILED_STEPS_DEFAULT = 0  # DAgger aggregates all visited states by default
 LR_END_DEFAULT = 3e-5
-OBS_SIZE = ACTOR_OBS_SIZE  # 57D actor obs == obs_priv[:, :OBS_SIZE] (bit-identical prefix of the 76D obs)
+OBS_SIZE = ACTOR_OBS_SIZE  # 57D actor obs == obs_priv[:, :OBS_SIZE] (bit-identical prefix of the 85D obs)
 
 
 # ============================================================================ helpers
@@ -176,7 +176,7 @@ def make_rollout_vec_env(
     n_envs: int,
     seed: int,
 ) -> Any:
-    """``DummyVecEnv`` for ``n_envs == 1`` else ``SubprocVecEnv`` (``spawn``) of 76D teacher-obs envs."""
+    """``DummyVecEnv`` for ``n_envs == 1`` else ``SubprocVecEnv`` (``spawn``) of 85D teacher-obs envs."""
     from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
     base = ROLLOUT_SEED_BASE + (int(seed) % 1000) * 1000
@@ -207,7 +207,7 @@ def collect_dagger_episodes(
 
     Each step: ``a_teacher = teacher(obs_priv)``, ``a_student = student(obs_priv[:, :ACTOR_OBS_SIZE])``; the executed
     action is ``a_teacher`` with probability ``beta`` (per env, per step), else ``a_student``.
-    ``obs_priv`` is the 76D teacher observation (``dataset.obs_dim``); every reset / step observation is
+    ``obs_priv`` is the 85D teacher observation (``dataset.obs_dim``); every reset / step observation is
     validated against it.
 
     Labelled ``(obs_priv, target_action)`` pairs (full teacher obs; the actor input is its
@@ -490,7 +490,7 @@ def run_distillation(
     eval_episodes: int = 30,
     n_critics: int | None = None,
     net_arch: Sequence[int] | str | None = None,
-    device: str = "auto",
+    device: str = "cpu",
     seed: int = 42,
     max_dataset: int = 300_000,
     output_root: Optional[Path | str] = None,
@@ -498,7 +498,7 @@ def run_distillation(
     lift_weight: float = 1.0,
     smooth_coef: float = 0.0,
 ) -> Dict[str, Any]:
-    """Online DAgger: 76D privileged teacher -> standard 57D SB3 SAC student (actor only).
+    """Online DAgger: 85D privileged teacher -> standard 57D SB3 SAC student (actor only).
 
     Returns the metrics dict.
     """
@@ -805,12 +805,12 @@ def run_distillation(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Online DAgger: privileged 76D SAC teacher -> standard 57D SB3 SAC student (Plan B)."
+        description="Online DAgger: privileged 85D SAC teacher -> standard 57D SB3 SAC student (Plan B)."
     )
     parser.add_argument(
         "--teacher",
         required=True,
-        help="Teacher .zip (environment_version teacher_v3, 76D obs)",
+        help="Teacher .zip (environment_version pure_rl_6dof_20hz_teacher_v8, 85D obs)",
     )
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--config", default=None, help="Path to config.yaml (default: pure_rl/config.yaml)")
@@ -836,7 +836,7 @@ def main() -> int:
     parser.add_argument("--eval-episodes", type=int, default=30, help="First N DEV seeds (100..129)")
     parser.add_argument("--n-critics", type=int, default=None)
     parser.add_argument("--net-arch", default=None)
-    parser.add_argument("--device", default="auto")
+    parser.add_argument("--device", default="cpu")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-dataset", type=int, default=300_000)
     parser.add_argument(

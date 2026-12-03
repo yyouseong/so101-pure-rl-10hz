@@ -23,9 +23,11 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
     interval = settings["validation_interval"]
     n_envs = settings["n_envs"]
     offset = interval // settings["teacher_runs"]
-    targets = [*range(offset, train.GO_NO_GO_STEP, interval), train.GO_NO_GO_STEP, offset + 10 * interval]
+    scheduled = list(range(offset, train.GO_NO_GO_STEP, interval))
+    targets = [*scheduled, train.GO_NO_GO_STEP, offset + len(scheduled) * interval]
     actual_steps = [(target + n_envs - 1) // n_envs * n_envs for target in targets]
     validation_calls = []
+    saved = []
 
     class FakeSAC:
         def __init__(self, policy, environment, **kwargs):
@@ -43,6 +45,7 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
 
         def save(self, path):
             Path(path).with_suffix(".zip").touch()
+            saved.append((Path(path).stem, self.num_timesteps))
 
         def learn(self, *, total_timesteps, callback, **_kwargs):
             assert total_timesteps == settings["total_timesteps"]
@@ -70,13 +73,17 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
         assert dr_config.enabled == (mode_name == "latency")
         validation_calls.append((model.num_timesteps, mode_name))
         at_review = model.num_timesteps == actual_steps[-2]
+        first = model.num_timesteps == actual_steps[0]
+        first_lift = model.num_timesteps == actual_steps[1]
         successes = 30 if mode_name == "clean" or model.num_timesteps == actual_steps[-1] else 29
         if at_review:
             successes = 0
         return {
             "episodes": 30, "successes": successes, "success_rate": successes / 30,
-            "lift_rate": 2 / 30 if at_review and mode_name == "latency" else 1.0,
-            "collision_rate": 0.0, "mean_grasp_depth_m": 0.02, "mean_release_displacement_m": 0.003,
+            "lift_rate": 0.0 if first else 2 / 30 if at_review and mode_name == "latency" else 1.0,
+            "collision_rate": 1 / 30 if first_lift else 0.0,
+            "mean_grasp_depth_m": 0.02, "mean_release_displacement_m": 0.003,
+            "robot_floor_rate": 0.0, "grasp_rate": 0.5, "mean_both_jaw_substep_frac": 0.25,
             "mean_margin_mm": 4.0, "mean_max_stage": 4.0, "mean_rms_da": 0.2,
         }, []
 
@@ -91,7 +98,7 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
     monkeypatch.setattr(train, "EvalWorkerPool", FakePool)
     monkeypatch.setattr(train, "evaluate_policy_on_seeds", evaluate)
     monkeypatch.setattr(train, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(sys, "argv", ["train", "--run-name", "schedule", "--val-offset", str(offset)])
+    monkeypatch.setattr(sys, "argv", ["train", "--run-name", "schedule", "--obs-mode", "privileged", "--val-offset", str(offset)])
     train.main()
 
     run = tmp_path / "outputs" / "schedule"
@@ -102,6 +109,12 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
     assert validation_calls == [(step, mode) for step in actual_steps for mode in ("clean", "latency")]
     assert [int(row["go_no_go_check"]) for row in rows] == [0] * (len(rows) - 2) + [1, 0]
     assert float(rows[-1]["clean_grasp_depth_m"]) == 0.02
+    assert float(rows[-1]["clean_robot_floor_rate"]) == 0.0
+    assert float(rows[-1]["clean_grasp_rate"]) == 0.5
+    assert float(rows[-1]["latency_both_jaw_substep_frac"]) == 0.25
+    assert rows[0]["saved_best_lift"] == "0"
+    assert rows[1]["saved_best"] == "0" and rows[1]["saved_best_lift"] == "1"
+    assert ("policy_best_lift", actual_steps[1]) in saved
     assert float(rows[-1]["latency_release_displacement_m"]) == 0.003
     assert "latency" in (run / "evaluations" / "go_no_go.flag").read_text()
     assert json.loads((run / "metrics.json").read_text())["stop_step"] == actual_steps[-1]
@@ -128,8 +141,9 @@ printf '%s\\n' "$*" >> "$TRAIN_TEST_LAUNCHES"
 ''')
     interpreter.chmod(0o755)
     launches = tmp_path / "launches.txt"
-    # Three parallel runs (the 128-core server layout); this PC's config runs one at a time.
+    # Three parallel runs with staggered first validations.
     config = load_config()
+    interval = config["training"]["validation_interval"]
     config["training"]["teacher_runs"] = 3
     config_path = tmp_path / "three_runs.yaml"
     config_path.write_text(yaml.safe_dump(config))
@@ -143,5 +157,5 @@ printf '%s\\n' "$*" >> "$TRAIN_TEST_LAUNCHES"
     assert sorted(launches.read_text().splitlines()) == [
         f"-m pure_rl.train --n-envs 5 --config {config_path} --obs-mode privileged --seed {seed} "
         f"--run-name round_s{seed} --val-offset {offset}"
-        for seed, offset in ((20_000, 33_333), (20_005, 66_666), (20_010, 100_000))
+        for seed, offset in ((20_000, interval // 3), (20_005, 2 * interval // 3), (20_010, interval))
     ]
