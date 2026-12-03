@@ -326,9 +326,9 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
     env = PureRLPickPlace20HzEnv(eval_mode=True, obs_mode="privileged")
     env66 = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
-        assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (82,)
+        assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (85,)
         assert env.observation_space.dtype == np.float32
-        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v5"
+        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v6"
         # Default actor stays exactly as before.
         assert env66.observation_space.shape == (ACTOR_OBS_SIZE,) and env66.environment_version == ENV_VERSION
         check_env(env, skip_render_check=True)

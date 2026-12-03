@@ -53,6 +53,7 @@ class PickPlaceJudge:
         self.lifted = False
         self.ever_lifted = False
         self.lift_reset_count = 0
+        self.drop_count = 0
         self.resting_inside = False
         self.released = False
         self.retreated = False
@@ -80,6 +81,11 @@ class PickPlaceJudge:
         if self.lifted and facts.floor_outside:
             self.lifted = False
             self.lift_reset_count += 1
+        # PDF: the cube is carried to the target and placed. A lifted cube that spends a whole step
+        # neither held by both jaws nor on the floor was dropped or thrown; the lift no longer counts.
+        if self.lifted and not facts.both_jaws and facts.cube_floor is False:
+            self.lifted = False
+            self.drop_count += 1
 
         self.resting_inside = facts.cube_floor is True and target_contains_bottom(facts.margin_mm)
         self.released = facts.robot_cube is False

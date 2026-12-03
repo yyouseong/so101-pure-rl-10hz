@@ -22,7 +22,7 @@ from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder
 from .reward import (
     DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward, floor_contact_penalty,
 )
-from .timing import CONTROL_HZ, DT, MAX_STEPS
+from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
 PLACEMENT_ERROR_M = 0.005  # TERM_PROJECT.pdf section 1.1, each spawn axis
@@ -347,6 +347,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             released=j.released,
             all_visible=j.retreated,
             hold_steps=j.hold_steps,
+            floor_touched=self._robot_floor,
+            placed=self._grasp_penalties.has_placed,
             potential_refs=self._potential.references(),
             grip_range=self.action_interface.ranges[-1],
         )
@@ -430,12 +432,13 @@ class PureRLPickPlace20HzEnv(gym.Env):
             grip=self.data.qpos[interface.qadr[-1]],
             n_visible=self.n_visible,
         )
-        release_displacement = self._grasp_penalties.observe(j, cube=cube)
+        release_displacement = self._grasp_penalties.observe(j, cube=cube, both_jaws=facts.both_jaws)
         floor_contact = floor_contact_penalty(facts, self._grasp_penalties.weight)
         prev_phi = self._phi
         self._phi = potential.value
         reward, terms = compute_step_reward(
             prev_phi, self._phi, gamma=self.gamma, success=j.success, failed=bool(j.failure_reason),
+            floor_touched=self._robot_floor,
             terminated=j.terminated, release_displacement=release_displacement, floor_contact=floor_contact,
         )
         # Built after the potential update so the privileged references match this step's Phi.
@@ -444,6 +447,10 @@ class PureRLPickPlace20HzEnv(gym.Env):
             self.visited_state_resets
             and potential.stage > max(self._start_stage, self._archived_stage)
             and not (j.terminated or j.done)
+            # A start must still allow a valid success: no floor contact so far, and time left for
+            # at least the PDF 2 s hold.
+            and not self._robot_floor
+            and MAX_STEPS - j.n_steps >= HOLD_STEPS_REQUIRED
         ):
             # First entry of this episode into a new stage: keep the state as a future start.
             self.stage_archive.setdefault(potential.stage, []).append(self._snapshot(obs))

@@ -168,8 +168,9 @@ def test_scripted_trajectory_potential_and_return(successful_trajectory) -> None
     assert all(0 <= info["phi"] < 5 for _, info in success)
     for _, info in success:
         if info["stage_idx"] == 1:
-            squeeze = info["potential_terms"]["squeeze"]
-            assert 0.0 <= squeeze <= 1.0 and info["phi"] == pytest.approx(1.0 + INNER_WIDTH * squeeze)
+            squeeze, align = info["potential_terms"]["squeeze"], info["potential_terms"]["align"]
+            assert 0.0 <= squeeze <= 1.0 and 0.0 <= align <= 1.0
+            assert info["phi"] == pytest.approx(1.0 + INNER_WIDTH * (squeeze + align) / 2)
 
     reward, terms = compute_step_reward(1.0, 2.0, gamma=gamma, success=False, failed=True)
     assert terms["failure"] == -FAILURE_PENALTY
@@ -216,6 +217,12 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
             judge, both_jaws=True, cube=placed, jaw_mid=placed, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
         )
 
+        # Placement latches the closed grip angle; opening is measured from it.
+        judge.advance(StepFacts(both_jaws=True, cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
+        placing = potential.observe(
+            judge, both_jaws=True, cube=placed, jaw_mid=placed, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
+        )
+        assert placing.stage == 3 and placing.terms["opening"] == 0.0
         for _ in range(HOLD_STEPS_REQUIRED):
             judge.advance(StepFacts(cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
             holding = potential.observe(
@@ -272,21 +279,52 @@ def test_terminal_state_has_zero_potential_but_truncation_bootstraps() -> None:
     assert ongoing["potential"] == pytest.approx(DISTANCE_WEIGHT * (gamma * 2.6 - 2.5))
 
 
-def test_displacement_is_charged_from_first_rest_through_loss_of_placement() -> None:
+def test_displacement_is_charged_after_a_lifted_placement_when_the_jaws_do_not_hold() -> None:
     judge = PickPlaceJudge()
     placed = np.r_[TARGET_XY, SURFACE_Z + CUBE_HALF]
     just_before = placed - [CUBE_HALF, 0.0, 0.0]
     penalties = GraspOutcomePenalties(just_before)
 
+    # Pushed into the target without a lift: never charged.
     judge.advance(StepFacts(cube_floor=True, robot_cube=True, margin_mm=0.0))
-    assert judge.resting_inside
-    assert penalties.observe(judge, cube=placed) == pytest.approx(-DISTANCE_WEIGHT)
-    judge.advance(StepFacts(cube_floor=False, robot_cube=True))
-    assert not judge.resting_inside
-    vertical = placed + [0.0, 0.0, CUBE_HALF]
-    assert penalties.observe(judge, cube=vertical) == 0.0
-    displaced = vertical + [0.0, CUBE_HALF, 0.0]
-    assert penalties.observe(judge, cube=displaced) == pytest.approx(-DISTANCE_WEIGHT)
+    assert judge.resting_inside and not judge.lifted
+    assert penalties.observe(judge, cube=placed, both_jaws=False) == 0.0
+    assert not penalties.has_placed
+
+    # Lift, then place: repositioning with both jaws is free, an open-jaw shove is charged.
+    judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
+    lifted = placed + [0.0, 0.0, CUBE_HALF]
+    assert penalties.observe(judge, cube=lifted, both_jaws=True) == 0.0
+    judge.advance(StepFacts(both_jaws=True, cube_floor=True, robot_cube=True, margin_mm=0.0))
+    assert judge.lifted and judge.resting_inside
+    assert penalties.observe(judge, cube=placed, both_jaws=True) == 0.0
+    assert penalties.has_placed
+    nudged = placed + [0.0, CUBE_HALF, 0.0]
+    assert penalties.observe(judge, cube=nudged, both_jaws=True) == 0.0
+    judge.advance(StepFacts(cube_floor=True, robot_cube=True, margin_mm=0.0))
+    assert penalties.observe(judge, cube=placed, both_jaws=False) == pytest.approx(-DISTANCE_WEIGHT)
+
+
+def test_a_dropped_cube_loses_its_lift() -> None:
+    judge = PickPlaceJudge()
+    judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
+    assert judge.lifted
+    judge.advance(StepFacts(both_jaws=False, cube_floor=False, robot_cube=False))
+    assert not judge.lifted and judge.drop_count == 1
+    # A placed cube that the jaws release stays lifted (it rests on the floor).
+    judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
+    judge.advance(StepFacts(both_jaws=False, cube_floor=True, robot_cube=False, margin_mm=0.0))
+    assert judge.lifted and judge.resting_inside
+
+
+def test_floor_contact_withholds_the_success_bonus_only() -> None:
+    clean, clean_terms = compute_step_reward(4.4, 4.5, gamma=0.99, success=True, failed=False, terminated=True)
+    touched, touched_terms = compute_step_reward(
+        4.4, 4.5, gamma=0.99, success=True, failed=False, terminated=True, floor_touched=True
+    )
+    assert clean_terms["success"] == SUCCESS_BONUS and touched_terms["success"] == 0.0
+    assert clean - touched == pytest.approx(SUCCESS_BONUS)
+    assert touched_terms["potential"] == clean_terms["potential"]
 
 
 def test_squeeze_rewards_closing_after_both_jaw_contact() -> None:
@@ -387,7 +425,9 @@ def test_antipodal_alignment_uses_cube_side_faces() -> None:
     assert antipodal_alignment(-rot[:, 1], rot) == pytest.approx(1.0)  # either face pair, either sign
     assert antipodal_alignment(np.array([0.0, 0.0, 1.0]), rot) == pytest.approx(0.0)  # pinching top/bottom
     diagonal = (rot[:, 0] + rot[:, 1]) / np.sqrt(2.0)
-    assert antipodal_alignment(diagonal, rot) == pytest.approx(1.0 / np.sqrt(2.0))
+    assert antipodal_alignment(diagonal, rot) == pytest.approx(0.0, abs=1e-12)  # across a cube diagonal
+    half_way = rot @ np.array([np.cos(np.pi / 8), np.sin(np.pi / 8), 0.0])
+    assert antipodal_alignment(half_way, rot) == pytest.approx(np.cos(np.pi / 4))
 
 
 def test_ready_pose_is_clear_and_sees_the_cube_over_dev_seeds() -> None:

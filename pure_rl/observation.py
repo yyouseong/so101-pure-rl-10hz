@@ -16,13 +16,13 @@ ACTOR_FRAME_DIM = 2 * N_JOINTS + 3 + 2 + 2 + 3 * 2 + 1 + ACTION_DIM + 1
 HISTORY_SNAP_DIM = N_JOINTS + ACTION_DIM
 HISTORY_STEPS = 2  # Existing two-step observation history, retained by the redesign
 ACTOR_OBS_SIZE = ACTOR_FRAME_DIM + HISTORY_STEPS * HISTORY_SNAP_DIM
-PRIVILEGED_EXTRA_DIM = 3 + 3 + 2 + 3 + 2 + 1 + 4 + 1 + 3 + 3  # ... + reward references (3) + cube in gripperframe at lift (3)
+PRIVILEGED_EXTRA_DIM = 3 + 3 + 2 + 3 + 2 + 1 + 4 + 1 + 2 + 4 + 3  # ... + floor/placed latches (2) + reward references (4) + cube in gripperframe at lift (3)
 PRIVILEGED_OBS_SIZE = ACTOR_OBS_SIZE + PRIVILEGED_EXTRA_DIM
 
 OBSERVATION_VERSION = "v3"
 ACTOR_ENV_VERSION = f"pure_rl_6dof_20hz_{OBSERVATION_VERSION}"
 # The teacher's grip vector changed with the moving_fingertip reference.
-TEACHER_ENV_VERSION = "pure_rl_6dof_20hz_teacher_v5"
+TEACHER_ENV_VERSION = "pure_rl_6dof_20hz_teacher_v6"
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
 _CUBE_XY_HIGH = np.array([CUBE_X[1], CUBE_Y[1]])
@@ -112,12 +112,16 @@ class ObservationBuilder:
         released: bool,
         all_visible: bool,
         hold_steps: int,
+        floor_touched: bool,
+        placed: bool,
         potential_refs: tuple,
         grip_range: np.ndarray,
     ) -> np.ndarray:
-        # Latched reward references (start distance, lift distance, grip at grasp, cube in the
-        # gripperframe at lift) make the shaping potential a function of the observation.
-        d0, d_lift, grip_at_grasp, rel_at_lift = potential_refs
+        # Latched reward references (start distance, lift distance, grip at grasp and at placement,
+        # cube in the gripperframe at lift) and the reward latches (episode touched the floor -> no
+        # success bonus; lifted cube placed -> release displacement charged) make the reward a
+        # function of the observation.
+        d0, d_lift, grip_at_grasp, grip_at_place, rel_at_lift = potential_refs
         span = float(np.linalg.norm(self.workspace_span))
         extra = np.concatenate([
             lin_norm(cube_pos[:2], _CUBE_XY_LOW, _CUBE_XY_HIGH),
@@ -128,7 +132,12 @@ class ObservationBuilder:
             [flag(fixed_jaw), flag(moving_jaw), h_bottom / self.workspace_span[2]],
             [flag(lifted), flag(resting_inside), flag(released), flag(all_visible)],
             [hold_steps / HOLD_STEPS_REQUIRED],
-            [d0 / span, d_lift / span, lin_norm(grip_at_grasp, grip_range[0], grip_range[1])],
+            [flag(floor_touched), flag(placed)],
+            [
+                d0 / span, d_lift / span,
+                lin_norm(grip_at_grasp, grip_range[0], grip_range[1]),
+                lin_norm(grip_at_place, grip_range[0], grip_range[1]),
+            ],
             np.asarray(rel_at_lift) / span,
         ])
         return np.clip(extra, -1.0, 1.0).astype(np.float32)
