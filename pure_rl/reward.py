@@ -11,8 +11,8 @@ from .kinematics import (  # noqa: F401  (geometry re-exported for callers and t
 )
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v20"
-REWARD_VERSIONS = ("v18", "v19", REWARD_VERSION, "v20-fit", "v21")
+REWARD_VERSION = "v21"
+REWARD_VERSIONS = ("v18", "v19", "v20", "v20-fit", "v21")
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
 N_STAGES = 4  # approach, close, carry, release
