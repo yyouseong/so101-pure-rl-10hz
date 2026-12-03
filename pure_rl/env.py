@@ -31,7 +31,7 @@ OFFICIAL_SEED_RANGE = (0, 10)
 RESET_STAGES = ("ready",)
 # Everything besides the MuJoCo integration state that an episode carries forward.
 _EPISODE_ATTRS = (
-    "q_target", "judge", "_robot_floor", "_monitor_hit", "_min_monitor_clear_mm", "_reached_grasp",
+    "q_target", "judge", "_robot_floor", "_monitor_hit", "_min_monitor_clear_mm", "_reached_grasp", "_reached_enclosed_grasp",
     "_reached_place", "_reached_release", "_max_stage", "_vision_read_substep", "_joint_read_substep",
     "_prev_action", "cube_observation", "_q_obs", "_history", "_potential", "_grasp_penalties",
     "_grasp_depth_m", "_phi", "_spawn", "all_visible", "n_visible", "_both_jaw_substeps", "_both_jaw_steps",
@@ -224,6 +224,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._robot_floor = self._monitor_hit = False
         self._min_monitor_clear_mm = self.mon.min_monitor_clearance_mm(self.data)
         self._reached_grasp = self._reached_place = self._reached_release = False
+        self._reached_enclosed_grasp = False
         self._max_stage = 0
         self._vision_read_substep, self._joint_read_substep = self.dr_config.sample_read_substeps(
             self._dr_rng, self._timestep
@@ -435,11 +436,15 @@ class PureRLPickPlace20HzEnv(gym.Env):
         moving_fingertip = self._moving_fingertip()
         if j.lifted and self._grasp_depth_m is None:
             self._grasp_depth_m = float(np.linalg.norm(cube - moving_fingertip))
+        between_jaws = cube_between_jaws(self._jaw_pivot(), self._gripperframe(), self._moving_fingertip(), cube)
+        self._reached_enclosed_grasp |= facts.both_jaws and between_jaws
         potential = self._potential.observe(
             j,
             both_jaws=facts.both_jaws,
             airborne_grasp_fraction=facts.airborne_grasp_substeps / FRAME_SKIP,
-            between_jaws=cube_between_jaws(self._jaw_pivot(), self._gripperframe(), self._moving_fingertip(), cube),
+            both_jaw_fraction=facts.both_jaw_substeps / FRAME_SKIP,
+            jaw_gap=float(np.linalg.norm(self._gripperframe() - self._moving_fingertip())),
+            between_jaws=between_jaws,
             cube=cube,
             pair_distance=self._pair_distance,
             closing_axis=self._closing_axis(),
@@ -518,6 +523,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "stage_idx": potential.stage,
             "max_stage_reached": self._max_stage,
             "reached_grasp": self._reached_grasp,
+            # v20 metric: both jaws on the cube while it is between the jaws.
+            "reached_enclosed_grasp": self._reached_enclosed_grasp,
             "reached_lift": j.ever_lifted,
             "grasp_depth_m": self._grasp_depth_m,
             "release_displacement_m": self._grasp_penalties.release_displacement_m,
