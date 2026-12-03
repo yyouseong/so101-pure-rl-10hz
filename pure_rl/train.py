@@ -143,7 +143,7 @@ def main() -> None:
     val_offset = val_interval if args.val_offset is None else args.val_offset
     if val_interval <= 0 or val_offset <= 0:
         parser.error("validation interval and --val-offset must be positive")
-    device = str(args.device or training.get("device", "auto"))
+    device = str(args.device or training.get("device", "cpu"))
     n_envs = int(args.n_envs if args.n_envs is not None else training["n_envs"])
     threads = int(args.threads if args.threads is not None else training.get("threads", 1))
     batch_size = int(args.batch_size if args.batch_size is not None else training["batch_size"])

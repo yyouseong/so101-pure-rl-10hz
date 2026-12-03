@@ -40,17 +40,10 @@ python -c "import pure_rl.reward as r; print(r.REWARD_VERSION)"   # v13 확인
 - `outputs/`는 git에 없습니다. MJCF 바이너리 캐시(`outputs/model_cache/`)는 첫 실행 때 자동으로 다시 만듭니다.
 - 이 PC의 v10–v12 체크포인트는 옮기지 않아도 됩니다. 보상이 바뀌어 이어서 학습하지 않고, v13은 처음부터 학습합니다.
 
-### 자원 맞추기 (`pure_rl/config.yaml`의 `training` 절)
-| 항목 | 지금 값(i7-12700, 7.6 GB) | 정하는 법 |
-|---|---|---|
-| `teacher_runs` | 1 | 동시에 돌릴 교사 수. run 하나가 약 3.5 GB(3M 버퍼 2.1 GB + 학습기 + env)를 씁니다. 메모리 / 3.5 GB 이하로 정합니다 |
-| `device` | cpu | [128,128] 망은 CPU가 더 빨랐습니다. GPU PC라면 1–2분 smoke run으로 둘을 비교합니다 |
-| `threads` | 4 | 학습기 torch 스레드. 코어가 많아도 4–6이 적당합니다 |
-| `n_envs` | 12 | env 프로세스(각 약 140 MB). gradient가 병목이라 속도 영향은 작습니다. 바꾸면 seed 간격도 같이 바뀝니다 |
-| `eval_workers` | 2 | 검증 worker(각 약 650 MB) |
-
-빠른 속도 측정: `PYTHONPATH=. timeout 180 python -m pure_rl.train --obs-mode privileged --seed 1 --run-name smoke --val-offset 100000`
-을 돌린 뒤 `grep Progress outputs/smoke.log | tail -1`의 fps를 봅니다(측정 후 `rm -rf outputs/smoke*`).
+### 자원 (week11 설정, CPU만)
+`pure_rl/config.yaml`은 week11 원래 설정입니다: `device: cpu`, `n_envs: 1`, `threads: 1`, 스텝당 gradient 1회, 검증 순차(`eval_workers: 1`).
+- i7-12700에서 약 107 step/s → 3M step에 검증 포함 약 9시간입니다. 메모리는 약 3 GB면 충분합니다.
+- 더 빨리 돌리려면 설정 파일은 두고 명령줄에 `--n-envs 12 --threads 4 --eval-workers 2`를 붙입니다(UTD는 1로 같음, 약 200 step/s).
 
 ### 학습 시작 (v13)
 ```bash
@@ -78,9 +71,9 @@ pip install -r requirements.txt pytest
 PYTHONPATH=. python -m pytest -q tests            # 81개 통과 확인
 scripts/run_round.sh teacher --seed 20000         # 교사는 한 번에 하나
 ```
-- 실행당 CPU 학습(torch 스레드 4), env 12개, 검증 워커 2개를 씁니다. 약 200 step/s라서 3M step에 검증 포함 약 4.7시간이 걸립니다.
+- 기본 설정은 week11 값(env 1개, 스레드 1개, CPU)이며 약 107 step/s, 3M step에 약 9시간입니다.
 - 3M 버퍼(약 2.1 GB) 때문에 교사는 하나씩 돌립니다. `--seed`를 여러 번 주면 동시에 실행되어 메모리가 넘칩니다.
-- 다음 seed는 n_envs(12) 간격으로 줍니다: 20000 → 20012 → 20024.
+- 다음 seed는 n_envs 간격으로 줍니다(env 1개면 20000 → 20001 → 20002, env 12개면 20000 → 20012 → 20024).
 - 판단 시점: 30만 step(잡기와 lift가 나오는지), 1M step(lift < 10%면 중단). 조기 종료는 검증 성공 100%일 때만 합니다.
 - 진행 확인: `grep Progress outputs/<run>.log | tail -1`, 검증은 `outputs/<run>/evaluations/history.csv`.
 - 자원 설정의 근거는 `docs/redesign_plan.md` E4에 있습니다.

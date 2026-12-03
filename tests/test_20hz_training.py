@@ -21,7 +21,9 @@ from pure_rl.evaluate import DEV_SEEDS
 def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(tmp_path, monkeypatch) -> None:
     settings = load_config()["training"]
     interval = settings["validation_interval"]
-    n_envs = settings["n_envs"]
+    # The config runs week11's single environment and sequential validation; the schedule is
+    # checked with parallel environments and validation workers given on the command line.
+    n_envs = eval_workers = 2
     offset = interval // settings["teacher_runs"]
     targets = [*range(offset, train.GO_NO_GO_STEP, interval), train.GO_NO_GO_STEP, offset + 10 * interval]
     actual_steps = [(target + n_envs - 1) // n_envs * n_envs for target in targets]
@@ -59,14 +61,14 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
 
     class FakePool:
         def __init__(self, *, n_workers, allow_official_seeds, **_kwargs):
-            assert n_workers == settings["eval_workers"] and not allow_official_seeds
+            assert n_workers == eval_workers and not allow_official_seeds
 
         def close(self):
             pass
 
     def evaluate(*, model, environment, seeds, mode_name, dr_config, eval_workers, eval_pool, policy_path):
         assert environment.eval_mode and seeds == DEV_SEEDS == list(range(100, 130))
-        assert eval_workers == settings["eval_workers"] and isinstance(eval_pool, FakePool) and policy_path.is_file()
+        assert eval_workers == 2 and isinstance(eval_pool, FakePool) and policy_path.is_file()
         assert dr_config.enabled == (mode_name == "latency")
         validation_calls.append((model.num_timesteps, mode_name))
         at_review = model.num_timesteps == actual_steps[-2]
@@ -91,7 +93,7 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
     monkeypatch.setattr(train, "EvalWorkerPool", FakePool)
     monkeypatch.setattr(train, "evaluate_policy_on_seeds", evaluate)
     monkeypatch.setattr(train, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(sys, "argv", ["train", "--run-name", "schedule", "--val-offset", str(offset)])
+    monkeypatch.setattr(sys, "argv", ["train", "--run-name", "schedule", "--val-offset", str(offset), "--n-envs", "2", "--eval-workers", "2"])
     train.main()
 
     run = tmp_path / "outputs" / "schedule"
