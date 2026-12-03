@@ -17,6 +17,7 @@ from .action import ACTION_DIM, DRIVER_CONTROL_HZ, FRAME_SKIP, JOINT_NAMES, READ
 from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_workspace, target_contains_bottom
 from .kinematics import SPAWN_X, SPAWN_Y, SceneMonitor
 from .latency import DRConfig
+from .model_cache import load_model
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
 from .reward import (
     DISTANCE_WEIGHT, GraspOutcomePenalties, PickPlacePotential, compute_step_reward, floor_contact_penalty,
@@ -79,7 +80,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.seed_offset = int(seed_offset)
         self.allow_official_seeds = bool(allow_official_seeds)
         self.max_steps = MAX_STEPS
-        self.model = mujoco.MjModel.from_xml_path(str(self.model_xml_path))
+        self.model = load_model(self.model_xml_path)
         self.data = mujoco.MjData(self.model)
         self.action_interface = ActionInterface(self.model)
         self.mon = SceneMonitor(self.model)

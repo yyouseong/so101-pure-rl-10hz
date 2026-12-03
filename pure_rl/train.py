@@ -236,7 +236,10 @@ def main() -> None:
             _make_worker(args.config, seed + rank, obs_mode)
             for rank in range(n_envs)
         ]
-        vec_raw = SubprocVecEnv(fns)
+        # fork: workers share the already imported torch pages instead of importing torch again
+        # (about 500 MB per worker with SB3's default forkserver). Nothing has touched CUDA or a
+        # torch thread pool yet, and the main process holds no MuJoCo model at this point.
+        vec_raw = SubprocVecEnv(fns, start_method="fork")
         environment = VecMonitor(
             vec_raw,
             filename=str(run_directory / "training.monitor.csv"),
