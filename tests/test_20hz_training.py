@@ -88,7 +88,7 @@ def test_train_validates_on_staggered_targets_and_stops_only_on_perfect_scores(t
             "lift_rate": 0.0 if first else 2 / 30 if at_review and mode_name == "latency" else 1.0,
             "collision_rate": 1 / 30 if first_lift else 0.0,
             "mean_grasp_depth_m": 0.02, "mean_release_displacement_m": 0.003,
-            "robot_floor_rate": 0.0, "grasp_rate": 0.5, "enclosed_grasp_rate": 0.2, "mean_both_jaw_substep_frac": 0.25,
+            "robot_floor_rate": 0.0, "grasp_rate": 0.5, "enclosed_grasp_rate": 0.2, "same_sample_enclosed_grasp_rate": 0.1, "mean_both_jaw_substep_frac": 0.25,
             "airborne_grasp_rate": 0.3, "mean_peak_airborne_grasp_frac": 0.1,
             "mean_margin_mm": 4.0, "mean_max_stage": 4.0, "mean_rms_da": 0.2,
         }, []

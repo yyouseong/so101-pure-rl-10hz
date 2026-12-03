@@ -2,6 +2,129 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
+## 다음 실험 v21 — 같은 물리 샘플에서 판정한 파지 유지 (`reward-v21-same-sample`)
+
+v21은 v20의 유지 보간에서 "양쪽 접촉"과 "큐브가 집게 사이"를 같은 물리 샘플에서 함께 확인한다. `pure_rl/config.yaml`의 기본 `reward_version`이 `v21`이다. v20은 같은 코드에서 대조군으로 함께 돌린다. 학습은 다른 PC에서 한다.
+
+### 피드백 검토
+
+아래 "논문과 공개 실험을 반영한 후속 추천"의 항목별 판단이다.
+
+| 항목 | 판단 | 이유 |
+|---|---|---|
+| (1) 같은 샘플 기준 진단 | 반영 | `pure_rl/diagnose_grasp.py`를 새로 만들었다. 결과는 아래 "기존 정책 진단 결과"에 있다. |
+| (2) 같은 샘플 기준 `f` | 반영 (v20 결과를 기다리지 않고 v21로) | v20은 접촉을 물리 샘플마다 세지만 쐐기 검사는 step 끝에서 한 번 한다. 그래서 25개 샘플 내내 양쪽 집게가 큐브 바깥을 누르다가 step 끝에 큐브가 쐐기 안에 들어오면 `f = 1`이 된다. 반대로 step 내내 쐐기 안에서 잡다가 마지막 샘플에서 빠지면 0이다. 고치는 비용은 substep마다 점–선분 검사 한 번이다. v20을 대조군으로 남겨 효과를 잰다. |
+| (3) lift 실패 진단, `2 × CUBE_HALF`로 정규화한 높이 진행 | 진단 후 결정 | `diagnose_grasp`가 첫 감싼 파지 이후의 z 명령, IK·충돌 거부, 최대 손끝 높이, 최대 큐브 바닥 높이, 접촉이 끊긴 순서를 기록한다. pilot에서 감싼 파지는 나오는데 lift가 0일 때만 robosuite식 높이 항을 더한다. 지금은 넣지 않는다. |
+| (4) `v20-fit`의 닫힘 방향 투영 큐브 폭 | 보류 | `v20-fit`은 이번 비교에 없다. v20·v21 pilot이 그리퍼를 닫은 채 0단계에 머물 때만 다시 본다. |
+
+Meta-World+, ManiSkill3, robosuite, QT-Opt의 힘·각도 임계값과 스크립트는 가져오지 않는다.
+
+### v21 변경
+
+- `judge.observe_substep`: 양쪽 집게가 큐브에 닿고 **같은 샘플에서** 큐브가 집게 쐐기 안에 있을 때만 센다. `mj_step` 직후의 `data.xpos`·`site_xpos`와 접촉은 같은 적분 전 상태다. 새 `StepFacts`: `enclosed_grasp_substeps`, `enclosed_airborne_substeps`, `longest_enclosed_run`.
+- 보상 (정식 lift 전, 양쪽 접촉): `f = enclosed_grasp_substeps / FRAME_SKIP`.
+
+| `f` | 점수 | 단계 표시 |
+|---|---|---|
+| 0 | 접촉이 없을 때와 같다 | 0 또는 1 |
+| `0 < f < 1` | `L = L_before + f(0.5 − L_before)` | 점수가 속한 구간(최대 1), 항 이름 `grasp_hold` |
+| 1 | 2단계 수준 0.5 | 2 |
+
+- `L_before`는 step 끝에 큐브가 집게 사이면 1단계 오므리기 점수, 아니면 0단계 양쪽 집게 접근 점수다. 정식 lift 이후는 바꾸지 않았다.
+- Go-Explore 2단계 저장은 저장할 자세에서 양쪽 접촉에 더해 큐브가 쐐기 안에 있어야 한다.
+- 형상 함수(`jaw_wedge`, `cube_between_jaws`, `side_face_distances`, `pair_distance`)를 `kinematics.py`로 옮기고 `reward.py`에서 다시 내보낸다. 수치는 같다.
+- 새 info·지표: `step_end_enclosed`, `reached_same_sample_enclosed_grasp`, `fixed_jaw_contact`, `moving_jaw_contact`. 평가 요약에 `same_sample_enclosed_grasp_rate`를 더했고 학습 검증 `history.csv`에도 `clean_same_sample_enclosed_grasp_rate`, `latency_same_sample_enclosed_grasp_rate`로 남는다.
+- `config.yaml`: `reward_version: v21`. `v20`, `v20-fit`, `v19`, `v18`도 계속 고를 수 있다.
+
+### 제약·상수 확인
+
+| 항목 | 내용 |
+|---|---|
+| 새 상수 | 없음 |
+| `FRAME_SKIP` | 25 = 20 Hz 정책 × 500 Hz 물리 (수업 값) |
+| 큐브 크기 | PDF 값 `CUBE_HALF` |
+| 집게 형상 | MJCF `moving_jaw` body, TCP·손끝 site |
+| 접촉 | MuJoCo 접촉 사실 |
+| 단계 구간 `2 / N_STAGES` | 기존 단계 구조 |
+
+- 힘·각도 임계값, 스크립트 동작은 없다. 그리퍼는 여전히 정책 출력이다. 정책 출력(EE 자세 + IK)은 그대로이고 residual RL도 없다.
+- 모든 값은 매 step 시뮬레이터 상태에서 계산한다. 특권 교사 보상에만 쓰고 학생 57D 관측은 보지 않는다.
+
+### 테스트
+
+`PYTHONPATH=. MUJOCO_GL=egl python -m pytest -q tests`: 104개 통과.
+
+- 같은 샘플 세기: 접촉과 쐐기가 다른 샘플에서 성립하면 세지 않는다. 시험 시퀀스에서 양쪽 접촉 6, 감싼 파지 4, 공중 1, 최장 연속 2.
+- v21 보간: 0 < 1 < 9 < 25 샘플 순서로 점수가 오르고 단계 표시가 구간과 맞는다. `f = 0`은 접촉 없음과 같다.
+- 저장 자세에서 쐐기 조건이 없으면 2단계로 저장하지 않는다.
+- `diagnose_grasp` 실행 확인.
+- 스크립트 궤적 테스트는 v21의 `grasp_hold`를 확인한다. 기존 저장 테스트는 `v19`로 고정했다.
+
+### 기존 정책 진단 결과
+
+v16 수정판 1M 체크포인트, clean, DEV seed `100–109`.
+
+| 항목 | 값 |
+|---|---|
+| 양쪽 집게 접촉 회차 | 80% |
+| step 끝 감싼 파지 (v20 기준) | 0% |
+| 같은 샘플 감싼 파지 (v21 기준) | 0% |
+| lift | 0% |
+| 두 규칙이 다른 step | 0 |
+| 25/25 샘플 step | 0 |
+
+이 정책의 "파지"는 닫은 집게로 큐브 바깥을 누르는 것이다. 두 규칙 모두 이것에 점수를 주지 않는다. v20·v21 방향이 맞다는 확인이다.
+
+### 다른 PC에서 실행
+
+```bash
+git fetch && git checkout reward-v21-same-sample
+PYTHONPATH=. MUJOCO_GL=egl python -m pytest -q tests
+mkdir -p outputs
+
+# v21 (기본 설정): seed 20060, 300k, 50k마다 검증
+PYTHONPATH=. nohup python -m pure_rl.train --obs-mode privileged --seed 20060 --run-name teacher_v21_pilot_s20060 --steps 300000 --val-offset 50000 > outputs/teacher_v21_pilot_s20060.log 2>&1 &
+
+# v20 대조군: 같은 코드, reward_version만 v20
+mkdir -p outputs && sed 's/^\(\s*reward_version:\).*/\1 v20/' pure_rl/config.yaml > outputs/config_v20.yaml
+grep -n 'reward_version' outputs/config_v20.yaml   # "reward_version: v20" 한 줄이어야 한다
+PYTHONPATH=. nohup python -m pure_rl.train --config outputs/config_v20.yaml --obs-mode privileged --seed 20060 --run-name teacher_v20ctl_pilot_s20060 --steps 300000 --val-offset 50000 --core-offset 12 > outputs/teacher_v20ctl_pilot_s20060.log 2>&1 &
+```
+
+- 고정 코어는 `(seed + rank + core-offset) mod 코어 수`다. 두 실행이 seed가 같으므로 한 PC에서 함께 돌리면 한쪽에 `--core-offset`(`n_envs` 이상, 예: 12)을 준다. 다른 PC에서 따로 돌리면 필요 없다. 자원 설정은 아래 "자원 맞추기"를 본다.
+- 체크포인트는 `outputs/<실행 이름>/checkpoints/sac_pick_place_<step>_steps.zip`(50k마다), 마지막은 `outputs/<실행 이름>/policy_final.zip`이다.
+
+각 실행이 끝나면(150k 체크포인트가 있으면 그때도) 같은 설정으로 진단한다. 기본은 DEV `100–129`, clean·latency다.
+
+```bash
+PYTHONPATH=. python -m pure_rl.diagnose_grasp --policy outputs/teacher_v21_pilot_s20060/policy_final.zip --out outputs/diag_teacher_v21_pilot_s20060
+PYTHONPATH=. python -m pure_rl.diagnose_grasp --policy outputs/teacher_v20ctl_pilot_s20060/policy_final.zip --config outputs/config_v20.yaml --out outputs/diag_teacher_v20ctl_pilot_s20060
+# 150k: --policy outputs/<실행 이름>/checkpoints/sac_pick_place_150000_steps.zip, --out outputs/diag_<실행 이름>_150k
+```
+
+결과는 `grasp_summary.json`(요약)과 `grasp_episodes.csv`(회차별)다.
+
+### 판단 기준
+
+300k에서 v21과 v20 대조군을 비교한다.
+
+- 검증 `history.csv`: `same_sample_enclosed_grasp_rate`, `enclosed_grasp_rate`, `lift_rate` (clean·latency).
+- 진단: `end_only_steps`(v20은 점수를 주고 v21은 주지 않는 step)와 `sample_only_steps`, `lift_rate`.
+
+| 결과 | 다음 행동 |
+|---|---|
+| v21에 감싼 파지가 있고 `lift_rate > 0` | v21로 seed `20036`, `20048`, `20060`을 1M 이상 학습 |
+| 둘 다 감싼 파지는 있고 lift 0 | 진단의 파지 후 항목을 본다(평균 z 명령 ≤ 0인지, IK·충돌 거부, 어느 집게가 먼저 큐브를 놓는지). 그다음 높이 진행 항(피드백 3)을 검토 |
+| 둘 다 그리퍼를 닫은 채 0단계 | 피드백 4 (투영 폭 `fit`) |
+| v20 ≥ v21이고 v20의 `end_only_steps`가 많음 | v20은 바깥을 누르다 쐐기 안에서 끝난 step에 점수를 받은 것이다. 실제 유지를 재는 것은 v21뿐이므로 v21을 택한다 |
+
+### 보류 항목
+
+- 정식 lift 전 높이 진행 항 (`2 × CUBE_HALF` 정규화): lift 실패 진단 후 결정.
+- 닫힘 방향 투영 큐브 폭 `fit`: 0단계 정체가 확인될 때만.
+- `v20-fit` 실험군: 이번 비교에서 제외.
+- 공개 벤치마크의 힘·각도 임계값, 스크립트, 시연: 적용하지 않음.
+
 ## 다음 실험 v20 — 정식 lift 전 파지 유지 보상 (`reward-v20-enclosed-hold`)
 
 v20은 초안의 유지 보간에 "큐브가 집게 사이에 있을 때만 파지로 센다"는 조건을 더한 버전이다. `pure_rl/config.yaml`의 기본 `reward_version`이 `v20`이다. 학습은 이 서버가 아닌 다른 PC에서 한다.
@@ -44,7 +167,7 @@ v16 수정판 1M 정책(`teacher_v16ph_s20060` 최신 체크포인트)을 DEV `1
 
 ### 구현 (`reward_version: v20`)
 
-정식 lift 전에는 큐브가 집게 사이에 있을 때만 양쪽 집게 접촉을 파지로 센다. 판정은 기존 집게 쐐기 검사다(MJCF 움직이는 집게 힌지, `gripperframe`·`moving_fingertip` site, PDF 큐브 절반 크기). 그 뒤에 위 보간을 적용한다. `L_before`는 1단계 점수(`closing`, `align`), `L_grasp = 2 / N_STAGES`다. 초안과 달리 큐브가 집게 밖일 때는 보간하지 않는다.
+정식 lift 전에는 제어 step 끝 자세에서 큐브가 집게 사이에 있을 때만 해당 step의 양쪽 집게 접촉을 보간에 사용한다. 판정은 기존 집게 쐐기 검사다(MJCF 움직이는 집게 힌지, `gripperframe`·`moving_fingertip` site, PDF 큐브 절반 크기). `f`의 분자는 25개 물리 substep에서 양쪽이 동시에 닿은 횟수다. `L_before`는 1단계 점수(`closing`, `align`), `L_grasp = 2 / N_STAGES`다. step 끝에서 큐브가 집게 밖이면 보간하지 않는다.
 
 | 상태 (정식 lift 전) | 점수 | 단계 표시 |
 |---|---|---|
@@ -53,7 +176,7 @@ v16 수정판 1M 정책(`teacher_v16ph_s20060` 최신 체크포인트)을 DEV `1
 | 큐브가 집게 사이, `0 < f < 1` | `L_before + f(L_grasp − L_before)` | 1, 항 이름 `grasp_hold` |
 | 큐브가 집게 사이, 25 substep 모두 접촉 (`f = 1`) | 2단계 수준 0.5 | 2 |
 
-- `f = 1`일 때만 단계 표시가 2이므로 Go-Explore의 2단계 저장 상태에는 한 step 내내 감싼 파지만 들어간다.
+- 정식 lift 전에는 25개 substep 모두 양쪽 접촉이고 step 끝 자세에서 큐브가 쐐기 안에 있으면 2단계로 표시한다. Go-Explore는 저장할 자세에서도 양쪽 접촉을 재확인한다.
 - 0단계는 v16 접근 항이다(v19와 같음). 정식 lift, 운반, 해제, PDF 성공 판정, 저장 시 파지 재확인은 바꾸지 않았다.
 - v19의 공중 파지(airborne) 항은 쓰지 않는다. 대조군이 v16 수정판이기 때문이다.
 
@@ -74,7 +197,7 @@ v20에 0단계 점수 `approach × fit`을 더한다. `fit = min(집게 끝 간�
 
 ### 새 지표
 
-- `enclosed_grasp_rate`: 큐브가 집게 사이에 있는 상태에서 양쪽 집게가 큐브에 닿은 회차 비율. 평가 요약과 `history.csv`(`clean_enclosed_grasp_rate`, `latency_enclosed_grasp_rate`)에 남는다.
+- `enclosed_grasp_rate`: 같은 제어 step에서 양쪽 집게의 동시 접촉이 한 번 이상 있었고, step 끝 자세에서 큐브가 집게 사이에 있던 회차 비율. 평가 요약과 `history.csv`(`clean_enclosed_grasp_rate`, `latency_enclosed_grasp_rate`)에 남는다.
 - `grasp_rate`는 기존 정의를 유지한다. 두 값을 같이 보면 바깥 누르기가 얼마나 되는지 알 수 있다.
 
 ### 제약 확인
@@ -129,7 +252,25 @@ PYTHONPATH=. nohup python -m pure_rl.train --obs-mode privileged --seed 20060 --
 |---|---|
 | 감싼 파지가 clean·latency 모두 반복되고 `lift_rate > 0`, `robot_floor_rate`가 대조군 수준 | seed `20036`, `20048`에서 재현 확인 |
 | 감싼 파지는 나오지만 lift가 0 | 위 3번 진단(상승 명령과 큐브 높이, IK·충돌 거부 기록) |
-| 감싼 파지가 계속 0 | `v20-fit` 실험군 결과를 우선한다 |
+| 감싼 파지가 계속 0 | 아래의 동시성 진단에서 놓친 파지가 있는지 보고, 접근 실패가 주된 원인이면 `v20-fit`을 비교한다 |
+
+### 논문과 공개 실험을 반영한 후속 추천 (2026-12-04)
+
+v16 수정판 진단에서는 양쪽 접촉 140 step 모두 step 끝에서 큐브가 집게 밖에 있었다. v20은 이 경우의 유지 보상을 차단한다. 다만 v20은 접촉을 물리 substep마다 세고 쐐기 검사는 제어 step 끝에서 한 번 한다. 한 step 중 접촉과 쐐기 조건이 서로 다른 순간에 성립해도 `enclosed_grasp_rate`에 잡힐 수 있고, 도중에 함께 성립했지만 마지막에 풀린 사례는 빠질 수 있다. 다른 PC의 v20 pilot 결과는 이 문서 작성 시점에 확인하지 못했다.
+
+| 논문·실험 | 공개 구현에서 실제로 한 일 |
+|---|---|
+| Meta-World+ PickPlace (MuJoCo) | V2 보상은 각 집게와 물체의 상대 위치를 이용해 감싼 정도를 계산하고, 감싸기 조건이 충족된 자세에서 닫는 행동에 가산점을 준다. 초기 물체 높이보다 올라간 뒤 배치 보상을 더 주는 분기도 있다. 벤치마크는 V1·V2를 구분해 평가한다. [논문](https://proceedings.neurips.cc/paper_files/paper/2025/hash/da295a7037612bb3bfc1334a6f8fc8bd-Abstract-Datasets_and_Benchmarks_Track.html) · [PickPlace 보상 코드](https://github.com/Farama-Foundation/Metaworld/blob/main/metaworld/envs/sawyer_pick_place_v3.py) |
+| ManiSkill3 `PickCubeSO100-v1` (SAPIEN) | SO100의 고정·이동 집게 각각에 대해 물체 접촉력의 크기와 방향을 검사하고 두 조건이 모두 맞을 때 파지로 본다. 목표 거리 보상은 파지 중에만 준다. [논문](https://arxiv.org/abs/2410.00425) · [SO100 파지 코드](https://github.com/mani-skill/ManiSkill/blob/main/mani_skill/agents/robots/so100/so_100.py) · [PickCube 보상 코드](https://github.com/mani-skill/ManiSkill/blob/main/mani_skill/envs/tasks/tabletop/pick_cube.py) |
+| robosuite PickPlace (MuJoCo) | 파지가 검출된 경우에만 물체와 목표 들어 올리기 높이의 차이로 lift 보상을 준다. 접근·파지·lift·목표 위 이동의 점수를 따로 계산한다. [논문](https://arxiv.org/abs/2009.12293) · [PickPlace 보상 코드](https://github.com/ARISE-Initiative/robosuite/blob/master/robosuite/environments/manipulation/pick_place.py) |
+| QT-Opt (실물 로봇) | 물체를 든 채 정해진 높이 위에 도달했는지로 후보 성공을 판단하고, 물체를 떨어뜨린 뒤 영상의 배경 차분으로 실제로 들어 올렸는지 확인했다. [논문 §5·부록 D.4](https://proceedings.mlr.press/v87/kalashnikov18a.html) |
+
+1. **v20 체크포인트에서 접촉과 감싸기의 동시성부터 확인한다.** 같은 MuJoCo 물리 샘플의 접촉과 자세로 `양쪽 접촉 ∧ 큐브 쐐기 안`을 세고, 그중 `큐브–작업판 접촉 없음`까지 만족한 횟수도 기록한다. `mj_step`의 접촉은 적분 전 샘플이므로 기구 자세도 그 시점에 맞춘다. 기존 `enclosed_grasp_rate`와 같은 샘플 기준의 회차 수를 나란히 보고, 판정이 다른 step, 최장 연속 유지 길이, 정식 lift까지 이어진 회차를 기록한다. 특히 `f = 1` 후보에서 도중에 쐐기를 벗어났는지, 실제 저장 자세가 양쪽 접촉을 다시 통과하는지 확인한다.
+2. **불일치가 보상이나 저장 후보를 바꾸면 시간 판정만 바꿔 v20과 비교한다.** 기존 쐐기 형상을 그대로 쓰고, 정식 lift 전 유지 보간은 `f = (양쪽 접촉과 쐐기 조건을 동시에 만족한 substep 수) / FRAME_SKIP`로 계산한다. 유지 보상은 이 값으로 판정하고 정식 lift 전 2단계 저장 후보는 기존처럼 `f = 1`에서 만든 뒤 저장 자세에서 접촉과 감싸기를 확인한다. 검증에는 접촉과 감싸기가 엇갈리는 step, 그리고 도중에 감싼 파지가 생겼지만 끝에 풀리는 step을 포함한다. 동일한 seed `20060`과 300k, 준비 자세 DEV `100–129`의 clean·latency 각각에서 `양쪽 접촉 → 같은 샘플에서 감싼 파지 → 정식 lift`의 회차 수와 `robot_floor_rate`를 비교한다. 기존 버전의 체크포인트에도 같은 진단을 적용해 지표 정의가 같은 상태로 대조한다.
+3. **감싼 파지가 재현되는데 lift가 0이면 상승 실패 원인을 먼저 확인한다.** 파지 직후 상승 명령, IK·충돌 거부, 실제 손끝 높이, 작업판 윗면 대비 자세를 반영한 큐브 최저점 높이, 양쪽 접촉이 끊긴 순서를 기록한다. 큐브가 들리기 시작하지만 진행이 끊기는 경우에는 robosuite처럼 파지가 성립하는 동안의 높이 진행을 별도 실험군으로 검토한다. 정규화가 필요하면 PDF 큐브 한 변 `2 × CUBE_HALF`를 물리적 스케일로 쓴다. v19에서 보였던 순간 이탈은 계속 진단 지표로 보고 정식 `lift_rate`로 개선을 판단한다.
+4. **집게 사이에 들어가지 못하는 사례가 주된 병목이면 `v20-fit`을 별도로 비교한다.** 현재 `fit`의 site 사이 거리는 개구의 근사치이고 25 mm에서 포화된다. 기울어진 큐브나 비스듬한 접근에서 `fit = 1`인데도 진입하지 못하는 장면이 반복되면, 닫힘 방향에 투영한 큐브의 폭과 해당 깊이에서 MJCF 집게 충돌면 사이의 여유를 진단에 쓴다. 폭은 큐브 자세와 실제 반변에서 계산한다. 이 비교는 파지의 시간 판정 실험과 별도로 진행한다.
+
+후속안에서 쓰는 값은 기존 `FRAME_SKIP`, PDF 큐브 크기, MJCF 형상과 접촉 사실에서 가져온다. 변경 범위는 교사 보상·진단과 교사용 상태 저장이다. 실험에서는 동일한 week11 제어·학습 설정과 학생 관측, 기존 lift 판정과 PDF의 해제·2초 유지·30초 제한을 사용한다. 공개 벤치마크의 힘·각도 임계값, 동작 스크립트나 시연은 적용 범위에서 제외한다. 공식 seed `0–9`는 최종 평가에 사용한다.
 
 ## v19 파지 후 들어 올리기 실험 (`reward-v19-lift`)
 

@@ -34,6 +34,78 @@ def yaw_mod_90(yaw_rad: float) -> float:
     return float(((yaw_rad + 0.25 * np.pi) % (0.5 * np.pi)) - 0.25 * np.pi)
 
 
+def _point_segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    ab = b - a
+    length_sq = float(ab @ ab)
+    t = 0.0 if length_sq <= 0.0 else float(np.clip((p - a) @ ab / length_sq, 0.0, 1.0))
+    return float(np.linalg.norm(a + t * ab - p))
+
+
+def jaw_wedge(pivot: np.ndarray, gripperframe: np.ndarray, fingertip: np.ndarray, cube: np.ndarray) -> tuple[float, bool, float]:
+    """The jaw wedge is the triangle of the moving-jaw hinge (MJCF body ``moving_jaw_so101_v1``),
+    the fixed-jaw site (``gripperframe``) and the moving-jaw site (``moving_fingertip``).
+
+    Returns (distance from the cube centre to the triangle, whether the centre projects inside it,
+    out-of-plane offset). A real grasp holds the cube deep in the jaws, about 18 mm from the line
+    between the two tips (scripted physics grasp), so the tip segment of v12-v13 was the wrong goal."""
+    a, b, c, p = (np.asarray(v, dtype=float) for v in (pivot, gripperframe, fingertip, cube))
+    normal = np.cross(b - a, c - a)
+    area2 = float(np.linalg.norm(normal))
+    if area2 <= np.finfo(float).eps:
+        return min(_point_segment_distance(p, a, b), _point_segment_distance(p, a, c)), False, float("inf")
+    normal /= area2
+    height = float((p - a) @ normal)
+    q = p - height * normal
+    v0, v1, v2 = b - a, c - a, q - a
+    d00, d01, d11, d20, d21 = v0 @ v0, v0 @ v1, v1 @ v1, v2 @ v0, v2 @ v1
+    den = d00 * d11 - d01 * d01
+    v = (d11 * d20 - d01 * d21) / den
+    w = (d00 * d21 - d01 * d20) / den
+    inside = bool(v > 0.0 and w > 0.0 and v + w < 1.0)
+    if inside:
+        return abs(height), True, abs(height)
+    edges = min(_point_segment_distance(p, a, b), _point_segment_distance(p, b, c), _point_segment_distance(p, c, a))
+    return edges, False, abs(height)
+
+
+def cube_between_jaws(pivot: np.ndarray, gripperframe: np.ndarray, fingertip: np.ndarray, cube: np.ndarray) -> bool:
+    """Stage 1 ends here: the cube centre projects inside the jaw wedge and lies within CUBE_HALF
+    (PDF) of its plane, so the plane the jaws close in cuts the cube."""
+    _, inside, out_of_plane = jaw_wedge(pivot, gripperframe, fingertip, cube)
+    return inside and out_of_plane <= CUBE_HALF
+
+
+def side_face_distances(points: np.ndarray, half: np.ndarray) -> np.ndarray:
+    """Distance from a point set (one jaw's MJCF collision vertices, in the cube geom frame) to each
+    finite side-face rectangle of the cube box with half sizes ``half`` (MJCF geom_size).
+
+    Returns a (2, 2) array: [side axis x / y][outward sign + / -]. Points above the top face and
+    inside its outline are ignored: jaws pressed on the top near two opposite edges would otherwise be
+    as close to both side faces as jaws beside them (B8 review). inf when no point is left."""
+    p = np.asarray(points, dtype=float).reshape(-1, 3)
+    hx, hy, hz = (float(v) for v in half)
+    over_top = (p[:, 2] > hz) & (np.abs(p[:, 0]) <= hx) & (np.abs(p[:, 1]) <= hy)
+    p = p[~over_top]
+    if not len(p):
+        return np.full((2, 2), np.inf)
+    over_z = np.maximum(np.abs(p[:, 2]) - hz, 0.0) ** 2
+    over_x = np.maximum(np.abs(p[:, 0]) - hx, 0.0) ** 2
+    over_y = np.maximum(np.abs(p[:, 1]) - hy, 0.0) ** 2
+    out = np.empty((2, 2))
+    for axis, lateral, h in ((0, over_y + over_z, hx), (1, over_x + over_z, hy)):
+        out[axis, 0] = np.min((p[:, axis] - h) ** 2 + lateral)
+        out[axis, 1] = np.min((p[:, axis] + h) ** 2 + lateral)
+    return np.sqrt(out)
+
+
+def pair_distance(fixed: np.ndarray, moving: np.ndarray) -> float:
+    """e_pair (B8): over both pairs of opposite side faces and both jaw assignments, the smallest
+    distance of the farther jaw. Only both jaws near opposite faces make it small."""
+    return float(min(
+        max(fixed[axis, k], moving[axis, 1 - k]) for axis in (0, 1) for k in (0, 1)
+    ))
+
+
 class SceneMonitor:
     """Exact contact, geometry, monitor-clearance, and TERM_PROJECT Advanced success evaluator."""
 
@@ -44,6 +116,8 @@ class SceneMonitor:
         self.floor_gid = int(model.geom("floor").id)
         self.monitor_gid = int(model.geom("monitor_collision").id)
         self.sid_tcp = int(model.site("gripperframe").id)
+        self.sid_fingertip = int(model.site("moving_fingertip").id)
+        self.moving_jaw_bid = int(model.body("moving_jaw_so101_v1").id)
         cube_jid = int(model.joint("object_cube_free").id)
         self.cube_qadr = int(model.jnt_qposadr[cube_jid])
         self.cube_dadr = int(model.jnt_dofadr[cube_jid])
@@ -95,6 +169,14 @@ class SceneMonitor:
         mon_sz = model.geom_size[self.monitor_gid].copy()
         self._mon_min = mon_pos - mon_sz
         self._mon_max = mon_pos + mon_sz
+
+    def cube_between_jaws(self, data: mujoco.MjData) -> bool:
+        """reward wedge test on the poses stored in ``data`` (after mj_step: the same pre-integration
+        sample as its contacts)."""
+        return cube_between_jaws(
+            data.xpos[self.moving_jaw_bid], data.site_xpos[self.sid_tcp],
+            data.site_xpos[self.sid_fingertip], data.xpos[self.cube_bid],
+        )
 
     def contacts(self, data: mujoco.MjData) -> dict[str, bool]:
         n = int(data.ncon)
@@ -227,7 +309,6 @@ class JawFaceDistances:
 
     def _exact(self, chunks: np.ndarray, to_cube: np.ndarray, shift: np.ndarray) -> np.ndarray:
         """(2, 4) distances of the vertices of ``chunks`` (rows: fixed, moving)."""
-        from .reward import side_face_distances
 
         n = self.sizes[chunks]
         idx = np.repeat(self.starts[chunks] - np.r_[0, np.cumsum(n)[:-1]], n) + np.arange(n.sum())

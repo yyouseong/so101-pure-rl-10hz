@@ -34,6 +34,11 @@ class StepFacts:
     both_jaws: bool = False
     both_jaw_substeps: int = 0  # Physics substeps of the step with both jaws on the cube (B8 metric)
     airborne_grasp_substeps: int = 0  # Both jaws on the cube and the cube off the board in the same sample
+    # v21: both jaws on the cube AND the cube inside the jaw wedge, in the same physics sample
+    # (mj_step's contacts and the poses it leaves in data belong to the same pre-integration state).
+    enclosed_grasp_substeps: int = 0
+    enclosed_airborne_substeps: int = 0  # ... and the cube off the board in that sample
+    longest_enclosed_run: int = 0  # Longest run of consecutive enclosed-grasp substeps in the step
     cube_floor: bool | None = None
     robot_cube: bool | None = None
     robot_obstacle: bool | None = None
@@ -152,6 +157,7 @@ class SimStepContacts:
 
     def clear(self) -> None:
         self.facts = StepFacts(cube_floor=False, robot_cube=False, robot_obstacle=False)
+        self._enclosed_run = 0
         self._substeps = 0
 
     def _outside(self, data: mujoco.MjData) -> bool:
@@ -167,6 +173,12 @@ class SimStepContacts:
         f.both_jaws |= both_jaws
         f.both_jaw_substeps += int(both_jaws)
         f.airborne_grasp_substeps += int(both_jaws and not c["cube_floor"])
+        # The wedge test is only needed when both jaws touch the cube in this sample.
+        enclosed = both_jaws and self.scene.cube_between_jaws(data)
+        f.enclosed_grasp_substeps += int(enclosed)
+        f.enclosed_airborne_substeps += int(enclosed and not c["cube_floor"])
+        self._enclosed_run = self._enclosed_run + 1 if enclosed else 0
+        f.longest_enclosed_run = max(f.longest_enclosed_run, self._enclosed_run)
         f.cube_floor |= c["cube_floor"]
         f.robot_cube |= c["robot_cube"]
         f.robot_obstacle |= c["robot_obstacle"]
