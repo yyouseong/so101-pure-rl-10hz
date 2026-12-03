@@ -15,6 +15,7 @@ from stable_baselines3 import SAC
 
 import pure_rl.evaluate as evaluate_mod
 from pure_rl import gates as G
+from pure_rl.reward import closeness
 from pure_rl.action import FRAME_SKIP, MAX_JOINT_DELTA_RAD, READY_QPOS, driver_rate_limit
 from pure_rl.env import (
     DRConfig,
@@ -360,7 +361,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
         cube = env.data.body("object_cube")
         fingertip = env.data.site("moving_fingertip")
         tcp = env.data.site("gripperframe")
-        d0 = env._jaw_segment_distance(cube.xpos)
+        d0 = env._jaw_distance(cube.xpos)
         # The grip vector follows cube position, velocity and the two yaw features.
         grip_vector_start = ACTOR_OBS_SIZE + 3 + 3 + 2
         rng = np.random.default_rng(11)
@@ -378,7 +379,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
             np.testing.assert_allclose(obs[grip_vector_start : grip_vector_start + 3], expected)
             assert info["stage_idx"] == 0
             assert info["potential_terms"]["approach"] == pytest.approx(
-                min(1.0, 1.0 - env._jaw_segment_distance(cube.xpos) / d0)
+                closeness(env._jaw_distance(cube.xpos), d0)
             )
             if term or trunc:
                 break

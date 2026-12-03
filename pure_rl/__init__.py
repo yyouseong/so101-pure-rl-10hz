@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+# CPU only, like the week11 setup: hide CUDA from torch before anything initialises it. Set
+# CUDA_VISIBLE_DEVICES explicitly to opt back in. MuJoCo rendering (MUJOCO_GL=egl) for videos is
+# separate and unaffected.
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parent

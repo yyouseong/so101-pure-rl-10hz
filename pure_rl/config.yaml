@@ -5,7 +5,7 @@ training:
   total_timesteps: 3000000  # Redesign plan E2, per teacher seed
   seed: 20000  # Redesign plan E4, training seeds start at 20000
   teacher_runs: 3  # Redesign plan E2 (three base seeds), run together on the 128-core / 755 GB server (E4)
-  device: cpu  # Redesign plan E4: [128, 128] SAC updates are faster on CPU; runs sharing one GPU slow each other
+  device: cpu  # CPU only (week11 setup; pure_rl hides CUDA). [128, 128] SAC updates are faster on CPU here
   n_envs: 12  # Redesign plan E4, environments per run; gradient steps, not envs, bound the speed
   threads: 1  # Redesign plan E4, learner torch threads (server: 1 thread 5.8 ms/update vs 4 threads 7.1 ms)
   pin_env_workers: true  # Redesign plan E4, one fixed core per env worker (12-env step 17 -> 12 ms)

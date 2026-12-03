@@ -490,7 +490,7 @@ def run_distillation(
     eval_episodes: int = 30,
     n_critics: int | None = None,
     net_arch: Sequence[int] | str | None = None,
-    device: str = "auto",
+    device: str = "cpu",
     seed: int = 42,
     max_dataset: int = 300_000,
     output_root: Optional[Path | str] = None,
@@ -836,7 +836,7 @@ def main() -> int:
     parser.add_argument("--eval-episodes", type=int, default=30, help="First N DEV seeds (100..129)")
     parser.add_argument("--n-critics", type=int, default=None)
     parser.add_argument("--net-arch", default=None)
-    parser.add_argument("--device", default="auto")
+    parser.add_argument("--device", default="cpu")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-dataset", type=int, default=300_000)
     parser.add_argument(
