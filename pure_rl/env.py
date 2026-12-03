@@ -202,7 +202,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         )
         self._grasp_penalties = GraspOutcomePenalties(
             cube,
-            self._cube_in_gripperframe(cube),
             float(self.full_config.get("reward", {}).get("outcome_penalty_weight", DISTANCE_WEIGHT)),
         )
         self._grasp_depth_m: float | None = None
@@ -273,6 +272,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             released=j.released,
             all_visible=j.retreated,
             hold_steps=j.hold_steps,
+            potential_refs=self._potential.references(),
+            grip_range=self.action_interface.ranges[-1],
         )
         return np.concatenate([actor, extra])
 
@@ -338,7 +339,6 @@ class PureRLPickPlace20HzEnv(gym.Env):
         clearance_mm = self.mon.min_monitor_clearance_mm(self.data)
         self._min_monitor_clear_mm = min(self._min_monitor_clear_mm, clearance_mm)
         self._prev_action = a
-        obs = self._observation(q_obs_prev, facts)
 
         cube = self._cube_pos()
         moving_fingertip = self._moving_fingertip()
@@ -349,18 +349,19 @@ class PureRLPickPlace20HzEnv(gym.Env):
             both_jaws=facts.both_jaws,
             cube=cube,
             moving_fingertip=moving_fingertip,
+            cube_in_gripperframe=self._cube_in_gripperframe(cube),
             grip=self.data.qpos[interface.qadr[-1]],
             n_visible=self.n_visible,
         )
-        slip, release_displacement = self._grasp_penalties.observe(
-            j, both_jaws=facts.both_jaws, cube=cube, cube_in_gripperframe=self._cube_in_gripperframe(cube)
-        )
+        release_displacement = self._grasp_penalties.observe(j, cube=cube)
         prev_phi = self._phi
         self._phi = potential.value
         reward, terms = compute_step_reward(
             prev_phi, self._phi, gamma=self.gamma, success=j.success, failed=bool(j.failure_reason),
-            slip=slip, release_displacement=release_displacement,
+            terminated=j.terminated, release_displacement=release_displacement,
         )
+        # Built after the potential update so the privileged references match this step's Phi.
+        obs = self._observation(q_obs_prev, facts)
         self._max_stage = max(self._max_stage, potential.stage)
         self._reached_grasp |= facts.both_jaws
         self._reached_place |= j.lifted and j.resting_inside

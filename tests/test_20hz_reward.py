@@ -60,8 +60,7 @@ def _scripted_episode(outcome: str, actions: list[np.ndarray] | None = None):
                 else:
                     assert terms["release_displacement"] == 0.0
                     assert info["release_displacement_m"] is None
-                if not (info["has_lifted"] and info["both_jaws"]):
-                    assert terms["slip"] == 0.0
+                assert "slip" not in terms
                 results.append((reward, info))
                 done = terminated or truncated
                 assert not info["episode_collision"]
@@ -151,7 +150,8 @@ def test_scripted_trajectory_potential_and_return(successful_trajectory) -> None
     no_shove_return = sum(
         gamma**i * compute_step_reward(
             info["phi_prev"], info["phi"], gamma=gamma, success=info["is_success"],
-            failed=bool(info["failure_reason"]), slip=info["reward_terms"]["slip"], release_displacement=0.0,
+            failed=bool(info["failure_reason"]),
+            terminated=bool(info["is_success"] or info["failure_reason"]), release_displacement=0.0,
         )[0]
         for i, (_, info) in enumerate(success)
     )
@@ -211,13 +211,13 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
         placed = potential.place_pose
         judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
         potential.observe(
-            judge, both_jaws=True, cube=placed, moving_fingertip=placed, grip=lower, n_visible=N_VISIBILITY_RAYS,
+            judge, both_jaws=True, cube=placed, moving_fingertip=placed, cube_in_gripperframe=np.zeros(3), grip=lower, n_visible=N_VISIBILITY_RAYS,
         )
 
         for _ in range(HOLD_STEPS_REQUIRED):
             judge.advance(StepFacts(cube_floor=True, robot_cube=True, all_visible=True, margin_mm=0))
             holding = potential.observe(
-                judge, both_jaws=False, cube=placed, moving_fingertip=placed, grip=(lower + upper) / 2,
+                judge, both_jaws=False, cube=placed, moving_fingertip=placed, cube_in_gripperframe=np.zeros(3), grip=(lower + upper) / 2,
                 n_visible=N_VISIBILITY_RAYS,
             )
             assert holding.stage == 3 and holding.terms["opening"] == pytest.approx(0.5)
@@ -226,56 +226,62 @@ def test_placement_while_still_touching_stays_in_release_stage() -> None:
         model.close()
 
 
-def test_slip_measures_cube_motion_in_the_gripperframe() -> None:
+def test_grip_hold_potential_measures_net_slip_in_the_gripperframe() -> None:
     env = PureRLPickPlace20HzEnv()
     try:
         env.reset(seed=100)
         site = env.data.site("gripperframe")
         held_relative = np.array([-CUBE_HALF, 0.0, CUBE_HALF])
-        held_cube = site.xpos + site.xmat.reshape(3, 3) @ held_relative
-        penalties = GraspOutcomePenalties(env._cube_pos(), env._cube_in_gripperframe(env._cube_pos()))
+        potential = PickPlacePotential(0.1, SURFACE_Z, 1.0)
         judge = PickPlaceJudge()
-        judge.advance(StepFacts(both_jaws=True, cube_floor=True, robot_cube=True))
-        assert penalties.observe(
-            judge, both_jaws=True, cube=held_cube, cube_in_gripperframe=env._cube_in_gripperframe(held_cube),
-        ) == (0.0, 0.0)
+        judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
+        assert judge.lifted
 
+        def observe(cube):
+            return potential.observe(
+                judge, both_jaws=True, cube=cube, moving_fingertip=cube,
+                cube_in_gripperframe=env._cube_in_gripperframe(cube), grip=0.0, n_visible=0,
+            )
+
+        held_cube = site.xpos + site.xmat.reshape(3, 3) @ held_relative
+        assert observe(held_cube).terms["grip_hold"] == pytest.approx(1.0)
         # Move and rotate the arm while keeping the same gripper-relative cube centre.
         pan = env.action_interface.qadr[0]
         env.data.qpos[pan] = env.action_interface.ranges[0, 1]
         mujoco.mj_kinematics(env.model, env.data)
         rotated_cube = site.xpos + site.xmat.reshape(3, 3) @ held_relative
         assert not np.allclose(held_cube, rotated_cube)
-        judge.advance(StepFacts(both_jaws=True, cube_floor=False, robot_cube=True))
-        assert penalties.observe(
-            judge, both_jaws=True, cube=rotated_cube, cube_in_gripperframe=env._cube_in_gripperframe(rotated_cube),
-        ) == pytest.approx((0.0, 0.0))
-
+        assert observe(rotated_cube).terms["grip_hold"] == pytest.approx(1.0)
+        # A back-and-forth jitter leaves no lasting cost; a net slip of CUBE_HALF empties the term.
+        jitter = rotated_cube + site.xmat.reshape(3, 3) @ [0.0, 0.0, 0.5 * CUBE_HALF]
+        assert observe(jitter).terms["grip_hold"] == pytest.approx(0.5)
+        assert observe(rotated_cube).terms["grip_hold"] == pytest.approx(1.0)
         slipped_cube = rotated_cube + site.xmat.reshape(3, 3) @ [0.0, 0.0, CUBE_HALF]
-        assert penalties.observe(
-            judge, both_jaws=True, cube=slipped_cube, cube_in_gripperframe=env._cube_in_gripperframe(slipped_cube),
-        ) == pytest.approx((-DISTANCE_WEIGHT, 0.0))
+        assert observe(slipped_cube).terms["grip_hold"] == pytest.approx(0.0)
     finally:
         env.close()
+
+
+def test_terminal_state_has_zero_potential_but_truncation_bootstraps() -> None:
+    gamma = 0.99
+    _, terminal = compute_step_reward(2.5, 2.6, gamma=gamma, success=False, failed=True, terminated=True)
+    assert terminal["potential"] == pytest.approx(-DISTANCE_WEIGHT * 2.5)
+    _, ongoing = compute_step_reward(2.5, 2.6, gamma=gamma, success=False, failed=False, terminated=False)
+    assert ongoing["potential"] == pytest.approx(DISTANCE_WEIGHT * (gamma * 2.6 - 2.5))
 
 
 def test_displacement_is_charged_from_first_rest_through_loss_of_placement() -> None:
     judge = PickPlaceJudge()
     placed = np.r_[TARGET_XY, SURFACE_Z + CUBE_HALF]
     just_before = placed - [CUBE_HALF, 0.0, 0.0]
-    relative = np.zeros(3)
-    penalties = GraspOutcomePenalties(just_before, relative)
+    penalties = GraspOutcomePenalties(just_before)
 
     judge.advance(StepFacts(cube_floor=True, robot_cube=True, margin_mm=0.0))
     assert judge.resting_inside
-    assert penalties.observe(judge, both_jaws=False, cube=placed, cube_in_gripperframe=relative) == (
-        0.0, pytest.approx(-DISTANCE_WEIGHT),
-    )
+    assert penalties.observe(judge, cube=placed) == pytest.approx(-DISTANCE_WEIGHT)
     judge.advance(StepFacts(cube_floor=False, robot_cube=True))
     assert not judge.resting_inside
     vertical = placed + [0.0, 0.0, CUBE_HALF]
-    assert penalties.observe(judge, both_jaws=False, cube=vertical, cube_in_gripperframe=relative) == (0.0, 0.0)
+    assert penalties.observe(judge, cube=vertical) == 0.0
     displaced = vertical + [0.0, CUBE_HALF, 0.0]
-    assert penalties.observe(judge, both_jaws=False, cube=displaced, cube_in_gripperframe=relative) == (
-        0.0, pytest.approx(-DISTANCE_WEIGHT),
-    )
+    assert penalties.observe(judge, cube=displaced) == pytest.approx(-DISTANCE_WEIGHT)

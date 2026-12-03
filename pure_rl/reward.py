@@ -9,7 +9,7 @@ from .kinematics import CUBE_HALF, TARGET_HALF, TARGET_XY
 from .timing import HOLD_STEPS_REQUIRED
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v4"
+REWARD_VERSION = "v5"
 DISTANCE_WEIGHT = 10.0  # week11 config.yaml reward.distance_weight
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
@@ -47,7 +47,18 @@ class PickPlacePotential:
         self.grip_upper = grip_upper
         self.d_lift: float | None = None
         self.grip_at_grasp: float | None = None
+        # Cube centre in the gripperframe at the lift step; stage 2 measures net slip from it.
+        self.rel_at_lift: np.ndarray | None = None
         self.had_both_jaws = False
+
+    def references(self) -> tuple[float, float, float, np.ndarray]:
+        """Latched values Phi depends on, so a privileged observation can make Phi Markov."""
+        return (
+            self.d0,
+            0.0 if self.d_lift is None else self.d_lift,
+            0.0 if self.grip_at_grasp is None else self.grip_at_grasp,
+            np.zeros(3) if self.rel_at_lift is None else self.rel_at_lift.copy(),
+        )
 
     def observe(
         self,
@@ -56,6 +67,7 @@ class PickPlacePotential:
         both_jaws: bool,
         cube: np.ndarray,
         moving_fingertip: np.ndarray,
+        cube_in_gripperframe: np.ndarray,
         grip: float,
         n_visible: int,
     ) -> Potential:
@@ -64,6 +76,7 @@ class PickPlacePotential:
         self.had_both_jaws = both_jaws
         if not judge.lifted:
             self.d_lift = None
+            self.rel_at_lift = None
             if both_jaws:
                 return Potential(1, {})
             distance = float(np.linalg.norm(cube - moving_fingertip))
@@ -72,8 +85,12 @@ class PickPlacePotential:
         d_place = float(np.linalg.norm(cube - self.place_pose))
         if self.d_lift is None:
             self.d_lift = d_place
+        if self.rel_at_lift is None:
+            self.rel_at_lift = np.asarray(cube_in_gripperframe, dtype=float).copy()
         if not judge.resting_inside:
-            return Potential(2, {"carry": _remaining(d_place, self.d_lift)})
+            # Net slip as a potential term: contact jitter cancels, only net motion in the grip counts.
+            slip = float(np.linalg.norm(np.asarray(cube_in_gripperframe) - self.rel_at_lift))
+            return Potential(2, {"carry": _remaining(d_place, self.d_lift), "grip_hold": _remaining(slip, CUBE_HALF)})
         if not judge.released:
             # A valid lift necessarily came from both jaw contacts.
             grasp = self.grip_at_grasp
@@ -86,36 +103,24 @@ class PickPlacePotential:
 
 
 class GraspOutcomePenalties:
-    """Compare consecutive step endpoints and latch the first placement."""
+    """Release displacement: cube xy motion after the first placement (latched)."""
 
-    def __init__(self, cube: np.ndarray, cube_in_gripperframe: np.ndarray, weight: float = DISTANCE_WEIGHT) -> None:
+    def __init__(self, cube: np.ndarray, weight: float = DISTANCE_WEIGHT) -> None:
         self.weight = float(weight)  # default week11 distance_weight; config reward.outcome_penalty_weight for sweeps
         self.prev_xy = cube[:2].copy()
-        self.prev_relative = cube_in_gripperframe.copy()
         self.has_rested_inside = False
         self.release_displacement_m: float | None = None
 
-    def observe(
-        self,
-        judge: PickPlaceJudge,
-        *,
-        both_jaws: bool,
-        cube: np.ndarray,
-        cube_in_gripperframe: np.ndarray,
-    ) -> tuple[float, float]:
+    def observe(self, judge: PickPlaceJudge, *, cube: np.ndarray) -> float:
         self.has_rested_inside |= judge.resting_inside
-        slip = 0.0
         release_displacement = 0.0
-        if judge.lifted and both_jaws:
-            slip = -self.weight * float(np.linalg.norm(cube_in_gripperframe - self.prev_relative)) / CUBE_HALF
         if self.has_rested_inside:
             displacement_m = float(np.linalg.norm(cube[:2] - self.prev_xy))
             self.release_displacement_m = (self.release_displacement_m or 0.0) + displacement_m
             release_displacement = -self.weight * displacement_m / CUBE_HALF
 
         self.prev_xy[:] = cube[:2]
-        self.prev_relative[:] = cube_in_gripperframe
-        return slip, release_displacement
+        return release_displacement
 
 
 def compute_step_reward(
@@ -125,14 +130,16 @@ def compute_step_reward(
     gamma: float,
     success: bool,
     failed: bool,
-    slip: float = 0.0,
+    terminated: bool = False,
     release_displacement: float = 0.0,
 ) -> tuple[float, dict[str, float]]:
+    # Episodic PBRS (Ng et al. 1999; Grzes 2017): a terminal state has potential 0. Time-limit
+    # truncation is not terminal; the learner bootstraps through it.
+    phi_after = 0.0 if terminated else phi_next
     terms = {
-        "potential": DISTANCE_WEIGHT * (gamma * phi_next - phi_prev),
+        "potential": DISTANCE_WEIGHT * (gamma * phi_after - phi_prev),
         "success": SUCCESS_BONUS if success else 0.0,
         "failure": -FAILURE_PENALTY if failed else 0.0,
-        "slip": slip,
         "release_displacement": release_displacement,
     }
     return sum(terms.values()), terms

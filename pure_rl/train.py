@@ -101,7 +101,7 @@ def main() -> None:
         "--obs-mode",
         choices=OBS_MODES,
         default="actor",
-        help="actor (deployable 57D) or privileged (76D teacher; DAgger-only, never deployable).",
+        help="actor (deployable 57D) or privileged (82D teacher; DAgger-only, never deployable).",
     )
     parser.add_argument(
         "--init-ent-coef",

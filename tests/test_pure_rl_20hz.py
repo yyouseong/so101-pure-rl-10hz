@@ -318,7 +318,7 @@ def test_parallel_eval_bit_identical(tmp_path: Path) -> None:
 
 
 # =============================================================================
-# Phase 2B Plan B: privileged 76D teacher obs + strict version isolation
+# Phase 2B Plan B: privileged 82D teacher obs + strict version isolation
 # =============================================================================
 def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) -> None:
     with pytest.raises(ValueError):
@@ -326,9 +326,9 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
     env = PureRLPickPlace20HzEnv(eval_mode=True, obs_mode="privileged")
     env66 = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
-        assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (76,)
+        assert env.observation_space.shape == (PRIVILEGED_OBS_SIZE,) == (82,)
         assert env.observation_space.dtype == np.float32
-        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v4"
+        assert env.environment_version == TEACHER_ENV_VERSION == "pure_rl_6dof_20hz_teacher_v5"
         # Default actor stays exactly as before.
         assert env66.observation_space.shape == (ACTOR_OBS_SIZE,) and env66.environment_version == ENV_VERSION
         check_env(env, skip_render_check=True)
@@ -369,7 +369,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
         snap[:] = 5.0
         assert np.all(env.get_last_actor_obs() <= 1.0)
 
-        # A 76D teacher zip is NEVER accepted as the 57D deploy policy.
+        # A 82D teacher zip is NEVER accepted as the 57D deploy policy.
         teacher = SAC(
             "MlpPolicy",
             env,
@@ -415,7 +415,7 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
 
 
 # =============================================================================
-# Phase 2B Plan B: online DAgger 76D teacher -> standard 57D SB3 SAC student
+# Phase 2B Plan B: online DAgger 82D teacher -> standard 57D SB3 SAC student
 # =============================================================================
 def test_dagger_distill_smoke_gate1_compatible(tmp_path: Path) -> None:
     from pure_rl.distill import dagger_beta, run_distillation
