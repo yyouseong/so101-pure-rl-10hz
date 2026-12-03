@@ -7,11 +7,9 @@ import numpy as np
 
 from .judge import PickPlaceJudge
 from .kinematics import CUBE_HALF, TARGET_XY
-from .timing import HOLD_STEPS_REQUIRED
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v16"
-DISTANCE_WEIGHT = 10.0  # week11 config.yaml reward.distance_weight (kept for reference; v14 uses stage levels)
+REWARD_VERSION = "v16-pdf-hold"
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
 N_STAGES = 4  # approach, close, carry, release
@@ -197,7 +195,7 @@ class PickPlacePotential:
             return Potential(3, {
                 "opening": _unit(opening),
                 "visibility": _unit(n_visible / N_VISIBILITY_RAYS),
-                "hold": _unit(judge.hold_steps / HOLD_STEPS_REQUIRED),
+                "hold": judge.hold_fraction,
             })
         if both_jaws or judge.lifted:
             if not judge.lifted:

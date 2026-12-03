@@ -8,7 +8,7 @@ from gymnasium import spaces
 
 from .action import ACTION_DIM, ACTION_SCALE_XYZ_M, DRIVER_MAX_VEL_RAD_S, EEF_HIGH, EEF_LOW, JOINT_NAMES
 from .kinematics import CUBE_X, CUBE_Y, SURFACE_Z, TARGET_XY
-from .timing import DT, EPISODE_TIME_LIMIT_S, HOLD_STEPS_REQUIRED
+from .timing import DT, EPISODE_TIME_LIMIT_S
 
 N_JOINTS = len(JOINT_NAMES)
 # Task observation layout: cube/target vectors are planar because the camera observes xy and yaw.
@@ -111,7 +111,7 @@ class ObservationBuilder:
         resting_inside: bool,
         released: bool,
         all_visible: bool,
-        hold_steps: int,
+        hold_fraction: float,
         floor_touched: bool,
         placed: bool,
         potential_refs: tuple,
@@ -131,7 +131,7 @@ class ObservationBuilder:
             (cube_pos - moving_fingertip) / self.workspace_span,
             [flag(fixed_jaw), flag(moving_jaw), h_bottom / self.workspace_span[2]],
             [flag(lifted), flag(resting_inside), flag(released), flag(all_visible)],
-            [hold_steps / HOLD_STEPS_REQUIRED],
+            [hold_fraction],
             [flag(floor_touched), flag(placed)],
             [
                 d0 / span, d_lift / span,

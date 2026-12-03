@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import PROJECT_ROOT
-from .judge import target_contains_bottom
+from .judge import JUDGE_VERSION, target_contains_bottom
 from .action import ACTION_DIM
 from .timing import DT, MAX_STEPS
 from .env import DRConfig, OFFICIAL_SEED_RANGE, PureRLPickPlace20HzEnv, load_config
@@ -201,7 +201,7 @@ def _run_episode(
         "monitor_hit": bool(info.get("episode_monitor_hit", False)),
         "steps": int(steps),
         "elapsed_time_s": float(info.get("elapsed_time_s", steps * DT)),
-        "margin_mm": float(info.get("margin_mm", -999.0)),
+        "margin_mm": float(info["margin_mm"]) if "margin_mm" in info else None,
         "yaw_dev_deg": _square_yaw_dev_deg(float(info.get("final_yaw_deg", 45.0))),
         "min_monitor_clear_mm": float(info.get("min_monitor_clear_mm", 999.0)),
         "max_stage_reached": int(info.get("max_stage_reached", 0)),
@@ -247,7 +247,8 @@ def classify_failure(row: Dict[str, Any]) -> str:
     if not row.get("reached_grasp"):
         return "no_grasp"
     if not row.get("reached_lift"):
-        return "drag_in" if target_contains_bottom(float(row.get("margin_mm", -np.inf))) else "grasp_no_lift"
+        margin = row.get("margin_mm")
+        return "drag_in" if margin is not None and target_contains_bottom(float(margin)) else "grasp_no_lift"
     if not row.get("reached_release"):
         return "lift_no_release"
     return "release_no_hold"
@@ -256,7 +257,8 @@ def classify_failure(row: Dict[str, Any]) -> str:
 def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     n = max(1, len(rows))
     succ = [r for r in rows if r["is_success"]]
-    valid = [r for r in rows if r["margin_mm"] > -50.0]
+    margins = [r["margin_mm"] for r in rows if r["margin_mm"] is not None and np.isfinite(r["margin_mm"])]
+    yaws = [r["yaw_dev_deg"] for r in rows if np.isfinite(r["yaw_dev_deg"])]
     grasp_depths = [r["grasp_depth_m"] for r in rows if r["grasp_depth_m"] is not None]
     displacements = [r["release_displacement_m"] for r in rows if r["release_displacement_m"] is not None]
     both_fracs = [r["both_jaw_substep_frac"] for r in rows if r.get("both_jaw_substep_frac") is not None]
@@ -271,9 +273,9 @@ def _summarize(mode_name: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "monitor_hit_rate": sum(r["monitor_hit"] for r in rows) / n,
         "mean_steps": float(np.mean([r["steps"] for r in rows])),
         "mean_success_time_s": float(np.mean([r["elapsed_time_s"] for r in succ])) if succ else 0.0,
-        "mean_margin_mm": float(np.mean([r["margin_mm"] for r in valid])) if valid else -99.0,
-        "min_margin_mm": float(np.min([r["margin_mm"] for r in valid])) if valid else -99.0,
-        "mean_yaw_dev_deg": float(np.mean([r["yaw_dev_deg"] for r in valid])) if valid else 45.0,
+        "mean_margin_mm": float(np.mean(margins)) if margins else None,
+        "min_margin_mm": float(np.min(margins)) if margins else None,
+        "mean_yaw_dev_deg": float(np.mean(yaws)) if yaws else None,
         "min_monitor_clear_mm": float(min(r["min_monitor_clear_mm"] for r in rows)),
         "mean_max_stage": float(np.mean([r["max_stage_reached"] for r in rows])),
         "grasp_rate": sum(r["reached_grasp"] for r in rows) / n,
@@ -519,10 +521,13 @@ def print_summary(summaries: Dict[str, Dict[str, Any]]) -> None:
     fmt = (
         ("success_rule_rate", lambda v: f"rule={100.0 * v:5.1f}%"),
         ("collision_rate", lambda v: f"col={100.0 * v:4.1f}%"),
+        ("robot_floor_rate", lambda v: f"robot_floor={100.0 * v:4.1f}%"),
         ("mean_margin_mm", lambda v: f"margin={v:+5.2f}mm"),
         ("min_margin_mm", lambda v: f"(min {v:+5.2f})"),
         ("mean_yaw_dev_deg", lambda v: f"yaw={v:4.1f}°"),
         ("mean_max_stage", lambda v: f"stage={v:.2f}"),
+        ("grasp_rate", lambda v: f"grasp={100.0 * v:4.1f}%"),
+        ("mean_both_jaw_substep_frac", lambda v: f"both_jaw_substeps={100.0 * v:4.1f}%"),
         ("lift_rate", lambda v: f"lift={100.0 * v:4.1f}%"),
         ("mean_grasp_depth_m", lambda v: f"grasp_depth={1000.0 * v:.2f}mm"),
         ("mean_release_displacement_m", lambda v: f"release_displacement={1000.0 * v:.2f}mm"),
@@ -788,6 +793,7 @@ def main() -> int:
                 "gates": sorted(gate_set) if gate_set else None,
                 "seeds": [int(seeds[0]), int(seeds[-1])] if seeds else None,
                 "obs_mode": args.obs_mode,
+                "judge_version": JUDGE_VERSION,
                 "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             },
         )

@@ -4,7 +4,7 @@ import mujoco
 import numpy as np
 import pytest
 
-from pure_rl.action import ACTION_SCALE_XYZ_M, DRIVER_MAX_VEL_RAD_S, MAX_JOINT_DELTA_RAD, READY_QPOS
+from pure_rl.action import ACTION_SCALE_XYZ_M, DRIVER_MAX_VEL_RAD_S, FRAME_SKIP, MAX_JOINT_DELTA_RAD, READY_QPOS
 from pure_rl.env import DRConfig, PureRLPickPlace20HzEnv
 from pure_rl.judge import PickPlaceJudge, StepFacts
 from pure_rl.kinematics import CUBE_HALF, SURFACE_Z, TARGET_XY
@@ -388,16 +388,17 @@ def test_visited_state_resets_replay_the_policys_own_stage_entries(successful_tr
         assert {1, 2, 3}.issubset(env.stage_archive)
         assert all(len(states) == 1 for states in env.stage_archive.values())  # first entry only
 
-        first_lift = next(i for i, (_, _, stage) in enumerate(original) if stage == 2)
+        saved_state = env.stage_archive[2][0]
+        saved_step = saved_state[1]["judge"].n_steps - 1
         e_pair0 = env._potential.d0
         env.reset(seed=SCRIPTED_SEED + 1, options={"reset_stage": "ready"})
         assert env._potential.d0 != e_pair0
-        obs, info = env._restore(2, env.stage_archive[2][0])
+        obs, info = env._restore(2, saved_state)
         # The restored episode keeps the approach scale measured at its own ready pose (B8).
         assert env._potential.d0 == e_pair0
         assert info["reset_stage"] == "visited_stage_2" and info["stage_idx"] == 2
-        np.testing.assert_array_equal(obs, original[first_lift][0])
-        for (obs_ref, reward_ref, _), action in zip(original[first_lift + 1 :], actions[first_lift + 1 :]):
+        np.testing.assert_array_equal(obs, original[saved_step][0])
+        for (obs_ref, reward_ref, _), action in zip(original[saved_step + 1 :], actions[saved_step + 1 :]):
             obs, reward, terminated, truncated, info = env.step(action)
             assert reward == pytest.approx(reward_ref)
             np.testing.assert_allclose(obs, obs_ref)
@@ -410,6 +411,30 @@ def test_visited_state_resets_replay_the_policys_own_stage_entries(successful_tr
             _, info = env.reset()
             starts.add(info["reset_stage"])
         assert "ready" in starts and any(s.startswith("visited_stage_") for s in starts)
+    finally:
+        env.close()
+
+
+def test_training_archive_waits_for_a_grasp_at_the_saved_pose(monkeypatch) -> None:
+    env = PureRLPickPlace20HzEnv(eval_mode=False, dr_config=DRConfig.clean(), visited_state_resets=True)
+    try:
+        env.reset(seed=SCRIPTED_SEED, options={"reset_stage": "ready"})
+        scene_contacts = env.mon.contacts
+        for keep_at_boundary in (False, True):
+            samples = iter(range(FRAME_SKIP + 1))
+
+            def contacts(data):
+                sample = next(samples)
+                both = sample == 0 or (keep_at_boundary and sample == FRAME_SKIP)
+                return scene_contacts(data) | dict(fixed=both, moving=both, robot_cube=both, cube_floor=True)
+
+            monkeypatch.setattr(env.mon, "contacts", contacts)
+            _, _, terminated, truncated, info = env.step(np.zeros(env.action_space.shape))
+            assert not terminated and not truncated and info["stage_idx"] == 2
+            assert info["both_jaw_substeps"] == 1
+            assert (2 in env.stage_archive) == keep_at_boundary
+        archived = env.stage_archive[2][0][1]
+        assert archived["_reached_grasp"] and archived["_max_stage"] == 2
     finally:
         env.close()
 

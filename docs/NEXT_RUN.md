@@ -1,6 +1,14 @@
-# 다음 학습 실행 안내 (branch `redesign-20hz`)
+# 다음 학습 실행 안내
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
+
+## v16 판정·진단 수정판 (`v16-judge-diagnostics`)
+
+- v14와 v16의 같은 750,060-step 체크포인트 3쌍을 수정된 판정기로 비교했다. DEV 100–129의 clean·latency 합계에서 v14는 양쪽 집게 접촉 4/180, lift 0/180이었다. v16은 접촉 114/180, lift 1/180이었다. 양쪽 집게가 닿은 step에서도 접촉은 평균적으로 물리 substep의 약 42% 동안 유지됐다. 두 버전 모두 성공은 0/180이었다. 재평가 기록은 `outputs/dev_pair_750060/`에 있다.
+- DEV 100–109의 v16 접촉 추적에서 최초 양쪽 접촉 38회 중 17회는 해당 step이 끝난 자세에서 양쪽 접촉이 끊겨 있었다. 새 학습은 2단계 방문 상태를 저장하기 전에 저장할 자세에서 두 집게의 큐브 접촉을 다시 확인한다. 이 변경의 효과를 따로 비교할 때는 대조군에서 `training.confirm_grasp_at_archive: false`를 사용한다.
+- 성공 판정은 큐브 밑면이 목표 안에서 작업판에 닿고 로봇이 큐브와 접촉하지 않는 상태를 2초 연속 확인한다. 20 Hz 제어 중 2 ms 물리 substep을 사용한다. 탑뷰 가시성은 관측과 후퇴 보상에 사용한다. 수정판의 보상 기록은 `v16-pdf-hold`다.
+- 새 교사 실행의 DEV `history.csv`에는 파지율, 동시 접촉 substep 비율, 로봇의 작업판 접촉률이 남는다. lift가 관측되면 해당 검증에 사용한 정책을 `policy_best_lift.zip`에 저장한다. clean·latency 중 낮은 lift 비율을 먼저 비교하고, 그다음 두 비율의 합으로 비교한다. `saved_best_lift`와 `best_lift_step`으로 저장 시점을 찾을 수 있다.
+- 실물 카메라는 `python -m real_deploy.homography_calib --ros-snapshot`으로 체커를 보정한다. 기본 출력은 `real_deploy/config/homography_real.yaml`이다. 카메라 위치를 base_link 기준으로 측정했다면 `--camera-pos-world X Y Z`를 넣어 큐브 윗면 높이의 시차를 보정한다. 체커 평면만 보정한 경우 시차 보정은 0이다.
 
 ## 지금 상태 (2026-12-04)
 - 20 Hz, week11 행동 구조(EEF xyz → week11 IK, 손목·그리퍼 관절 직접), SB3 SAC.
@@ -27,7 +35,7 @@
 | 2 운반 | 두 집게가 잡음 또는 `lifted` | `lifted`(0/1), `closeness` = 놓을 자세까지 거리(들어 올린 순간 거리 기준). 바닥에 있으면 둘 다 0 |
 | 3 놓기·후퇴 | 들어 올린 큐브가 목표 안에 놓임 | `opening`, `visibility`, `hold` |
 
-**이 브랜치(`b8-pair-approach`)의 보상은 v16입니다.** v14와 다른 것은 0단계 점수뿐입니다. `approach` = `C(e_pair, e_pair0)`이고, `e_pair`는 양쪽 집게 충돌 메시와 마주 보는 큐브 옆면 한 쌍 사이 거리 중 더 먼 쪽입니다. 자세한 내용은 [B8](redesign_plan.md#b8-양쪽-집게-접근-보상-적용-v16-695cdf7)에 있습니다.
+**대조 실험 브랜치 `b8-pair-approach`의 v16**은 v14의 0단계 점수를 바꾼 버전입니다. `approach` = `C(e_pair, e_pair0)`이고, `e_pair`는 양쪽 집게 충돌 메시와 마주 보는 큐브 옆면 한 쌍 사이 거리 중 더 먼 쪽입니다. 자세한 내용은 [B8](redesign_plan.md#b8-양쪽-집게-접근-보상-적용-v16-695cdf7)에 있습니다.
 
 v13까지의 진행 보상 k(Φ'−Φ), 놓은 뒤 밀림 감점(지금은 `release_displacement_m` 지표로만 보고), `grip_hold`, `squeeze`, `reward.outcome_penalty_weight`와 `pure_rl/sweeps/pen5.yaml`은 지웠습니다. 교사 관측 85D 배치는 같고, v13의 잡은 각도·들어 올린 순간 좌표계 칸은 항상 0입니다.
 

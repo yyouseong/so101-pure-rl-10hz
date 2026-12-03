@@ -108,12 +108,12 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._last_actor_obs = np.zeros(ACTOR_OBS_SIZE, dtype=np.float32)
 
         # Visited-state resets (Go-Explore, Ecoffet et al. 2021): training episodes may restart from
-        # the first state of a stage that this worker's own rollouts entered. Nothing is curated:
-        # every first entry is kept, the stage and the state are drawn uniformly. Evaluation always
-        # starts from the PDF ready pose.
+        # the first eligible state of a stage that this worker's own rollouts entered.
+        # Evaluation always starts from the PDF ready pose.
         if visited_state_resets is None:
             visited_state_resets = bool(self.full_config["training"].get("visited_state_resets", False))
         self.visited_state_resets = bool(visited_state_resets) and not self.eval_mode
+        self.confirm_grasp_at_archive = bool(self.full_config["training"].get("confirm_grasp_at_archive", True))
         self.stage_archive: dict[int, list[tuple[np.ndarray, dict[str, Any], np.ndarray]]] = {}
         self._reset_stage = "ready"
         self._start_stage = 0
@@ -283,6 +283,13 @@ class PureRLPickPlace20HzEnv(gym.Env):
         extra = copy.deepcopy({name: getattr(self, name) for name in _EPISODE_ATTRS})
         return state, extra, obs.copy()
 
+    def _both_jaws_at_saved_pose(self) -> bool:
+        # mj_step's contacts describe the pre-integration sample. Kinematics has been refreshed
+        # at the control boundary, so query contacts for the exact pose the archive will restore.
+        mujoco.mj_collision(self.model, self.data)
+        contacts = self.mon.contacts(self.data)
+        return contacts["fixed"] and contacts["moving"]
+
     def _restore(self, stage: int, snapshot: tuple[np.ndarray, dict[str, Any], np.ndarray]):
         state, extra, obs = snapshot
         mujoco.mj_setState(self.model, self.data, state, _MJ_STATE)
@@ -350,7 +357,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             resting_inside=j.resting_inside,
             released=j.released,
             all_visible=j.retreated,
-            hold_steps=j.hold_steps,
+            hold_fraction=j.hold_fraction,
             floor_touched=self._robot_floor,
             placed=self._grasp_penalties.has_placed,
             potential_refs=self._potential.references(),
@@ -449,6 +456,12 @@ class PureRLPickPlace20HzEnv(gym.Env):
         )
         # Built after the potential update so the privileged references match this step's Phi.
         obs = self._observation(q_obs_prev, facts)
+        self._max_stage = max(self._max_stage, potential.stage)
+        self._reached_grasp |= facts.both_jaws
+        self._both_jaw_substeps += facts.both_jaw_substeps
+        self._both_jaw_steps += facts.both_jaws
+        self._reached_place |= j.lifted and j.resting_inside
+        self._reached_release |= j.lifted and j.resting_inside and j.released
         if (
             self.visited_state_resets
             and potential.stage > max(self._start_stage, self._archived_stage)
@@ -457,16 +470,11 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # at least the PDF 2 s hold.
             and not self._robot_floor
             and MAX_STEPS - j.n_steps >= HOLD_STEPS_REQUIRED
+            and (potential.stage != 2 or not self.confirm_grasp_at_archive or self._both_jaws_at_saved_pose())
         ):
-            # First entry of this episode into a new stage: keep the state as a future start.
+            # A one-sample touch can score stage 2 but need not provide a usable grasp at reset.
             self.stage_archive.setdefault(potential.stage, []).append(self._snapshot(obs))
             self._archived_stage = potential.stage
-        self._max_stage = max(self._max_stage, potential.stage)
-        self._reached_grasp |= facts.both_jaws
-        self._both_jaw_substeps += facts.both_jaw_substeps
-        self._both_jaw_steps += facts.both_jaws
-        self._reached_place |= j.lifted and j.resting_inside
-        self._reached_release |= j.lifted and j.resting_inside and j.released
 
         info = {
             **self._scene_info(),

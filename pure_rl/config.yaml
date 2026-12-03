@@ -25,6 +25,7 @@ training:
   # Training resets may restart from states the policy itself first reached in a stage
   # (Go-Explore); evaluation always starts from the PDF ready pose.
   visited_state_resets: true
+  confirm_grasp_at_archive: true  # Stage 2 snapshots must still have both jaws on the cube at the saved pose
 
 evaluation:
   eval_workers: 6  # Standalone evaluation workers (about 650 MB each)

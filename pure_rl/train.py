@@ -350,6 +350,9 @@ def main() -> None:
             "success": "success_rate",
             "lift_rate": "lift_rate",
             "collision": "collision_rate",
+            "robot_floor_rate": "robot_floor_rate",
+            "grasp_rate": "grasp_rate",
+            "both_jaw_substep_frac": "mean_both_jaw_substep_frac",
             "grasp_depth_m": "mean_grasp_depth_m",
             "release_displacement_m": "mean_release_displacement_m",
             "margin_mm": "mean_margin_mm",
@@ -363,6 +366,8 @@ def main() -> None:
             self.go_no_go_pending = True
             self.best_score: tuple[float, float, float] = (-math.inf, -math.inf, -math.inf)
             self.best_step: int | None = None
+            self.best_lift_score: tuple[float, ...] | None = None
+            self.best_lift_step: int | None = None
             self.stop_step: int | None = None
             self.excluded_validation_seconds = 0.0
             self.csv_path = run_directory / "evaluations" / "history.csv"
@@ -371,7 +376,7 @@ def main() -> None:
                 csv.writer(stream).writerow([
                     "timesteps", "validation_target", "go_no_go_check",
                     *(f"{mode}_{metric}" for mode in self.modes for metric in self.metrics),
-                    "saved_best",
+                    "saved_best", "saved_best_lift",
                 ])
 
         def run_validation(self, target: int, go_no_go: bool) -> bool:
@@ -400,6 +405,19 @@ def main() -> None:
                 self.best_step = self.num_timesteps
                 self.model.save(str(run_directory / "policy_best"))
 
+            # Keep the exact evaluated teacher with the strongest lift signal for diagnosis.
+            # A collision-free model can win policy_best before any policy has learned the task.
+            saved_best_lift = False
+            if obs_mode == "privileged":
+                lift_rates = [float(result["lift_rate"]) for result in results.values()]
+                total_lift = sum(lift_rates)
+                lift_score = (min(lift_rates), total_lift, *score)
+                if total_lift > 0 and (self.best_lift_score is None or lift_score > self.best_lift_score):
+                    self.model.save(str(run_directory / "policy_best_lift"))
+                    self.best_lift_score = lift_score
+                    self.best_lift_step = self.num_timesteps
+                    saved_best_lift = True
+
             values = []
             descriptions = []
             for mode, result in results.items():
@@ -413,7 +431,9 @@ def main() -> None:
                     f"lift={result['lift_rate']:.1%} collision={result['collision_rate']:.1%}"
                 )
             with self.csv_path.open("a", newline="", encoding="utf-8") as stream:
-                csv.writer(stream).writerow([self.num_timesteps, target, int(go_no_go), *values, int(improved)])
+                csv.writer(stream).writerow([
+                    self.num_timesteps, target, int(go_no_go), *values, int(improved), int(saved_best_lift),
+                ])
             self.logger.dump(self.num_timesteps)
 
             elapsed = time.monotonic() - t0
@@ -518,6 +538,7 @@ def main() -> None:
             "stop_step": validation_callback.stop_step,
             "best_step": validation_callback.best_step,
             "best_score": list(validation_callback.best_score) if validation_callback.best_step is not None else None,
+            "best_lift_step": validation_callback.best_lift_step,
             "obs_mode": obs_mode,
             "eval_workers": eval_workers,
             "gamma": float(model.gamma),
