@@ -151,11 +151,11 @@ def test_scripted_trajectory_levels_and_return(successful_trajectory) -> None:
     for stage in range(N_STAGES):
         assert Potential(stage, {"term": 0.0}).value == pytest.approx(stage / N_STAGES)
         assert Potential(stage, {"term": 1.0}).value == pytest.approx((stage + 1) / N_STAGES)
-    # B8: the two-jaw approach climbs while the open jaws come down around the cube and peaks on the
-    # last step before the cube centre is between the jaws.
-    approach = [info["potential_terms"]["approach"] for _, info in success if info["stage_idx"] == 0]
+    # B8/v18: the open two-jaw approach climbs while the open jaws come down around the cube and
+    # peaks on the last step before the cube centre is between the jaws.
+    approach = [info["potential_terms"]["open_approach"] for _, info in success if info["stage_idx"] == 0]
     first_close = next(i for i, (_, info) in enumerate(success) if info["stage_idx"] == 1)
-    assert len(approach) == first_close and approach[-1] == max(approach) > 0.8
+    assert len(approach) == first_close and approach[-1] == max(approach) > approach[0]
     # Simultaneous-contact substeps: 0 without a both-jaw step, at most the 25 physics substeps.
     for _, info in success:
         assert (info["both_jaw_substeps"] > 0) == info["both_jaws"]
@@ -366,9 +366,10 @@ def test_approach_keeps_pointing_at_the_cube_and_stays_positive() -> None:
     def at(distance):
         return _observe(potential, judge, distance=distance)
 
-    assert at(0.0).terms["approach"] == pytest.approx(1.0)
-    assert at(0.1).terms["approach"] == pytest.approx(0.5)
-    assert at(0.2).terms["approach"] == pytest.approx(closeness(0.2, 0.1)) == pytest.approx(1 / 3)
+    # grip 0 is half open in this (-1, 1) range: open_approach = closeness * 0.5 (v18).
+    assert at(0.0).terms["open_approach"] == pytest.approx(0.5)
+    assert at(0.1).terms["open_approach"] == pytest.approx(0.25)
+    assert at(0.2).terms["open_approach"] == pytest.approx(closeness(0.2, 0.1) * 0.5) == pytest.approx(1 / 6)
     assert 0.0 < at(0.3).value < at(0.2).value < at(0.1).value < at(0.0).value <= 1.0 / N_STAGES
 
 
@@ -514,7 +515,7 @@ def test_jaws_pressed_on_the_top_face_do_not_score_as_a_side_grasp() -> None:
     assert np.all(np.isinf(side_face_distances(on_top_plus, HALF)))
     assert pair_distance(side_face_distances(on_top_plus, HALF), side_face_distances(on_top_minus, HALF)) == np.inf
     potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
-    assert _observe(potential, PickPlaceJudge(), distance=np.inf).terms["approach"] == 0.0
+    assert _observe(potential, PickPlaceJudge(), distance=np.inf).terms["open_approach"] == 0.0
     # Jaws hanging past the edges, beside the faces, still count.
     beside = _jaw_pad([CUBE_HALF + inset, 0, CUBE_HALF], 0)
     assert side_face_distances(beside, HALF)[0, 0] == pytest.approx(inset)
@@ -557,16 +558,18 @@ def test_env_pair_distance_matches_every_jaw_vertex_and_cube_symmetry() -> None:
         env.close()
 
 
-def test_stage_zero_pays_an_open_gripper_so_parking_closed_is_not_near_the_top() -> None:
-    """v17: v16 teachers parked with the jaws closed ~20 mm from the cube at approach ~0.8."""
+def test_stage_zero_needs_open_jaws_around_the_cube() -> None:
+    """v18: v16 parked closed ~20 mm from the cube; v17 (mean of the terms) opened at once and hovered
+    far above it. The product scores only open jaws that are also close."""
     judge = PickPlaceJudge()
     potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0)
-    closed = _observe(potential, judge, distance=0.025, grip=-1.0)
-    opened = _observe(potential, judge, distance=0.025, grip=1.0)
-    assert set(closed.terms) == {"approach", "opening"}
-    assert closed.terms["opening"] == 0.0 and opened.terms["opening"] == 1.0
-    assert opened.value - closed.value == pytest.approx(0.5 / N_STAGES)
-    # Closed and close scores below open and farther: opening is worth approaching later.
-    assert closed.value < _observe(potential, judge, distance=0.05, grip=1.0).value
-    # Still strictly inside the stage-0 band, below every stage-1 state.
-    assert 0.0 < closed.value < opened.value < 1.0 / N_STAGES
+    closed_near = _observe(potential, judge, distance=0.0, grip=-1.0)
+    open_far = _observe(potential, judge, distance=0.3, grip=1.0)
+    open_near = _observe(potential, judge, distance=0.01, grip=1.0)
+    assert set(closed_near.terms) == {"open_approach"}
+    assert closed_near.terms["open_approach"] == 0.0
+    assert open_far.terms["open_approach"] == pytest.approx(closeness(0.3, 0.1))
+    # Both halves are needed: halving either the opening or the closeness halves the score.
+    half_open = _observe(potential, judge, distance=0.01, grip=0.0)
+    assert half_open.terms["open_approach"] == pytest.approx(open_near.terms["open_approach"] / 2)
+    assert closed_near.value < open_far.value < open_near.value < 1.0 / N_STAGES

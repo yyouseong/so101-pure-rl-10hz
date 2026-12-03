@@ -9,7 +9,7 @@ from .judge import PickPlaceJudge
 from .kinematics import CUBE_HALF, TARGET_XY
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v17"
+REWARD_VERSION = "v18"
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
 N_STAGES = 4  # approach, close, carry, release
@@ -137,7 +137,7 @@ class PickPlacePotential:
     the level at once (a stage cannot be banked and then abandoned).
 
     1 approach  until the cube centre is between the jaws:  closeness(e_pair, its value at the ready pose),
-                                                             opening fraction of the MJCF gripper range (v17)
+                                                             times the opening fraction of the MJCF gripper range (v18)
     2 close     until both jaws hold the cube:              closing fraction of the MJCF gripper range,
                                                              antipodal alignment of the jaws to the cube faces
     3 carry     while both jaws hold it or it is lifted:    lifted (0 / 1), closeness(3-D distance to the
@@ -214,15 +214,14 @@ class PickPlacePotential:
                 "align": antipodal_alignment(closing_axis, cube_rot),
             })
         # Evaluated only in stage 0: the jaw meshes are the most expensive geometry of the step.
-        # v17: the open fraction of the MJCF gripper range is a second stage-0 term. v16 teachers
-        # parked with the gripper fully closed 15-40 mm from the cube: e_pair measured through the
-        # cube still gave approach ~0.8, and opening to reach stage 1 first lowered the level.
-        # Meta-World's pick-place reaching reward likewise scores the gripper opening with caging.
+        # v18: stage 0 is the product of the two-jaw approach and the open fraction of the MJCF
+        # gripper range. v16 parked closed 15-40 mm from the cube (approach ~0.8). v17 averaged the
+        # two terms: its teachers opened fully at once, took the free half of the band and hovered
+        # 100-260 mm above the cube. With the product, only open jaws around the cube score high,
+        # and closed jaws or open jaws far away score low (Meta-World pick-place caging x opening).
         span = max(self.grip_upper - self.grip_lower, np.finfo(float).eps)
-        return Potential(0, {
-            "approach": closeness(pair_distance(), self.d0),
-            "opening": _unit((grip - self.grip_lower) / span),
-        })
+        opening = _unit((grip - self.grip_lower) / span)
+        return Potential(0, {"open_approach": closeness(pair_distance(), self.d0) * opening})
 
 
 class ReleaseDisplacementMonitor:
