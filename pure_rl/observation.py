@@ -30,7 +30,11 @@ HS1_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs1"
 HS2_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs2"
 # hs3 enters stage 2 on a straddle as well, so its teachers are kept apart from hs2 too.
 HS3_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs3"
-_HS_TEACHER_VERSIONS = {"hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION}
+# hs4 changes the stage-2 score, so its teachers are kept apart from hs3 too.
+HS4_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs4"
+_HS_TEACHER_VERSIONS = {
+    "hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION, "hs4": HS4_TEACHER_ENV_VERSION,
+}
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
 _CUBE_XY_HIGH = np.array([CUBE_X[1], CUBE_Y[1]])
