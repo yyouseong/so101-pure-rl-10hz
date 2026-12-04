@@ -25,8 +25,9 @@ from .reward import (
 )
 from .reward_hs1 import HS1_VERSION, HS1State, HandSetPotential
 from .reward_hs2 import HS2_VERSION, StableGraspPotential
+from .reward_hs3 import HS3_VERSION, StraddlePotential, cube_straddled
 
-HS_VERSIONS = (HS1_VERSION, HS2_VERSION)  # Hand-set staged rewards (HS1State interface)
+HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION)  # Hand-set staged rewards (HS1State interface)
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -248,8 +249,9 @@ class PureRLPickPlace20HzEnv(gym.Env):
         if not np.isfinite(e_pair0):
             raise RuntimeError("Ready pose must give a finite two-jaw approach distance")
         if self.reward_version in HS_VERSIONS:
-            # hs1 / hs2: hand-set constants in the reward only (pure_rl/reward_hs1.py, reward_hs2.py).
-            potential_cls = StableGraspPotential if self.reward_version == HS2_VERSION else HandSetPotential
+            # hs1 / hs2 / hs3: hand-set constants in the reward only (pure_rl/reward_hs1.py, _hs2, _hs3).
+            potential_cls = {HS2_VERSION: StableGraspPotential, HS3_VERSION: StraddlePotential}.get(
+                self.reward_version, HandSetPotential)
             self._potential = potential_cls(
                 self._step_contacts.board_top,
                 self.action_interface.ranges[-1, 1],
@@ -306,8 +308,12 @@ class PureRLPickPlace20HzEnv(gym.Env):
         mujoco.mj_collision(self.model, self.data)
         contacts = self.mon.contacts(self.data)
         if self.reward_version in SAME_SAMPLE_VERSIONS + HS_VERSIONS:
-            # v21 also needs the cube inside the jaw wedge at the pose the archive will restore.
-            return contacts["fixed"] and contacts["moving"] and self.mon.cube_between_jaws(self.data)
+            # v21 also needs the cube inside the jaw wedge at the pose the archive will restore;
+            # hs3 also accepts the jaws straddling the cube (reward_hs3.cube_straddled).
+            inside = self.mon.cube_between_jaws(self.data) or (
+                self.reward_version == HS3_VERSION
+                and cube_straddled(self._gripperframe(), self._moving_fingertip(), self._cube_pos()))
+            return contacts["fixed"] and contacts["moving"] and inside
         return contacts["fixed"] and contacts["moving"]
 
     def _restore(self, stage: int, snapshot: tuple[np.ndarray, dict[str, Any], np.ndarray]):
