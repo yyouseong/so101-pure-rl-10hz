@@ -2,6 +2,8 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
+맨 위 절부터 최근 실험입니다(hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. 제약 예외 hs1은 `pure_rl/config_hs1.yaml`로만 씁니다. 학습은 CPU로만 합니다.
+
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
 
 ## 제약 예외 실험 hs1 — 우리가 정한 상수로 만든 보상 (`reward-hs1-handset`)
@@ -364,9 +366,9 @@ PYTHONPATH=. python -m pure_rl.diagnose_grasp --policy outputs/teacher_v20ctl_pi
 - `v20-fit` 실험군: 이번 비교에서 제외.
 - 공개 벤치마크의 힘·각도 임계값, 스크립트, 시연: 적용하지 않음.
 
-## 다음 실험 v20 — 정식 lift 전 파지 유지 보상 (`reward-v20-enclosed-hold`)
+## v20 — 정식 lift 전 파지 유지 보상 (`reward-v20-enclosed-hold`, PR #5 병합, 기록)
 
-v20은 초안의 유지 보간에 "큐브가 집게 사이에 있을 때만 파지로 센다"는 조건을 더한 버전이다. `pure_rl/config.yaml`의 기본 `reward_version`이 `v20`이다. 학습은 이 서버가 아닌 다른 PC에서 한다.
+v20은 초안의 유지 보간에 "큐브가 집게 사이에 있을 때만 파지로 센다"는 조건을 더한 버전이다. 당시 `pure_rl/config.yaml`의 기본 `reward_version`이 `v20`이었다(지금은 v21이고, v20은 `reward_version: v20`으로 고르는 대조군이다). 학습은 이 서버가 아닌 다른 PC에서 한다.
 
 ### 30만 step 비교 결과 (2026-12-04)
 
@@ -457,7 +459,7 @@ v20에 0단계 점수 `approach × fit`을 더한다. `fit = min(집게 끝 간�
 - v19는 여전히 바깥 접촉에 점수를 준다.
 - `v20-fit`의 `fit`은 큐브 폭에서 1로 멈춘다.
 
-### 다른 PC에서 실행
+### 다른 PC에서 실행 (당시 v20 pilot 명령. 지금은 위 v21 절의 명령을 쓴다)
 
 ```bash
 git clone -b reward-v20-enclosed-hold https://github.com/yyouseong/so101-pure-rl-10hz.git && cd so101-pure-rl-10hz
@@ -511,12 +513,12 @@ v16 수정판 진단에서는 양쪽 접촉 140 step 모두 step 끝에서 큐�
 
 후속안에서 쓰는 값은 기존 `FRAME_SKIP`, PDF 큐브 크기, MJCF 형상과 접촉 사실에서 가져온다. 변경 범위는 교사 보상·진단과 교사용 상태 저장이다. 실험에서는 동일한 week11 제어·학습 설정과 학생 관측, 기존 lift 판정과 PDF의 해제·2초 유지·30초 제한을 사용한다. 공개 벤치마크의 힘·각도 임계값, 동작 스크립트나 시연은 적용 범위에서 제외한다. 공식 seed `0–9`는 최종 평가에 사용한다.
 
-## v19 파지 후 들어 올리기 실험 (`reward-v19-lift`)
+## v19 파지 후 들어 올리기 실험 (`reward-v19-lift`, 기록)
 
 - 대조군은 v16 수정판(`108b797`)이다. 이 브랜치는 2단계에서 정식 lift 전 `lifted` 항 하나를 바꾼다. 각 정책 step에서 **두 집게가 동시에 큐브에 닿고 큐브가 작업판에서 떨어져 있던 물리 substep 수 / `FRAME_SKIP`**를 쓴다. 기존 2단계 평균을 적용하므로 정식 lift 이후 운반 점수와 PDF 판정은 기존 식을 사용한다.
 - 근거는 v16 수정판의 lift 후보 2개를 DEV 100–109에서 clean·latency로 평가한 결과다. 40회에서 동시 접촉 substep 5,998개 중 작업판에서 떨어진 것은 161개였다. 잠깐 뜬 장면은 있었지만 정식 lift에 도달하지 못한 회차는 13회였다.
 - v18(`37ba2e2`, 원격 `main`의 병합 `a92f31f`)은 v16 수정판의 0단계에서 접근 점수와 그리퍼 개방 비율을 곱한다. v18과 v19는 각각 별도 worktree에서 학습한다.
-- 이 코드에서 실험을 재현할 때는 `pure_rl/config.yaml`의 `reward_version`으로 선택한다. 기본값 `v19`는 v16 수정판의 접근 항과 부분 lift 보상을 사용한다. `v18`은 개방을 반영한 접근 항과 기존 lift 보상을 사용한다. 별도 YAML 파일을 쓸 때는 학습과 평가 모두 `--config <파일>`을 전달한다. 선택한 버전은 `run_config.yaml`과 평가 메타데이터에 기록된다.
+- 이 코드에서 실험을 재현할 때는 `pure_rl/config.yaml`의 `reward_version`으로 선택한다. 당시 기본값 `v19`는 v16 수정판의 접근 항과 부분 lift 보상을 사용한다(지금 기본값은 v21). `v18`은 개방을 반영한 접근 항과 기존 lift 보상을 사용한다. 별도 YAML 파일을 쓸 때는 학습과 평가 모두 `--config <파일>`을 전달한다. 선택한 버전은 `run_config.yaml`과 평가 메타데이터에 기록된다.
 
 | 실행 | 코드 | 학습 seed | 확인할 값 |
 |---|---|---|---|
@@ -528,7 +530,7 @@ v16 수정판 진단에서는 양쪽 접촉 140 step 모두 step 끝에서 큐�
 
 비교에는 DEV seed 100–129의 `history.csv`에서 동일한 `validation_target`을 사용한다. v19의 `airborne_grasp_rate`는 양쪽으로 잡은 채 잠깐이라도 작업판에서 떨어진 회차 비율이며, `peak_airborne_grasp_frac`는 각 회차에서 가장 길었던 step의 비율을 평균한 값이다. `lift_rate`는 기존 정식 lift 판정으로 비교한다. 공식 seed 0–9는 최종 영상에 사용한다.
 
-## 보상 v17 (`reward-v17`, 5be4b8b)
+## 보상 v17 (`reward-v17`, 5be4b8b, 기록)
 
 - 기준은 `v16-judge-diagnostics` 브랜치(`108b797`: PDF substep 유지 판정, 파지를 확인한 뒤 2단계 상태 저장)다. v17은 0단계 점수만 바꾼다.
 - **진단:** v16 950k 체크포인트(seed 20036, 20048)를 DEV 100–109 clean으로 돌렸다. 정책은 그리퍼를 끝까지 닫은 채(−0.175 rad, MJCF 하한) 600 step 대부분을 큐브에서 15–40 mm 떨어져 머물렀다. 1단계에는 거의 들어가지 않았다.
@@ -545,7 +547,7 @@ PYTHONPATH=. nohup /home/yys_server/emb/so101-pick-place-rl/.venv/bin/python -m 
 - 당시 함께 실행한 버전은 v16(`b8-pair-approach`, 코어 12–47)과 v16ph(`v16-judge-diagnostics`, 코어 68–103)였다. v14(약 1.07M)와 v15(약 1.05M)는 lift 0%로 중단했다.
 - **비교:** v17과 v16ph를 같은 seed, 같은 step끼리 비교한다. 다른 것은 0단계 점수뿐이다. 1단계 진입(검증 최고 단계), 양쪽 집게 접촉 substep 비율, 파지, lift를 본다.
 
-## v16 판정·진단 수정판 (`v16-judge-diagnostics`)
+## v16 판정·진단 수정판 (`v16-judge-diagnostics`, 기록. 판정·저장 재확인은 현재 코드에 남아 있음)
 
 - v14와 v16의 같은 750,060-step 체크포인트 3쌍을 수정된 판정기로 비교했다. DEV 100–129의 clean·latency 합계에서 v14는 양쪽 집게 접촉 4/180, lift 0/180이었다. v16은 접촉 114/180, lift 1/180이었다. 양쪽 집게가 닿은 step에서도 접촉은 평균적으로 물리 substep의 약 42% 동안 유지됐다. 두 버전 모두 성공은 0/180이었다. 재평가 기록은 `outputs/dev_pair_750060/`에 있다.
 - DEV 100–109의 v16 접촉 추적에서 최초 양쪽 접촉 38회 중 17회는 해당 step이 끝난 자세에서 양쪽 접촉이 끊겨 있었다. 새 학습은 2단계 방문 상태를 저장하기 전에 저장할 자세에서 두 집게의 큐브 접촉을 다시 확인한다. 이 변경의 효과를 따로 비교할 때는 대조군에서 `training.confirm_grasp_at_archive: false`를 사용한다.
@@ -559,17 +561,19 @@ PYTHONPATH=. nohup /home/yys_server/emb/so101-pick-place-rl/.venv/bin/python -m 
 - 학습 시작: 준비 자세 또는 "정책이 단계에 처음 들어간 순간의 저장 상태"(Go-Explore)에서 균등하게 시작합니다.
   `pure_rl/config.yaml`의 `training.visited_state_resets: true`. 검증·Gate·최종 영상은 항상 준비 자세에서 시작합니다.
 - 준비 자세: week6 lecture.md FK 예시 관절값(0, -0.80, 0.60, 1.20, 0)과 week11 그리퍼 0.2 rad.
-- **기존 실행 (128코어 서버, CPU만 사용):**
+- **기존 실행 (128코어 서버, CPU만 사용, 당시 기록):** v13은 비교용으로만 돌렸고, v14(약 1.07M)와 v15(약 1.05M)는 lift 0%로 중단했다.
   - v13 교사 3개 `teacher_v13_s20000`, `_s20012`, `_s20024` (22:40 시작, 코드 `6aa22c5`). 200k에서 성공·lift 0%, 충돌 60–100%라 실패 양상이지만 비교용으로 계속 돌립니다.
   - v14 교사 3개 `teacher_v14_s20036`, `_s20048`, `_s20060` (23:30 시작, 코드 `6d5ebfe`, main checkout). env worker 코어가 v13(32–67)과 겹치지 않도록 seed를 36 뒤에서 시작했습니다(68–103).
   - v15 교사 3개 `teacher_v15_s20072`, `_s20084`, `_s20096` (12-04 00:20경 시작, `../so101-pure-rl-10hz-b7`, 브랜치 `b7-fixes` `8ad6150`, B7 적용). 코어 104–127, 0–11.
   - v16 교사 3개 `teacher_v16_s20036`, `_s20048`, `_s20060` (12-04 00:45경 시작, `../so101-pure-rl-10hz-b8`, 브랜치 `b8-pair-approach` `695cdf7`, B8 적용). v14와 같은 seed이고 `--core-offset -56`으로 코어 12–47을 씁니다.
   - 모두 50k step마다 DEV seed 100–129에서 clean·latency로 검증합니다(`--val-offset 50000`).
-- **v14 300k 확인 완료.** DEV에서 세 교사 모두 lift와 성공이 0%였고, 모든 조건의 평균 최고 단계가 0이었습니다. seed 20036은 clean·latency 둘 다 충돌 0%였습니다. 지금은 v14를 대조군으로 두고 B8(v16)을 비교하고 있습니다.
+- **v14 300k 확인 완료.** DEV에서 세 교사 모두 lift와 성공이 0%였고, 모든 조건의 평균 최고 단계가 0이었습니다. seed 20036은 clean·latency 둘 다 충돌 0%였습니다. 당시에는 v14를 대조군으로 두고 B8(v16)을 비교했습니다.
 
-## 현재 대조군 보상 (`pure_rl/reward.py`, `REWARD_VERSION` v14)
+## v14 보상 (기록, 당시 대조군)
 
-매 스텝 `r = L + b`입니다. 기본 점수 `L`은 `(현재 단계 번호 + 그 단계 항의 평균) / 4`입니다. 현재 상태와 판정기 래치(`lifted`, `resting_inside`)로 단계를 정하므로 조건을 벗어나면 점수도 내려갑니다. 유효한 성공에는 `b = +100`, 장애물 충돌·작업 영역 이탈에는 `b = −100`을 적용합니다. 로봇의 작업판 접촉은 `L`만 받고 종료하며 검증에서는 충돌로 집계합니다. [대조군 보상 B5](redesign_plan.md#b5-대조군-보상-pure_rlrewardpy-reward_version-v14)
+현재 코드에는 v14·v16 버전이 없습니다. 단계 구조와 종료 보상은 v21도 같고, 0단계는 아래 v16 접근 항, 정식 lift 전 2단계 진입은 v21의 같은 샘플 감싼 파지로 바뀌었습니다(맨 위 v21 절).
+
+매 스텝 `r = L + b`입니다. 기본 점수 `L`은 `(현재 단계 번호 + 그 단계 항의 평균) / 4`입니다. 현재 상태와 판정기 래치(`lifted`, `resting_inside`)로 단계를 정하므로 조건을 벗어나면 점수도 내려갑니다. 유효한 성공에는 `b = +100`, 장애물 충돌·작업 영역 이탈에는 `b = −100`을 적용합니다. 로봇의 작업판 접촉은 `L`만 받고 종료하며 검증에서는 충돌로 집계합니다. [B5](redesign_plan.md#b5-v14-보상-기록-공통-구조는-현재-v21도-같음)
 
 | 단계 | 조건 | 항 (각 0~1) |
 |---|---|---|
@@ -594,14 +598,14 @@ v13까지의 진행 보상 k(Φ'−Φ), 놓은 뒤 밀림 감점(지금은 `rele
 ## 다른 PC에서 시작하기
 ```bash
 git clone https://github.com/yyouseong/so101-pure-rl-10hz.git && cd so101-pure-rl-10hz
-git checkout reward-v19-lift
+git checkout reward-v21-same-sample     # PR #6 병합 후에는 main
 python -m venv .venv && source .venv/bin/activate      # 또는 conda (Python 3.10+)
 pip install -r requirements.txt pytest
 MUJOCO_GL=egl PYTHONPATH=. python -m pytest -q tests
 python -m pure_rl.inspect_environment                            # 기본 설정의 보상 버전 및 관측 확인
 ```
 - `outputs/`는 git에 없습니다. MJCF 바이너리 캐시(`outputs/model_cache/`)는 첫 실행 때 자동으로 다시 만듭니다.
-- v10–v13 체크포인트는 옮기지 않아도 됩니다. 보상이 바뀌어 이어서 학습하지 않고, v14는 처음부터 학습합니다.
+- 예전 체크포인트(v10–v20)는 옮기지 않아도 됩니다. 보상이 바뀌어 이어서 학습하지 않고, 새 버전은 처음부터 학습합니다.
 
 ### 자원 맞추기 (`pure_rl/config.yaml`의 `training` 절)
 | 항목 | 서버 값(EPYC 9554 128스레드, 755 GB) | i7-12700 PC(7.6 GB)라면 | 정하는 법 |
@@ -623,7 +627,10 @@ PYTHONPATH=. timeout 180 python -m pure_rl.train --obs-mode privileged --seed 20
 grep Progress "outputs/$smoke_run.log" | tail -1
 ```
 
-### v14 대조군 재현 예시
+### v14 대조군 재현 예시 (기록)
+
+지금 이 명령은 기본 설정(v21)으로 학습합니다. v14 자체를 재현하려면 v14 코드(`6d5ebfe`)를 checkout해야 합니다. 명령 형식은 그대로 쓸 수 있습니다.
+
 ```bash
 mkdir -p outputs
 PYTHONPATH=. nohup python -m pure_rl.train --obs-mode privileged --seed 20036 \
@@ -641,13 +648,16 @@ done
 
 ### 진행 확인
 ```bash
-run=teacher_v14_s20036
+run=teacher_v21_pilot_s20060
 grep Progress "outputs/$run.log" | tail -1
 column -s, -t < "outputs/$run/evaluations/history.csv"
 pgrep -af "[p]ure_rl.train.*--run-name $run" | head -1
 ```
 
-### 다음 비교와 판단 기준
+### v16 비교 당시의 판단 기준 (기록)
+
+아래는 v14 대 v16 비교 때의 기준입니다. 지금의 판단 기준은 맨 위 v21 절에 있습니다. 300k 진단·1M go/no-go·B9 순서는 지금도 같습니다.
+
 
 - [B8 접근 보상](redesign_plan.md#b8-양쪽-집게-접근-보상-적용-v16-695cdf7)은 v16으로 구현했고, v14와 같은 seed `20036`, `20048`, `20060`에서 처음부터 학습하고 있습니다. 첫 비교에서 바꾸는 항은 0단계 접근 거리입니다.
 - v16과 v14는 같은 seed끼리 같은 step에서 비교합니다. 300k에는 파지와 첫 lift, 1M과 최종에는 lift와 성공을 봅니다. 바닥 접촉(`robot_floor`) 비율과 `mean_both_jaw_substep_frac`도 함께 봅니다.
@@ -656,7 +666,7 @@ pgrep -af "[p]ure_rl.train.*--run-name $run" | head -1
 - **1M 판단**은 두 DEV 조건 중 하나라도 lift 10% 미만이면 `go_no_go.flag`를 보고 중단 여부를 결정합니다. 자동 조기 종료는 clean·latency 각 30회가 모두 성공할 때입니다.
 - 준비 자세 DEV에서 lift가 반복되면 [B9 운반 항](redesign_plan.md#b9-들어-올림-이후를-포함한-권장-보상식-미적용)을 비교합니다. 목표에 놓기가 반복되면 같은 성공 판정에서 B9 해제 항을 별도로 비교합니다.
 
-## 참고: 이 PC에서의 실행 (i7-12700, WSL 7.6 GB)
+## 참고: i7-12700 PC(WSL 7.6 GB)에서의 실행
 ```bash
 pip install -r requirements.txt pytest
 MUJOCO_GL=egl PYTHONPATH=. python -m pytest -q tests
