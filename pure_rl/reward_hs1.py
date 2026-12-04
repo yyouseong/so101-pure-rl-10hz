@@ -1,8 +1,9 @@
-"""Reward hs1 (hand-set shaping): the one reward version allowed to use hand-chosen constants.
+"""Reward hs1 (hand-set shaping): a staged reward built from hand-chosen constants.
 
-CONSTRAINT EXCEPTION (user decision 2026-12-04). Every v-series reward takes its values only from the
-course material, simulator facts or nothing. hs1 breaks that rule inside this reward function only:
-the constants below are our own choices. Everything else keeps the course values: the PDF success
+Reward constants are allowed (course TA answer 2026-12-04; user decision
+2026-12-04): constants chosen while designing a reward are normal RL practice. hs1 started as a
+constraint exception and is now a regular reward version. The constants below are our own choices
+and live in this reward function only. Everything else keeps the course values: the PDF success
 judge, termination, the +-100 outcome terms, the week11 action interface and its hard limits, the
 ready pose, and the observations. No action is scripted or precomputed; every behaviour below is
 induced through the reward alone, and no constant limits what the policy may command.

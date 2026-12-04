@@ -23,7 +23,7 @@ OBSERVATION_VERSION = "v3"
 ACTOR_ENV_VERSION = f"pure_rl_6dof_20hz_{OBSERVATION_VERSION}"
 # The teacher's grip vector changed with the moving_fingertip reference.
 TEACHER_ENV_VERSION = "pure_rl_6dof_20hz_teacher_v8"
-# hs1 (constraint-exception reward) stores its lift-peak latch in the d_lift slot, so its teachers
+# hs1 (hand-set reward) stores its lift-peak latch in the d_lift slot, so its teachers
 # carry their own version and never mix with v-series environments.
 HS1_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs1"
 OBS_MODES = ("actor", "privileged")

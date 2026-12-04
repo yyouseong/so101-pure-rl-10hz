@@ -245,7 +245,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         if not np.isfinite(e_pair0):
             raise RuntimeError("Ready pose must give a finite two-jaw approach distance")
         if self.reward_version == HS1_VERSION:
-            # Constraint exception: hand-set constants in the reward only (pure_rl/reward_hs1.py).
+            # hs1: hand-set constants in the reward only (pure_rl/reward_hs1.py).
             self._potential = HandSetPotential(
                 self._step_contacts.board_top,
                 self.action_interface.ranges[-1, 1],

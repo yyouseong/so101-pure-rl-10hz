@@ -1,4 +1,4 @@
-"""hs1 (hand-set shaping, the constraint-exception reward): constants, stage gates, compliance bonus."""
+"""hs1 (hand-set shaping, hand-set reward constants): constants, stage gates, compliance bonus."""
 
 from __future__ import annotations
 
