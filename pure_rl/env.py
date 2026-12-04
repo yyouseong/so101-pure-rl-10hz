@@ -13,7 +13,7 @@ import yaml
 from gymnasium import spaces
 
 from . import DEFAULT_CONFIG_PATH, PROJECT_ROOT
-from .action import ACTION_DIM, DRIVER_CONTROL_HZ, FRAME_SKIP, JOINT_NAMES, READY_QPOS, ActionInterface, driver_rate_limit
+from .action import ACTION_DIM, DRIVER_CONTROL_HZ, FRAME_SKIP, JOINT_NAMES, READY_QPOS, ActionInterface, configured_collision_rejection, driver_rate_limit
 from .judge import PickPlaceJudge, SimStepContacts, StepFacts, cube_xy_in_workspace, target_contains_bottom
 from .kinematics import SPAWN_X, SPAWN_Y, JawFaceDistances, SceneMonitor
 from .latency import DRConfig
@@ -71,7 +71,10 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.config_path = None if config_path is None else str(Path(config_path).resolve())
         self.full_config = load_config(config_path)
         self.reward_version = configured_reward_version(self.full_config)
-        self.environment_version = expected_version_for_obs_mode(obs_mode, self.reward_version)
+        self.collision_rejection = configured_collision_rejection(self.full_config)
+        self.environment_version = expected_version_for_obs_mode(
+            obs_mode, self.reward_version, self.collision_rejection
+        )
         self.gamma = float(self.full_config["training"]["gamma"])
         xml = self.full_config["task"]["model_xml"]
         self.model_xml_path = Path(model_xml_path or PROJECT_ROOT / xml).resolve()
@@ -85,7 +88,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.max_steps = MAX_STEPS
         self.model = load_model(self.model_xml_path)
         self.data = mujoco.MjData(self.model)
-        self.action_interface = ActionInterface(self.model)
+        self.action_interface = ActionInterface(self.model, collision_rejection=self.collision_rejection)
         self.mon = SceneMonitor(self.model)
         self._step_contacts = SimStepContacts(self.mon)
         # Week11 lecture 3.3 identifies this site on the moving jaw as the observation reference.

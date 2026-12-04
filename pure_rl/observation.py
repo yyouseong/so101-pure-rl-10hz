@@ -32,12 +32,21 @@ _CUBE_XY_HIGH = np.array([CUBE_X[1], CUBE_Y[1]])
 _CUBE_SPEED_SCALE = ACTION_SCALE_XYZ_M / DT  # Week11 displacement per control step
 
 
-def expected_version_for_obs_mode(obs_mode: str, reward_version: str | None = None) -> str:
+# Without the action interface's collision rejection the same action moves the robot differently,
+# so policies trained that way carry their own version and never mix with the default ones.
+NO_COLLISION_REJECTION_SUFFIX = "_nocol"
+
+
+def expected_version_for_obs_mode(
+    obs_mode: str, reward_version: str | None = None, collision_rejection: bool = True
+) -> str:
     if obs_mode not in OBS_MODES:
         raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
     if obs_mode == "actor":
-        return ACTOR_ENV_VERSION
-    return HS1_TEACHER_ENV_VERSION if reward_version == "hs1" else TEACHER_ENV_VERSION
+        version = ACTOR_ENV_VERSION
+    else:
+        version = HS1_TEACHER_ENV_VERSION if reward_version == "hs1" else TEACHER_ENV_VERSION
+    return version if collision_rejection else version + NO_COLLISION_REJECTION_SUFFIX
 
 
 def obs_size_for_obs_mode(obs_mode: str) -> int:

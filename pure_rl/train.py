@@ -22,6 +22,7 @@ import numpy as np
 import yaml
 
 from . import PROJECT_ROOT
+from .action import configured_collision_rejection
 from .reward import configured_reward_version
 from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
 from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
@@ -152,11 +153,12 @@ def main() -> None:
     config = load_config(args.config)
     try:
         reward_version = configured_reward_version(config)
+        collision_rejection = configured_collision_rejection(config)
     except ValueError as exc:
         parser.error(str(exc))
     training = config["training"]
     obs_mode = str(args.obs_mode)
-    env_version = expected_version_for_obs_mode(obs_mode, reward_version)
+    env_version = expected_version_for_obs_mode(obs_mode, reward_version, collision_rejection)
 
     total_steps = int(args.steps or training["total_timesteps"])
     seed = int(training["seed"] if args.seed is None else args.seed)

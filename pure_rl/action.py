@@ -7,6 +7,8 @@ Action (6D, each in [-1, 1]):
 Every constant below comes from the course material; the source is noted next to it.
 No task logic lives here: the module only maps a policy action to a joint target and refuses a
 target whose pose would touch the environment (simulator collision query, no distance margin).
+That collision rejection is our own layer (v11), not week11's; ``task.collision_rejection: false``
+in the config turns it off (branch reward-hs1-nocol), leaving the week11 IK retry and limits.
 """
 
 from __future__ import annotations
@@ -51,6 +53,15 @@ DRIVER_MAX_VEL_RAD_S = np.array([1.0, 1.0, 1.0, 1.5, 2.0, 2.0], dtype=np.float64
 DRIVER_CONTROL_HZ = 100.0
 
 
+def configured_collision_rejection(config: dict) -> bool:
+    """``task.collision_rejection`` (default on). Off: the policy's move is never cut for touching
+    the environment; floor contact then only ends the episode, as the judge rules."""
+    value = config.get("task", {}).get("collision_rejection", True)
+    if not isinstance(value, bool):
+        raise ValueError(f"task.collision_rejection must be true or false; got {value!r}")
+    return value
+
+
 @dataclass
 class ActionResult:
     q_target: np.ndarray  # 6 joint targets sent to the driver
@@ -62,8 +73,9 @@ class ActionResult:
 class ActionInterface:
     """Maps a 6D policy action to joint targets with week11 IK and a simulator collision check."""
 
-    def __init__(self, model: mujoco.MjModel) -> None:
+    def __init__(self, model: mujoco.MjModel, *, collision_rejection: bool = True) -> None:
         self.model = model
+        self.collision_rejection = bool(collision_rejection)
         self._ik_data = mujoco.MjData(model)
         self._col_data = mujoco.MjData(model)
         self.jid = [int(model.joint(n).id) for n in JOINT_NAMES]
@@ -151,8 +163,10 @@ class ActionInterface:
         """Query the target and every week6 driver command of the next control step.
 
         The driver rate-limits each joint separately, so the commanded path leaves the straight
-        IK path and can dip below a contact-free target.
+        IK path and can dip below a contact-free target. Always False with collision rejection off.
         """
+        if not self.collision_rejection:
+            return False
         if self.touches_environment(qpos, q_target):
             return True
         command = np.asarray(q_command, dtype=np.float64)

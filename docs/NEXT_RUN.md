@@ -36,6 +36,14 @@
 
 `action.py`는 IK 목표와 다음 step의 드라이버 경로가 바닥·모니터·프레임에 닿으면 요청 이동을 1, 0.5, 0.25, 0.125배로 줄이고, 모두 닿으면 위치 관절을 멈춘다. 재시도 배율·IK 오차 한계·작업 영역·관절 변화 한계는 week11 값이지만, 환경 충돌 검사는 v11에서 우리가 넣은 것이다(week11 자료·PDF에는 없다). 정책 행동을 바꾸는 층이라 개입 정도를 쟀다. hs1 1.4M 체크포인트, clean 10회(5,639 step): 충돌 거부 0회, IK 거부 0회, 집게 끝이 판 위 30 mm 이하인 2,080 step에서도 0회. 바닥 접촉은 1회로, 이 층을 통과한 뒤 물리적으로 닿았다. 결과에 영향이 없어 그대로 둔다. 충돌 검사를 끈 대조 버전은 브랜치 `reward-hs1-nocol`(`pure_rl/config_hs1_nocol.yaml`)에 따로 저장했다(학습은 하지 않았다).
 
+#### 충돌 거부를 끈 대조 버전 (`reward-hs1-nocol`, 이 브랜치)
+
+- 설정: `pure_rl/config_hs1_nocol.yaml` = `config_hs1.yaml` + `task.collision_rejection: false`. 보상은 hs1 그대로다.
+- `ActionInterface(collision_rejection=False)`: 환경 충돌 검사를 건너뛴다. week11의 IK 오차 재시도(1, 0.5, 0.25, 0.125배), IK 실패 시 위치 관절 유지, 작업 영역, 관절 변화 한계는 그대로다. 바닥에 닿는 이동도 실행되고, 바닥 접촉은 판정대로 회차를 끝낸다. 실제 로봇 제어기도 같은 설정을 따르므로, 실물에서는 따로 안전장치가 필요하다.
+- 같은 행동이 다르게 움직이므로 정책 버전에 `_nocol`이 붙는다(교사 `pure_rl_6dof_20hz_teacher_v8_hs1_nocol`, 학생 `pure_rl_6dof_20hz_v3_nocol`). 학습·평가·증류·실제 제어기 모두 설정에서 버전을 정한다. 증류 기록의 교사·학생 버전도 설정에서 정한다(이전에는 hs1 교사여도 `teacher_v8`로 적혔다).
+- 테스트: `tests/test_hs1_nocol.py`(설정 차이, 버전, 충돌 이동이 실행되는지, rollout). 전체 125개 통과. 3M 학습은 아직 하지 않았다.
+- 실행: `PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs1_nocol.yaml --obs-mode privileged --seed 20060 --run-name teacher_hs1nocol_s20060 --val-offset 50000 --eval-workers 2`
+
 ### 구조
 
 7단계, `level = (단계 + 내부 점수) / 7`, 내부 점수 ∈ [0, 1). 모든 step 보상 ≥ 0(바닥 종료가 매력적이 되지 않게). 각 단계 내부 점수 = `0.75 × 진행 + 0.25 × 준수 가점`. 준수 가점은 감점 대신이며 최대치가 단계 구간의 1/4이라 다음 단계 진행보다 클 수 없다.

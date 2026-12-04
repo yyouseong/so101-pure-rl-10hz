@@ -27,7 +27,8 @@ from . import PROJECT_ROOT
 from .timing import MAX_STEPS
 from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
 from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
-from .observation import ACTOR_ENV_VERSION, ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION, expected_version_for_obs_mode
+from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION, expected_version_for_obs_mode
+from .action import configured_collision_rejection
 from .reward import configured_reward_version
 from .train import _compute_validation_score
 
@@ -459,8 +460,8 @@ def verify_student_zip(path: Path, actor_env: PureRLPickPlace20HzEnv) -> Dict[st
 
     model = SAC.load(str(path), env=actor_env, device="cpu")  # custom_objects=None
     ver = getattr(model, "environment_version", None)
-    if ver != ACTOR_ENV_VERSION:
-        raise ValueError(f"Student {path.name} environment_version={ver!r} != {ACTOR_ENV_VERSION!r}")
+    if ver != actor_env.environment_version:
+        raise ValueError(f"Student {path.name} environment_version={ver!r} != {actor_env.environment_version!r}")
     if tuple(model.observation_space.shape) != (ACTOR_OBS_SIZE,):
         raise ValueError(f"Student {path.name} observation shape {tuple(model.observation_space.shape)} != ({ACTOR_OBS_SIZE},)")
     if type(model.policy).__module__.split(".")[0] != "stable_baselines3":
@@ -541,8 +542,12 @@ def run_distillation(
         raise FileExistsError(f"Run already exists: {out_dir}")
     # Strict teacher isolation check BEFORE anything is written.
     # hs1 teachers carry their own version (observation.HS1_TEACHER_ENV_VERSION) and need the hs1 config.
-    teacher = load_teacher(teacher_path, device, expected_version_for_obs_mode(
-        "privileged", configured_reward_version(load_config(config_path))))
+    full_config = load_config(config_path)
+    collision_rejection = configured_collision_rejection(full_config)
+    teacher_version = expected_version_for_obs_mode(
+        "privileged", configured_reward_version(full_config), collision_rejection)
+    student_version = expected_version_for_obs_mode("actor", collision_rejection=collision_rejection)
+    teacher = load_teacher(teacher_path, device, teacher_version)
     out_dir.mkdir(parents=True)
 
     settings = {
@@ -568,8 +573,8 @@ def run_distillation(
         "max_dataset": int(max_dataset),
         "max_steps": MAX_STEPS,
         "rollout_seed_base": ROLLOUT_SEED_BASE,
-        "teacher_environment_version": TEACHER_ENV_VERSION,
-        "student_environment_version": ACTOR_ENV_VERSION,
+        "teacher_environment_version": teacher_version,
+        "student_environment_version": student_version,
         "lift_weight": float(lift_weight),
         "smooth_coef": float(smooth_coef),
         "loss": (
@@ -590,9 +595,9 @@ def run_distillation(
 
     # ---------------------------------------------------------------- models / envs
     actor_env = PureRLPickPlace20HzEnv(config_path=cfg_path, eval_mode=True)
-    if actor_env.environment_version != ACTOR_ENV_VERSION:
+    if actor_env.environment_version != student_version:
         actor_env.close()
-        raise ValueError(f"57D env version {actor_env.environment_version!r} != {ACTOR_ENV_VERSION!r}")
+        raise ValueError(f"57D env version {actor_env.environment_version!r} != {student_version!r}")
     vec_env: Any = None
     eval_pool: Optional[EvalWorkerPool] = None
     history: list[Dict[str, Any]] = []
@@ -617,7 +622,7 @@ def run_distillation(
             seed=int(seed),
             verbose=0,
         )
-        student.environment_version = ACTOR_ENV_VERSION
+        student.environment_version = student_version
         optimizer = torch.optim.Adam(student.policy.actor.parameters(), lr=float(lr))
 
         vec_env = make_rollout_vec_env(cfg_path, int(n_envs), int(seed))
@@ -762,7 +767,7 @@ def run_distillation(
 
         final_zip = out_dir / "policy_final.zip"
         best_zip = out_dir / "policy_best.zip"
-        student.environment_version = ACTOR_ENV_VERSION
+        student.environment_version = student_version
         student.save(str(out_dir / "policy_final"))
         verified = [verify_student_zip(final_zip, actor_env)]
         if best_zip.is_file():
@@ -770,9 +775,9 @@ def run_distillation(
         elapsed = time.monotonic() - started
         metrics: Dict[str, Any] = {
             "run_name": str(run_name),
-            "environment_version": ACTOR_ENV_VERSION,
+            "environment_version": student_version,
             "teacher": str(Path(teacher_path).resolve()),
-            "teacher_environment_version": TEACHER_ENV_VERSION,
+            "teacher_environment_version": teacher_version,
             "iterations": len(history),
             "dataset_size": int(dataset.size),
             "dataset_total_added": int(dataset.total_added),
