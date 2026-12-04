@@ -120,6 +120,30 @@ def test_descent_needs_every_alignment_gate() -> None:
     assert hover < lower < bottom
 
 
+def test_descent_gate_has_hysteresis_and_a_fine_xy_slope() -> None:
+    aligned = _state()
+    pot = _potential()
+    assert _observe(aligned, pot=pot).stage == 1 and pot.descending and pot.references()[0] == 1.0
+    # Inside the hold tolerance the descent continues; beyond it the latch drops.
+    drift = _shift(aligned, dx=0.5 * (H.XY_ALIGN_TOL_M + H.XY_HOLD_TOL_M))
+    assert _observe(drift, pot=pot).stage == 1
+    tilt = lambda deg: np.array([np.sin(np.radians(deg)), 0.0, -np.cos(np.radians(deg))])
+    assert _observe(dataclasses.replace(aligned, finger_axis=tilt(H.TILT_MAX_DEG + 2)), pot=pot).stage == 1
+    assert _observe(_shift(aligned, dx=1.1 * H.XY_HOLD_TOL_M), pot=pot).stage == 0 and not pot.descending
+    assert pot.references()[0] == 0.0
+    # Without the latch the same drift does not start the descent.
+    assert _observe(drift, pot=pot).stage == 0
+    # Stage 0 still pays for closing the last millimetres before the gate.
+    t12 = _observe(_shift(aligned, dx=0.012)).terms["centre_xy"]
+    t20 = _observe(_shift(aligned, dx=0.020)).terms["centre_xy"]
+    assert t20 < t12 < 1.0 and t12 - t20 > 0.1
+    # A grasp or a lift clears the latch.
+    pot = _potential()
+    _observe(aligned, pot=pot)
+    _observe(dataclasses.replace(aligned, enclosed_fraction=1.0), pot=pot)
+    assert not pot.descending
+
+
 def test_stage0_shapes_toward_the_hover_pose_and_a_fitting_gap() -> None:
     far = _shift(_state(), dx=-0.12, dz=0.06)
     near = _shift(_state(), dx=-0.03, dz=0.01)

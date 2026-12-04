@@ -37,7 +37,10 @@ PROGRESS_SHARE = 0.75          # inner score share of task progress; the rest is
 # Approach and alignment (stage 0 -> 1)
 HOVER_H_M = 0.040              # jaw-midpoint height to align at, 15 mm above the 25 mm cube top
 REACH_SCALE_M = 0.100          # 1 - tanh(d / scale) to the hover point (ready pose is ~0.13 m away)
-XY_ALIGN_TOL_M = 0.010         # jaw midpoint within this of the cube centre (xy) to descend
+XY_ALIGN_TOL_M = 0.010         # jaw midpoint within this of the cube centre (xy) to start the descent
+XY_FINE_SCALE_M = 0.010        # stage 0: 1 - tanh(xy error / scale), keeps a slope inside the reach term's 100 mm
+XY_HOLD_TOL_M = 0.015          # once descending, stay in the descent up to this xy error (hysteresis)
+ANGLE_HOLD_MARGIN_DEG = 5.0    # once descending, tilt and yaw tolerances widen by this (hysteresis)
 TILT_MAX_DEG = 20.0            # fingers within this of straight down (measured: spawn range <= 15 deg at 40 mm)
 YAW_TOL_DEG = 15.0             # closing axis within this of the nearest cube side-face normal
 ANGLE_SCALE_DEG = 20.0         # slope beyond an angle tolerance
@@ -141,11 +144,15 @@ class HandSetPotential:
         # Highest cube bottom reached while grasped during the current PDF lift; 0 once the lift
         # latch drops (dropped, or put down outside the target). Gates carry and lowering.
         self.h_peak = 0.0
+        # Descent latch: set when every alignment gate passes at its entry tolerance; while set, the
+        # wider hold tolerances apply, so a 1 mm wobble at the gate does not flip stage 1 <-> 0.
+        self.descending = False
 
     def references(self) -> tuple[float, float, float, float, np.ndarray]:
-        """Same 85D slots as PickPlacePotential. hs1 latches the lift peak in the d_lift slot (hence
-        observation.HS1_TEACHER_ENV_VERSION) and the grip at placement."""
-        return (0.0, self.h_peak, 0.0, 0.0 if self.grip_at_place is None else self.grip_at_place, np.zeros(3))
+        """Same 85D slots as PickPlacePotential. hs1 puts the descent latch in the d0 slot and the lift
+        peak in the d_lift slot (hence observation.HS1_TEACHER_ENV_VERSION) and latches the grip at
+        placement."""
+        return (float(self.descending), self.h_peak, 0.0, 0.0 if self.grip_at_place is None else self.grip_at_place, np.zeros(3))
 
     # -- compliance terms --------------------------------------------------------------------
     @staticmethod
@@ -211,6 +218,8 @@ class HandSetPotential:
         elif grasped:
             self.h_peak = max(self.h_peak, float(s.cube_bottom))
         carried_high = self.h_peak >= CARRY_ENTRY_M
+        if grasped or judge.lifted:
+            self.descending = False
 
         if judge.lifted and judge.resting_inside:
             if self.grip_at_place is None:
@@ -244,16 +253,20 @@ class HandSetPotential:
             }, s)
         tilt = finger_tilt_deg(s.finger_axis)
         yaw = side_normal_angle_deg(s.closing_axis, s.cube_rot)
+        # Hysteresis: enter the descent at the entry tolerances, stay in it up to the hold tolerances.
+        xy_tol, margin = (XY_HOLD_TOL_M, ANGLE_HOLD_MARGIN_DEG) if self.descending else (XY_ALIGN_TOL_M, 0.0)
         aligned = (
-            xy_err <= XY_ALIGN_TOL_M and tilt <= TILT_MAX_DEG and yaw <= YAW_TOL_DEG
+            xy_err <= xy_tol and tilt <= TILT_MAX_DEG + margin and yaw <= YAW_TOL_DEG + margin
             and GAP_ENTRY_M[0] <= s.jaw_gap <= GAP_ENTRY_M[1]
         )
+        self.descending = aligned
         if aligned:
             descent = _unit((HOVER_H_M - mid_h) / (HOVER_H_M - CUBE_HALF))
             return self._potential(1, {"descend": descent, "centred": soft(xy_err, XY_ALIGN_TOL_M)}, s)
         hover = np.array([s.cube[0], s.cube[1], s.board_top + HOVER_H_M])
         return self._potential(0, {
             "reach": soft(float(np.linalg.norm(jaw_mid - hover)), REACH_SCALE_M),
+            "centre_xy": soft(xy_err, XY_FINE_SCALE_M),
             "tilt": tolerance(tilt, TILT_MAX_DEG, ANGLE_SCALE_DEG),
             "yaw": tolerance(yaw, YAW_TOL_DEG, ANGLE_SCALE_DEG),
             "gap": band(s.jaw_gap, *GAP_BAND_M, GAP_SCALE_M),
