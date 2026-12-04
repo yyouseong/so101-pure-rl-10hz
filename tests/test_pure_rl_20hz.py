@@ -380,10 +380,16 @@ def test_privileged_obs_priv_and_version_isolation(tmp_path: Path, monkeypatch) 
             np.testing.assert_allclose(obs[grip_vector_start : grip_vector_start + 3], expected)
             assert info["stage_idx"] == 0
             approach = closeness(env._pair_distance(), d0)
-            if env.reward_version == "v21-fit":
+            if env.reward_version in ("v21-fit", "v21-fit-align"):
                 gap = float(np.linalg.norm(env._gripperframe() - env._moving_fingertip()))
                 approach *= min(gap / (2 * CUBE_HALF), 1.0)
-                assert info["potential_terms"] == {"fit_approach": pytest.approx(approach)}
+                if env.reward_version == "v21-fit":
+                    assert info["potential_terms"] == {"fit_approach": pytest.approx(approach)}
+                else:
+                    axis = env._closing_axis()
+                    cube_rot = env.data.xmat[env.mon.cube_bid].reshape(3, 3)
+                    cos_theta = max(abs(axis @ cube_rot[:, 0]), abs(axis @ cube_rot[:, 1])) / np.linalg.norm(axis)
+                    assert info["potential_terms"] == {"aligned_fit_approach": pytest.approx(approach * cos_theta**2)}
             else:
                 assert info["potential_terms"]["approach"] == pytest.approx(approach)
             if term or trunc:

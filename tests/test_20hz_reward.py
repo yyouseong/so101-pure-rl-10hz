@@ -12,7 +12,7 @@ from pure_rl.kinematics import CUBE_HALF, SURFACE_Z, TARGET_XY
 from pure_rl.real_controller import PureRLLoopbackBackend, PureRLRealController
 from pure_rl.reward import (
     FAILURE_PENALTY, N_STAGES, SUCCESS_BONUS,
-    PickPlacePotential, Potential, ReleaseDisplacementMonitor, closeness, compute_step_reward,
+    PickPlacePotential, Potential, antipodal_alignment, ReleaseDisplacementMonitor, closeness, compute_step_reward,
     cube_between_jaws, jaw_wedge, pair_distance, side_face_distances,
 )
 from pure_rl.timing import DT, HOLD_STEPS_REQUIRED
@@ -653,16 +653,16 @@ def test_v20_fit_pays_opening_only_until_the_cube_fits_between_the_tips() -> Non
 
 
 def _observe_v21(version="v21", *, both_jaws=True, between_jaws=False, enclosed=0.0, grip=-0.5, distance=0.05,
-                  gap=0.0056):
+                  gap=0.0056, axis=(1.0, 0.0, 0.0)):
     potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0, reward_version=version)
     return potential.observe(
         PickPlaceJudge(), both_jaws=both_jaws, between_jaws=between_jaws, cube=np.zeros(3),
-        pair_distance=lambda: distance, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=grip,
+        pair_distance=lambda: distance, closing_axis=np.array(axis, dtype=float), cube_rot=np.eye(3), grip=grip,
         n_visible=0, both_jaw_fraction=1.0, enclosed_fraction=enclosed, jaw_gap=gap,
     )
 
 
-@pytest.mark.parametrize("version", ["v21", "v21-fit"])
+@pytest.mark.parametrize("version", ["v21", "v21-fit", "v21-fit-align"])
 def test_v21_counts_only_samples_with_contact_and_enclosure_together(version) -> None:
     # Both jaws touched in every sample (v20's f = 1) but never with the cube in the wedge: no grasp.
     for between in (False, True):
@@ -708,6 +708,35 @@ def test_v21_fit_stage0_pays_opening_only_until_the_cube_fits() -> None:
     assert mid.value == pytest.approx(closed.value + f * (2 / N_STAGES - closed.value))
 
 
+def test_v21_fit_align_stage0_slopes_toward_a_horizontal_axis_facing_a_side_face() -> None:
+    """v21-fit hovered with the closing axis tilted (moving jaw hanging low); v21-fit-align multiplies
+    the v21-fit stage 0 by cos^2 of the axis angle to the nearest side-face normal."""
+    fit_only = _observe_v21("v21-fit", both_jaws=False, gap=2 * CUBE_HALF)
+    value = lambda axis, gap=2 * CUBE_HALF: _observe_v21(
+        "v21-fit-align", both_jaws=False, gap=gap, axis=axis).terms["aligned_fit_approach"]
+    tilt = lambda deg: (np.cos(np.radians(deg)), 0.0, np.sin(np.radians(deg)))
+    # On a face normal it equals v21-fit; it falls monotonically as the axis tilts toward vertical ...
+    assert value((1.0, 0.0, 0.0)) == pytest.approx(fit_only.terms["fit_approach"])
+    tilts = [value(tilt(d)) for d in (0, 15, 33, 60, 89)]
+    assert all(a > b > 0.0 for a, b in zip(tilts, tilts[1:]))
+    assert value((0.0, 0.0, 1.0)) == 0.0
+    # ... and as the yaw turns from a face normal to the diagonal (1/2 there, not 0 as the clipped align).
+    yaw = lambda deg: (np.cos(np.radians(deg)), np.sin(np.radians(deg)), 0.0)
+    yaws = [value(yaw(d)) for d in (0, 20, 45)]
+    assert yaws[0] > yaws[1] > yaws[2] == pytest.approx(yaws[0] / 2)
+    assert value(yaw(90)) == pytest.approx(yaws[0]) and value((-1.0, 0.0, 0.0)) == pytest.approx(yaws[0])
+    # Where the clipped stage-1 align is flat at 0 (tilt > 45 deg) the factor still has a slope.
+    assert antipodal_alignment(np.array(tilt(50)), np.eye(3)) == 0.0 == antipodal_alignment(np.array(tilt(70)), np.eye(3))
+    assert value(tilt(50)) > value(tilt(70)) > 0.0
+    # The fit factor still applies (closed jaws score less), and stage 1 is unchanged.
+    assert value((1.0, 0.0, 0.0), gap=0.0056) == pytest.approx(value((1.0, 0.0, 0.0)) * 0.0056 / (2 * CUBE_HALF))
+    for axis in ((1.0, 0.0, 0.0), tilt(60)):
+        assert _observe_v21("v21-fit-align", between_jaws=True, enclosed=0.4, axis=axis) == _observe_v21(
+            "v21", between_jaws=True, enclosed=0.4, axis=axis)
+    # v21-fit is unchanged by the axis.
+    assert _observe_v21("v21-fit", both_jaws=False, gap=2 * CUBE_HALF, axis=tilt(60)) == fit_only
+
+
 def test_same_sample_counters_pair_each_contact_with_its_own_pose(monkeypatch) -> None:
     env = PureRLPickPlace20HzEnv(eval_mode=True)
     try:
@@ -736,7 +765,7 @@ def test_same_sample_counters_pair_each_contact_with_its_own_pose(monkeypatch) -
         env.close()
 
 
-@pytest.mark.parametrize("version", ["v21", "v21-fit"])
+@pytest.mark.parametrize("version", ["v21", "v21-fit", "v21-fit-align"])
 def test_v21_archive_needs_the_cube_in_the_wedge_at_the_saved_pose(monkeypatch, tmp_path, version) -> None:
     settings = load_config()
     settings["reward_version"] = version

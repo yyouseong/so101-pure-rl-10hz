@@ -1,4 +1,4 @@
-"""Staged rewards for the v18 approach, v19 lift, v20 enclosed-grasp, v21 same-sample and v21-fit experiments."""
+"""Staged rewards for the v18 approach, v19 lift, v20 enclosed-grasp, v21 same-sample, v21-fit and v21-fit-align experiments."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,8 +12,8 @@ from .kinematics import (  # noqa: F401  (geometry re-exported for callers and t
 from .vision import N_VISIBILITY_RAYS
 
 REWARD_VERSION = "v20"
-REWARD_VERSIONS = ("v18", "v19", REWARD_VERSION, "v20-fit", "v21", "v21-fit")
-SAME_SAMPLE_VERSIONS = ("v21", "v21-fit")  # Pre-lift hold counted per physics sample
+REWARD_VERSIONS = ("v18", "v19", REWARD_VERSION, "v20-fit", "v21", "v21-fit", "v21-fit-align")
+SAME_SAMPLE_VERSIONS = ("v21", "v21-fit", "v21-fit-align")  # Pre-lift hold counted per physics sample
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
 N_STAGES = 4  # approach, close, carry, release
@@ -60,6 +60,23 @@ def closeness(distance: float, reference: float) -> float:
     return reference / (reference + distance)
 
 
+def _cos_to_side_normal(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float:
+    """|cos| of the angle between the jaw closing axis and the nearest cube side-face normal (cube
+    local x / y). A vertical axis gives 0 whatever the yaw."""
+    axis = np.asarray(closing_axis, dtype=float)
+    axis = axis / max(float(np.linalg.norm(axis)), np.finfo(float).eps)
+    rot = np.asarray(cube_rot, dtype=float).reshape(3, 3)
+    return max(abs(float(axis @ rot[:, 0])), abs(float(axis @ rot[:, 1])))
+
+
+def side_normal_cos2(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float:
+    """cos^2(theta) = (1 + cos 2 theta) / 2 of the same angle as ``antipodal_alignment``: 1 on a face
+    normal, 1/2 on a horizontal cube diagonal, 0 only for a vertical axis. Unlike the clipped
+    cos 2 theta it never goes flat at 0 for a tilted axis, so it can multiply the stage-0 score."""
+    cos_theta = _cos_to_side_normal(closing_axis, cube_rot)
+    return _unit(cos_theta * cos_theta)
+
+
 def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float:
     """1 when the jaw closing axis is normal to a pair of opposite cube side faces (parallel-jaw
     antipodal grasp, Nguyen 1988); 0 on a cube diagonal (45 deg, the farthest a horizontal axis can be
@@ -67,10 +84,7 @@ def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float
 
     cos(2 theta) = 2 cos^2(theta) - 1 of the angle theta to the nearest side-face normal, so the whole
     0..1 range is used by horizontal axes. Side faces are the cube's local x / y."""
-    axis = np.asarray(closing_axis, dtype=float)
-    axis = axis / max(float(np.linalg.norm(axis)), np.finfo(float).eps)
-    rot = np.asarray(cube_rot, dtype=float).reshape(3, 3)
-    cos_theta = max(abs(float(axis @ rot[:, 0])), abs(float(axis @ rot[:, 1])))
+    cos_theta = _cos_to_side_normal(closing_axis, cube_rot)
     return _unit(2.0 * cos_theta * cos_theta - 1.0)
 
 
@@ -85,6 +99,8 @@ class PickPlacePotential:
                                                              antipodal alignment of the jaws to the cube faces
     v21: as v20, but the hold fraction counts only samples with contact and enclosure together
     v21-fit: v21 with the stage-0 approach multiplied by fit = min(jaw-tip gap / cube width, 1)
+    v21-fit-align: v21-fit with stage 0 also multiplied by cos^2 of the closing-axis angle to the
+                   nearest cube side-face normal (the stage-1 antipodal angle, not clipped)
     v20: before the formal lift, both jaws count only with the cube between them; a partial-step
          hold interpolates from the stage-1 level to the stage-2 level by the both-jaw substep fraction
     3 carry     while both jaws hold it or it is lifted:    airborne grasp fraction before lift in v19
@@ -124,11 +140,23 @@ class PickPlacePotential:
         """v21 L_before: the stage-1 close score with the cube between the jaws, else the stage-0 score."""
         if between_jaws:
             return Potential(1, self._close_terms(grip, closing_axis, cube_rot, span))
-        return self._approach(pair_distance, jaw_gap)
+        return self._approach(pair_distance, jaw_gap, closing_axis, cube_rot)
 
-    def _approach(self, pair_distance, jaw_gap: float) -> Potential:
-        """Stage 0 for v19, v20, v21 (approach) and v21-fit (approach x fit)."""
+    def _approach(self, pair_distance, jaw_gap: float, closing_axis: np.ndarray, cube_rot: np.ndarray) -> Potential:
+        """Stage 0 for v19, v20, v21 (approach), v21-fit (approach x fit) and v21-fit-align
+        (approach x fit x cos^2 of the closing-axis angle to the nearest side-face normal)."""
         approach = closeness(pair_distance(), self.d0)
+        if self.reward_version == "v21-fit-align":
+            # v21-fit (seeds 20060 1M, 20048 450k) hovered ~50 mm above the board with the closing
+            # axis tilted (|z| 0.47-0.62 near the cube; ready pose 0.54): with the jaws open the moving
+            # tip hung 21-25 mm below the fixed one, so a straight descent hit the board with the
+            # moving jaw (14/20 forced descents for 20048) before the cube got between the jaws. The
+            # stage-1 align (clipped cos 2 theta) was 0 at the median near-cube state and pays only
+            # after the cube is between the jaws; cos^2 of the same angle gives stage 0 a slope toward
+            # a horizontal axis facing a side face. No new constant: MJCF gripperframe axis, cube pose.
+            fit = _unit(jaw_gap / (2.0 * CUBE_HALF))
+            aligned = side_normal_cos2(closing_axis, cube_rot)
+            return Potential(0, {"aligned_fit_approach": approach * fit * aligned})
         if self.reward_version == "v21-fit":
             # v21 3M (seed 20060) pressed the cube with the gripper at the closed limit in every step
             # (2.05M checkpoint: 648/648 both-jaw steps at -0.175 rad, tip gap 5.6 mm < 25 mm cube):
@@ -223,7 +251,7 @@ class PickPlacePotential:
         # Evaluate the expensive jaw geometry only in stage 0. v19 retains the v16 approach so
         # the lift signal can be compared separately from v18's opening multiplier.
         if self.reward_version in ("v19", "v20") + SAME_SAMPLE_VERSIONS:
-            return self._approach(pair_distance, jaw_gap)
+            return self._approach(pair_distance, jaw_gap, closing_axis, cube_rot)
         approach = closeness(pair_distance(), self.d0)
         if self.reward_version == "v20-fit":
             # Jaw-tip gap against the cube width (PDF 25 mm): full once the cube fits between the tips,
