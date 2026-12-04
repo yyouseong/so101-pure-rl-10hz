@@ -130,6 +130,10 @@ class HS1State:
     monitor_clear_mm: float
     action: np.ndarray
     prev_action: np.ndarray
+    # Read by hs2 only (reward_hs2.py); hs1 ignores them.
+    jaw_pivot: np.ndarray | None = None   # moving-jaw hinge (MJCF body origin)
+    pair_distance: float = float("inf")   # e_pair: farther jaw's distance to opposite cube side faces
+    slip_speed: float = 0.0               # |cube velocity - gripperframe velocity|
 
 
 class HandSetPotential:
@@ -207,6 +211,11 @@ class HandSetPotential:
 
     # -- stages ------------------------------------------------------------------------------
     def observe(self, judge: PickPlaceJudge, s: HS1State) -> Potential:
+        stage, progress = self._stage_progress(judge, s)
+        return self._potential(stage, progress, s)
+
+    def _stage_progress(self, judge: PickPlaceJudge, s: HS1State) -> tuple[int, dict[str, float]]:
+        """The stage and its progress terms; updates the latches. hs2 adjusts the terms."""
         if not (judge.lifted and judge.resting_inside):
             self.grip_at_place = None
         jaw_mid = 0.5 * (np.asarray(s.tcp) + np.asarray(s.fingertip))
@@ -228,30 +237,30 @@ class HandSetPotential:
             place = self.grip_at_place
             opening = _unit((s.grip - place) / max(self.grip_upper - place, np.finfo(float).eps))
             retreat = 0.0 if s.robot_cube else _unit((s.tcp[2] - s.board_top) / RETREAT_H_M)
-            return self._potential(6, {
+            return 6, {
                 "opening": opening, "retreat": retreat,
                 "visibility": _unit(s.n_visible / N_VISIBILITY_RAYS), "hold": judge.hold_fraction,
-            }, s)
+            }
         if grasped:
             # Height first, then the target. Carry and lowering need the lift peak (h_peak) of this
             # lift to have reached CARRY_ENTRY_M, so a cube dragged low to the target cannot skip them.
             if carried_high and judge.lifted and target_err <= PLACE_XY_TOL_M:
                 lower = _unit((LIFT_H_M - s.cube_bottom) / (LIFT_H_M - RELEASE_H_M))
-                return self._potential(5, {"lower": lower, "on_target": soft(target_err, PLACE_XY_TOL_M)}, s)
+                return 5, {"lower": lower, "on_target": soft(target_err, PLACE_XY_TOL_M)}
             if carried_high:
                 # Product: moving toward the target pays only while the cube stays in the carry band.
                 height_ok = band(s.cube_bottom, *CARRY_BAND_M, HEIGHT_SCALE_M)
-                return self._potential(4, {"carry": height_ok * soft(target_err, CARRY_SCALE_M)}, s)
-            return self._potential(3, {
+                return 4, {"carry": height_ok * soft(target_err, CARRY_SCALE_M)}
+            return 3, {
                 "lift": _unit(s.cube_bottom / LIFT_H_M),
                 "vertical_first": soft(s.cube_xy_speed, LIFT_XY_SPEED_MS),
-            }, s)
+            }
         if s.between_jaws:
             span = max(self.grip_upper - self.grip_lower, np.finfo(float).eps)
-            return self._potential(2, {
+            return 2, {
                 "closing": _unit((self.grip_upper - s.grip) / span),
                 "enclosed_hold": _unit(s.enclosed_fraction / GRASP_FRAC),
-            }, s)
+            }
         tilt = finger_tilt_deg(s.finger_axis)
         yaw = side_normal_angle_deg(s.closing_axis, s.cube_rot)
         # Hysteresis: enter the descent at the entry tolerances, stay in it up to the hold tolerances.
@@ -263,12 +272,12 @@ class HandSetPotential:
         self.descending = aligned
         if aligned:
             descent = _unit((HOVER_H_M - mid_h) / (HOVER_H_M - CUBE_HALF))
-            return self._potential(1, {"descend": descent, "centred": soft(xy_err, XY_ALIGN_TOL_M)}, s)
+            return 1, {"descend": descent, "centred": soft(xy_err, XY_ALIGN_TOL_M)}
         hover = np.array([s.cube[0], s.cube[1], s.board_top + HOVER_H_M])
-        return self._potential(0, {
+        return 0, {
             "reach": soft(float(np.linalg.norm(jaw_mid - hover)), REACH_SCALE_M),
             "centre_xy": soft(xy_err, XY_FINE_SCALE_M),
             "tilt": tolerance(tilt, TILT_MAX_DEG, ANGLE_SCALE_DEG),
             "yaw": tolerance(yaw, YAW_TOL_DEG, ANGLE_SCALE_DEG),
             "gap": band(s.jaw_gap, *GAP_BAND_M, GAP_SCALE_M),
-        }, s)
+        }

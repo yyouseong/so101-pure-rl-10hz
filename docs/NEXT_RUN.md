@@ -2,9 +2,57 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 hs2 — 놓치지 않는 파지 (`reward-hs2-stable-grasp`)
+
+hs1과 같은 단계·관문·상수에, hs1 1.7M 진단으로 찾은 파지 문제를 고치는 항을 더했다. 코드는 `pure_rl/reward_hs2.py`(`StableGraspPotential`, hs1의 `HandSetPotential`을 상속), 설정은 `pure_rl/config_hs2.yaml`(`config_hs1.yaml`과 `reward_version`만 다름). 교사 버전은 `pure_rl_6dof_20hz_teacher_v8_hs2`라 hs1 교사와 섞이지 않는다.
+
+### hs1 1.7M 진단 (2026-12-04)
+
+| 진단 | 결과 |
+|---|---|
+| 준비 자세 시작, 검증 조건 120회(결정적 30, 확률적 90) | 3단계 도달 1회. 결정적 30회 중 15회는 약 40 step에 2단계(큐브가 집게 사이)에 들어가 남은 약 550 step 동안 머문다. z 명령 −0.93, 그리퍼 명령 0.00, 집게 간격 40–48 mm(큐브 25 mm에 닿지 않음), step당 0.36 |
+| 학습 기록의 3단계 회차(최근 1,500회 중 376회) | 89%가 저장된 3단계 상태에서 재시작한 회차 |
+| 2단계 머무름 상태에서 그리퍼를 강제로 닫기(진단 전용, 4곳) | 2 step 만에 감싼 파지(3단계, 0.46). 계속 조이면 2–4 step 뒤 간격 5–7 mm, 큐브가 20–90 mm 밀려나며 0단계(0.09) |
+| 학습 조건 200회(지연 DR, Go-Explore)의 3단계 구간 20개 | 길이 중앙값 4 step, 20개 모두 큐브를 놓침(18개 0단계). 최고 높이 중앙값 20 mm, 최대 36 mm, 40 mm 0회. 들면서 계속 조임(z +0.71, 그리퍼 평균 −0.28), 간격 18 → 11 mm, 양쪽 접촉은 유지된 채 큐브 중심이 쐐기를 벗어나 0.1–0.46 m/s로 미끄러짐 |
+| 닫은 뒤 그리퍼 명령을 고정하고 위로(4곳) | 0: 4곳 중 3곳에서 130 mm까지 들고 25 step 유지. −0.05: 14–21 step 뒤 놓침. −0.1: 8–12. −0.2: 6–7. −0.4 이하: 4–5 |
+| 쐐기 깊이(집게 끝 선에서 경첩 쪽으로 큐브 중심까지) | 1–4 mm(집게 길이 80 mm). week11 TCP 하한(`EEF_LOW` z 8 mm = 판 위 12.8 mm) 때문에 손가락을 세운 파지에서는 고정 집게 끝이 큐브 중심(12.5 mm)보다 낮아질 수 없어 크게 깊어지지 않는다. 스크립트 성공 파지는 손가락을 거의 눕힌 자세다 |
+| hs1 `vertical_first` | 똑바로 들어도 관절별 속도 제한 때문에 step 끝 순간 수평 속도가 0.05–0.12 m/s로 흔들린다(step 평균 0.005–0.025 m/s). 기준 0.02 m/s라 모든 들기에서 거의 0이었다 |
+
+원인: 보상이 "조이기"를 막지 않았다. hs1의 `c_hold`는 그리퍼 명령이 0 이하면 만점이라 계속 조여도 만점이고, 2단계의 `closing`은 닿기 전에 반쯤 닫기만 해도 0.75라 머무는 편이 안전했다.
+
+### hs2 변경 (보상식만)
+
+| | 위치 | 항 | 상수 |
+|---|---|---|---|
+| A | 3–5단계 진행 | `no_slip` = 1 − tanh(\|v_큐브 − v_gripperframe\| / 0.05 m/s) | `SLIP_SCALE_MS` 0.05: 쥔 채 들 때 0.01–0.02, 빠질 때 0.1–0.46 |
+| A | 3–5단계 준수 | `c_hold` = 1 − tanh(\|그리퍼 명령\| / 0.05): 명령을 멈출수록 만점(hs1은 닫는 명령이면 만점) | `HOLD_CMD_SCALE` 0.05: −0.05에서 이미 놓침 |
+| B | 2단계 진행 | `depth` = 쐐기 깊이 / 4 mm (최대 1) | `DEPTH_M` 4 mm: 측정 1–4 mm, TCP 하한으로 더 깊어지기 어렵다 |
+| C | 2단계 진행 | `closing`(그리퍼 각) 대신 `jaw_contact` = 1 − tanh(e_pair / 5 mm): 양쪽 집게가 큐브 옆면에 닿을수록 오른다 | `CONTACT_SCALE_M` 5 mm |
+| D | 3단계 진행 | `vertical_first` 대신 `straight_lift` = 1 − tanh(들기 시작 위치에서 큐브 수평 이동 / 10 mm) | `LIFT_DRIFT_M` 10 mm |
+
+- 2단계 진행 = 평균(`jaw_contact`, `depth`, `enclosed_hold`). 머무름 상태 점수: hs1 0.36 → hs2 0.34, 닿은 상태 0.41.
+- D의 들기 시작 위치는 PDF lift 때 래치하고, 교사 관측의 "lift 때 집게 기준 큐브 위치" 칸(hs1에서 0)에 넣어 보상이 관측의 함수로 남는다. lift가 풀리면 0.
+- `HS1State`에 `jaw_pivot`, `pair_distance`, `slip_speed`를 더했다(hs1은 읽지 않는다). `slip_speed`는 step 끝 상태로 `mj_comPos`·`mj_comVel`를 다시 계산한 뒤 `mj_objectVelocity`로 잰다.
+- hs1의 `observe`는 `_stage_progress`(단계와 진행 항)와 점수 계산으로 나눴다. hs1 동작은 같고 hs1 테스트가 그대로 통과한다.
+- 진단 결과 같은 1.7M 정책 상태에서: 닫고 명령 0으로 들면 미끄러짐 0.01–0.02 m/s, `no_slip` 0.7–0.8, 4단계까지 오르며 step 보상 0.49 → 0.67. 명령 −0.2로 조이면 `c_hold` 0.001, 4 step 뒤 미끄러짐 0.2 m/s, 0단계.
+
+### 테스트
+
+`tests/test_hs2_reward.py`: 2단계는 닿지 않고 닫기만 해서는 점수가 같고(C) 접촉·깊이로 오른다(B), 쐐기 깊이 부호, 쥔 채 명령 0이 조이기·미끄러짐보다 높다(A), 들기 시작 래치와 관측 칸(D), 단계 구간·보상 ≥ 0(무작위 400 상태), 교사 버전, 실제 환경 rollout.
+
+### 실행
+
+```bash
+cd /home/yangys/so101-pure-rl-10hz-hs2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs2.yaml --obs-mode privileged \
+  --seed 20060 --run-name teacher_hs2_s20060 --val-offset 50000 --eval-workers 2
+```
+
+판단(hs1 같은 seed·step과 비교): 준비 자세에서 시작한 검증 회차의 3단계 도달, 3단계 구간 길이와 40 mm 도달(4단계), PDF lift율. 증류·평가는 `--config pure_rl/config_hs2.yaml`로 한다.
 
 ## 실험 hs1 — 우리가 정한 상수로 만든 보상 (`reward-hs1-handset`)
 
