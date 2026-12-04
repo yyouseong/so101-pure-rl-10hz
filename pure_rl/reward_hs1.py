@@ -51,6 +51,7 @@ LIFT_H_M = 0.050               # lift the cube bottom to 50 mm
 CARRY_ENTRY_M = 0.040          # cube bottom height that starts the carry stage
 CARRY_BAND_M = (0.035, 0.065)  # cube bottom height kept while carrying (monitor >= 35 mm over the target)
 CARRY_SCALE_M = 0.100          # 1 - tanh(d / scale) for the cube-to-target xy distance
+LIFT_XY_SPEED_MS = 0.02        # lift stage: cube xy speed scale (lift straight up before moving)
 HEIGHT_SCALE_M = 0.010
 PLACE_XY_TOL_M = 0.010         # cube centre within this of the target centre (xy) to lower it
 RELEASE_H_M = 0.003            # opening the gripper is fine once the cube bottom is this low
@@ -113,6 +114,7 @@ class HS1State:
     cube: np.ndarray
     cube_rot: np.ndarray
     cube_speed: float
+    cube_xy_speed: float
     cube_bottom: float            # cube bottom above the board
     grip: float
     jaw_gap: float
@@ -136,10 +138,14 @@ class HandSetPotential:
         self.grip_upper = grip_upper
         self.grip_lower = grip_lower
         self.grip_at_place: float | None = None
+        # Highest cube bottom reached while grasped during the current PDF lift; 0 once the lift
+        # latch drops (dropped, or put down outside the target). Gates carry and lowering.
+        self.h_peak = 0.0
 
     def references(self) -> tuple[float, float, float, float, np.ndarray]:
-        """Same 85D slots as PickPlacePotential; hs1 only latches the grip at placement."""
-        return (0.0, 0.0, 0.0, 0.0 if self.grip_at_place is None else self.grip_at_place, np.zeros(3))
+        """Same 85D slots as PickPlacePotential. hs1 latches the lift peak in the d_lift slot (hence
+        observation.HS1_TEACHER_ENV_VERSION) and the grip at placement."""
+        return (0.0, self.h_peak, 0.0, 0.0 if self.grip_at_place is None else self.grip_at_place, np.zeros(3))
 
     # -- compliance terms --------------------------------------------------------------------
     @staticmethod
@@ -200,6 +206,11 @@ class HandSetPotential:
         xy_err = float(np.linalg.norm(jaw_mid[:2] - s.cube[:2]))
         target_err = float(np.linalg.norm(s.cube[:2] - TARGET_XY))
         grasped = s.enclosed_fraction >= GRASP_FRAC or (judge.lifted and s.both_jaws)
+        if not judge.lifted:
+            self.h_peak = 0.0
+        elif grasped:
+            self.h_peak = max(self.h_peak, float(s.cube_bottom))
+        carried_high = self.h_peak >= CARRY_ENTRY_M
 
         if judge.lifted and judge.resting_inside:
             if self.grip_at_place is None:
@@ -212,17 +223,19 @@ class HandSetPotential:
                 "visibility": _unit(s.n_visible / N_VISIBILITY_RAYS), "hold": judge.hold_fraction,
             }, s)
         if grasped:
-            # Lowering over the target: the PDF lift latch (both jaws, cube off the board) keeps the
-            # stage while the cube goes below the carry height. Carrying needs the hand-set height.
-            if judge.lifted and target_err <= PLACE_XY_TOL_M:
+            # Height first, then the target. Carry and lowering need the lift peak (h_peak) of this
+            # lift to have reached CARRY_ENTRY_M, so a cube dragged low to the target cannot skip them.
+            if carried_high and judge.lifted and target_err <= PLACE_XY_TOL_M:
                 lower = _unit((LIFT_H_M - s.cube_bottom) / (LIFT_H_M - RELEASE_H_M))
                 return self._potential(5, {"lower": lower, "on_target": soft(target_err, PLACE_XY_TOL_M)}, s)
-            if s.cube_bottom >= CARRY_ENTRY_M:
-                return self._potential(4, {
-                    "to_target": soft(target_err, CARRY_SCALE_M),
-                    "carry_height": band(s.cube_bottom, *CARRY_BAND_M, HEIGHT_SCALE_M),
-                }, s)
-            return self._potential(3, {"lift": _unit(s.cube_bottom / LIFT_H_M)}, s)
+            if carried_high:
+                # Product: moving toward the target pays only while the cube stays in the carry band.
+                height_ok = band(s.cube_bottom, *CARRY_BAND_M, HEIGHT_SCALE_M)
+                return self._potential(4, {"carry": height_ok * soft(target_err, CARRY_SCALE_M)}, s)
+            return self._potential(3, {
+                "lift": _unit(s.cube_bottom / LIFT_H_M),
+                "vertical_first": soft(s.cube_xy_speed, LIFT_XY_SPEED_MS),
+            }, s)
         if s.between_jaws:
             span = max(self.grip_upper - self.grip_lower, np.finfo(float).eps)
             return self._potential(2, {

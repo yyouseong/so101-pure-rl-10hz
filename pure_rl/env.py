@@ -67,11 +67,11 @@ class PureRLPickPlace20HzEnv(gym.Env):
         if render_mode not in (None, "rgb_array"):
             raise ValueError("render_mode must be None or 'rgb_array'")
         self.obs_mode = obs_mode
-        self.environment_version = expected_version_for_obs_mode(obs_mode)
         self.render_mode = render_mode
         self.config_path = None if config_path is None else str(Path(config_path).resolve())
         self.full_config = load_config(config_path)
         self.reward_version = configured_reward_version(self.full_config)
+        self.environment_version = expected_version_for_obs_mode(obs_mode, self.reward_version)
         self.gamma = float(self.full_config["training"]["gamma"])
         xml = self.full_config["task"]["model_xml"]
         self.model_xml_path = Path(model_xml_path or PROJECT_ROOT / xml).resolve()
@@ -463,6 +463,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
                 cube=cube,
                 cube_rot=self.data.xmat[self.mon.cube_bid].reshape(3, 3).copy(),
                 cube_speed=float(np.linalg.norm(self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3])),
+                cube_xy_speed=float(np.linalg.norm(self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 2])),
                 cube_bottom=self.mon.cube_bottom_above_surface(self.data),
                 grip=float(self.data.qpos[interface.qadr[-1]]),
                 jaw_gap=float(np.linalg.norm(self._gripperframe() - moving_fingertip)),

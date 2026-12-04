@@ -25,7 +25,7 @@ def _state(**kw) -> H.HS1State:
     mid = np.array([0.30, 0.0, BOARD + H.HOVER_H_M])
     base = dict(
         board_top=BOARD, tcp=mid - [0.0235, 0, 0], fingertip=mid + [0.0235, 0, 0],
-        finger_axis=DOWN, closing_axis=X_AXIS, cube=cube, cube_rot=np.eye(3), cube_speed=0.0,
+        finger_axis=DOWN, closing_axis=X_AXIS, cube=cube, cube_rot=np.eye(3), cube_speed=0.0, cube_xy_speed=0.0,
         cube_bottom=0.0, grip=0.35, jaw_gap=0.047, between_jaws=False, both_jaws=False,
         enclosed_fraction=0.0, robot_cube=False, n_visible=0, monitor_clear_mm=100.0,
         action=np.zeros(6), prev_action=np.zeros(6),
@@ -34,11 +34,17 @@ def _state(**kw) -> H.HS1State:
     return H.HS1State(**base)
 
 
-def _observe(state: H.HS1State, *, lifted=False, resting_inside=False, hold=0.0):
+def _potential(h_peak: float = 0.0) -> H.HandSetPotential:
+    pot = H.HandSetPotential(BOARD, 1.745, -0.175)
+    pot.h_peak = h_peak
+    return pot
+
+
+def _observe(state: H.HS1State, *, lifted=False, resting_inside=False, hold=0.0, pot=None):
     judge = PickPlaceJudge()
     judge.lifted, judge.resting_inside = lifted, resting_inside
     judge.hold_substeps = int(round(hold * judge_hold_total()))
-    return H.HandSetPotential(BOARD, 1.745, -0.175).observe(judge, state)
+    return (pot or _potential()).observe(judge, state)
 
 
 def judge_hold_total() -> int:
@@ -86,7 +92,8 @@ def test_every_stage_scores_in_its_own_band_and_rewards_stay_non_negative() -> N
             between_jaws=bool(rng.integers(2)), both_jaws=bool(rng.integers(2)),
             cube=np.array([rng.choice([0.30, TARGET_XY[0]]), 0.0, BOARD + CUBE_HALF]),
         )
-        p = _observe(s, lifted=bool(rng.integers(2)), resting_inside=bool(rng.integers(2)))
+        p = _observe(s, lifted=bool(rng.integers(2)), resting_inside=bool(rng.integers(2)),
+                     pot=_potential(h_peak=rng.choice([0.0, H.LIFT_H_M])))
         seen.add(p.stage)
         assert p.stage / H.N_STAGES_HS1 <= p.value < (p.stage + 1) / H.N_STAGES_HS1
         assert all(0.0 <= v <= 1.0 for v in p.terms.values())
@@ -141,29 +148,63 @@ def test_compliance_bonus_falls_off_its_limits() -> None:
     assert worst.stage == 0 and worst.value < _observe(_state()).value  # stage 1 at zero descent
 
 
-def test_lift_carry_lower_release() -> None:
+def test_lift_first_then_carry_at_height_then_lower() -> None:
     held = dict(between_jaws=True, both_jaws=True, enclosed_fraction=1.0)
-    resting = _observe(_state(**held, cube_bottom=0.0))
-    half = _observe(_state(**held, cube_bottom=H.LIFT_H_M / 2), lifted=True)
+    target_cube = lambda h: np.array([TARGET_XY[0], TARGET_XY[1], BOARD + CUBE_HALF + h])
+    pot = _potential()
+    # Grasped on the board: lift stage; lifting raises it; moving sideways while lifting costs.
+    resting = _observe(_state(**held, cube_bottom=0.0), pot=pot)
+    half = _observe(_state(**held, cube_bottom=H.LIFT_H_M / 2), lifted=True, pot=pot)
     assert resting.stage == half.stage == 3 and resting.value < half.value
-    carry = _observe(_state(**held, cube_bottom=H.CARRY_ENTRY_M + 0.005), lifted=True)
-    assert carry.stage == 4
-    target_cube = np.array([TARGET_XY[0], TARGET_XY[1], BOARD + CUBE_HALF + 0.03])
-    over = _observe(_state(**held, cube=target_cube, cube_bottom=0.03), lifted=True)
-    assert over.stage == 5
-    # Not over the target, a cube below the carry height is back to the lift stage.
-    assert _observe(_state(**held, cube_bottom=0.02), lifted=True).stage == 3
-    lower = _observe(_state(**held, cube=target_cube, cube_bottom=0.01), lifted=True)
-    assert lower.value > over.value
+    sideways = _observe(_state(**held, cube_bottom=H.LIFT_H_M / 2, cube_xy_speed=0.05), lifted=True, pot=_potential())
+    assert sideways.stage == 3 and sideways.value < half.value
+    # Below CARRY_ENTRY even over the target: still the lift stage (no low-drag shortcut).
+    assert pot.h_peak == pytest.approx(H.LIFT_H_M / 2)
+    assert _observe(_state(**held, cube=target_cube(0.02), cube_bottom=0.02), lifted=True, pot=pot).stage == 3
+    # Reaching the carry height latches h_peak and opens the carry stage, reported in the d_lift slot.
+    carry = _observe(_state(**held, cube_bottom=H.LIFT_H_M), lifted=True, pot=pot)
+    assert carry.stage == 4 and pot.h_peak == pytest.approx(H.LIFT_H_M) and pot.references()[1] == pot.h_peak
+    # Carry = height_ok x to_target: the same distance pays less as the cube sinks out of the band.
+    at = lambda h: _observe(_state(**held, cube=np.array([TARGET_XY[0] - 0.05, 0.0, BOARD + CUBE_HALF + h]),
+                                   cube_bottom=h), lifted=True, pot=pot)
+    high, mid, low = at(H.LIFT_H_M), at(0.025), at(0.010)
+    assert high.stage == mid.stage == low.stage == 4
+    assert high.terms["carry"] == pytest.approx(H.soft(0.05, H.CARRY_SCALE_M))
+    assert high.terms["carry"] > mid.terms["carry"] > low.terms["carry"]
+    assert mid.terms["carry"] == pytest.approx(high.terms["carry"] * H.soft(0.01, H.HEIGHT_SCALE_M))
+    # Closer to the target at the carry height pays more.
+    near = _observe(_state(**held, cube=np.array([TARGET_XY[0] - 0.02, 0.0, BOARD + 0.06]), cube_bottom=H.LIFT_H_M),
+                    lifted=True, pot=pot)
+    assert near.value > high.value
+    # Over the target after a high carry: lowering stage, lower pays more.
+    over = _observe(_state(**held, cube=target_cube(0.03), cube_bottom=0.03), lifted=True, pot=pot)
+    lower = _observe(_state(**held, cube=target_cube(0.01), cube_bottom=0.01), lifted=True, pot=pot)
+    assert over.stage == lower.stage == 5 and lower.value > over.value
     # Opening high up loses the hold bonus, near the board it does not.
     opening = np.r_[np.zeros(5), 1.0]
-    assert _observe(_state(**held, cube_bottom=0.03, action=opening, prev_action=opening), lifted=True).terms["c_hold"] == 0.0
-    assert _observe(_state(**held, cube=target_cube, cube_bottom=0.002, action=opening, prev_action=opening),
-                    lifted=True).terms["c_hold"] == 1.0
-    placed = _observe(_state(cube=target_cube, cube_bottom=0.0), lifted=True, resting_inside=True)
-    assert placed.stage == 6
+    assert _observe(_state(**held, cube_bottom=0.03, action=opening, prev_action=opening), lifted=True,
+                    pot=_potential(H.LIFT_H_M)).terms["c_hold"] == 0.0
+    assert _observe(_state(**held, cube=target_cube(0.002), cube_bottom=0.002, action=opening, prev_action=opening),
+                    lifted=True, pot=_potential(H.LIFT_H_M)).terms["c_hold"] == 1.0
+    # Placed: release stage. Losing the lift (drop / outside) resets the peak.
+    assert _observe(_state(cube=target_cube(0.0), cube_bottom=0.0), lifted=True, resting_inside=True, pot=pot).stage == 6
+    _observe(_state(cube_bottom=0.0), lifted=False, pot=pot)
+    assert pot.h_peak == 0.0
     # A grasp needs GRASP_FRAC of the physics samples; fewer is still closing (stage 2).
     assert _observe(_state(between_jaws=True, both_jaws=True, enclosed_fraction=0.5)).stage == 2
+
+
+def test_hs1_teachers_carry_their_own_environment_version(hs1_config) -> None:
+    from pure_rl.observation import HS1_TEACHER_ENV_VERSION, TEACHER_ENV_VERSION, expected_version_for_obs_mode
+    assert expected_version_for_obs_mode("privileged", "hs1") == HS1_TEACHER_ENV_VERSION != TEACHER_ENV_VERSION
+    assert expected_version_for_obs_mode("privileged", "v21-fit-align") == TEACHER_ENV_VERSION
+    assert expected_version_for_obs_mode("actor", "hs1") == expected_version_for_obs_mode("actor")
+    hs1 = PureRLPickPlace20HzEnv(config_path=hs1_config, obs_mode="privileged")
+    base = PureRLPickPlace20HzEnv(obs_mode="privileged")
+    try:
+        assert hs1.environment_version == HS1_TEACHER_ENV_VERSION and base.environment_version == TEACHER_ENV_VERSION
+    finally:
+        hs1.close(); base.close()
 
 
 def test_grasp_stages_drive_the_archive_check() -> None:
