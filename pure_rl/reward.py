@@ -1,4 +1,4 @@
-"""Staged rewards for the v18 approach, v19 lift and v20 enclosed-grasp experiments."""
+"""Staged rewards for the v18 approach, v19 lift, v20 enclosed-grasp and v21 same-sample experiments."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -6,11 +6,13 @@ from dataclasses import dataclass
 import numpy as np
 
 from .judge import PickPlaceJudge
-from .kinematics import CUBE_HALF, TARGET_XY
+from .kinematics import (  # noqa: F401  (geometry re-exported for callers and tests)
+    CUBE_HALF, TARGET_XY, _point_segment_distance, cube_between_jaws, jaw_wedge, pair_distance, side_face_distances,
+)
 from .vision import N_VISIBILITY_RAYS
 
-REWARD_VERSION = "v20"
-REWARD_VERSIONS = ("v18", "v19", REWARD_VERSION, "v20-fit")
+REWARD_VERSION = "v21"
+REWARD_VERSIONS = ("v18", "v19", "v20", "v20-fit", "v21")
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
 N_STAGES = 4  # approach, close, carry, release
@@ -33,9 +35,13 @@ class Potential:
 
     stage: int
     terms: dict[str, float]
+    # v21 interpolates between two stage levels; the stage label is then the band the level lies in.
+    level: float | None = None
 
     @property
     def value(self) -> float:
+        if self.level is not None:
+            return self.level
         inner = sum(self.terms.values()) / len(self.terms) if self.terms else 0.0
         return (self.stage + inner) / N_STAGES
 
@@ -51,78 +57,6 @@ def closeness(distance: float, reference: float) -> float:
     distance = max(float(distance), 0.0)
     reference = max(float(reference), np.finfo(float).eps)
     return reference / (reference + distance)
-
-
-def _point_segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
-    ab = b - a
-    length_sq = float(ab @ ab)
-    t = 0.0 if length_sq <= 0.0 else float(np.clip((p - a) @ ab / length_sq, 0.0, 1.0))
-    return float(np.linalg.norm(a + t * ab - p))
-
-
-def jaw_wedge(pivot: np.ndarray, gripperframe: np.ndarray, fingertip: np.ndarray, cube: np.ndarray) -> tuple[float, bool, float]:
-    """The jaw wedge is the triangle of the moving-jaw hinge (MJCF body ``moving_jaw_so101_v1``),
-    the fixed-jaw site (``gripperframe``) and the moving-jaw site (``moving_fingertip``).
-
-    Returns (distance from the cube centre to the triangle, whether the centre projects inside it,
-    out-of-plane offset). A real grasp holds the cube deep in the jaws, about 18 mm from the line
-    between the two tips (scripted physics grasp), so the tip segment of v12-v13 was the wrong goal."""
-    a, b, c, p = (np.asarray(v, dtype=float) for v in (pivot, gripperframe, fingertip, cube))
-    normal = np.cross(b - a, c - a)
-    area2 = float(np.linalg.norm(normal))
-    if area2 <= np.finfo(float).eps:
-        return min(_point_segment_distance(p, a, b), _point_segment_distance(p, a, c)), False, float("inf")
-    normal /= area2
-    height = float((p - a) @ normal)
-    q = p - height * normal
-    v0, v1, v2 = b - a, c - a, q - a
-    d00, d01, d11, d20, d21 = v0 @ v0, v0 @ v1, v1 @ v1, v2 @ v0, v2 @ v1
-    den = d00 * d11 - d01 * d01
-    v = (d11 * d20 - d01 * d21) / den
-    w = (d00 * d21 - d01 * d20) / den
-    inside = bool(v > 0.0 and w > 0.0 and v + w < 1.0)
-    if inside:
-        return abs(height), True, abs(height)
-    edges = min(_point_segment_distance(p, a, b), _point_segment_distance(p, b, c), _point_segment_distance(p, c, a))
-    return edges, False, abs(height)
-
-
-def cube_between_jaws(pivot: np.ndarray, gripperframe: np.ndarray, fingertip: np.ndarray, cube: np.ndarray) -> bool:
-    """Stage 1 ends here: the cube centre projects inside the jaw wedge and lies within CUBE_HALF
-    (PDF) of its plane, so the plane the jaws close in cuts the cube."""
-    _, inside, out_of_plane = jaw_wedge(pivot, gripperframe, fingertip, cube)
-    return inside and out_of_plane <= CUBE_HALF
-
-
-def side_face_distances(points: np.ndarray, half: np.ndarray) -> np.ndarray:
-    """Distance from a point set (one jaw's MJCF collision vertices, in the cube geom frame) to each
-    finite side-face rectangle of the cube box with half sizes ``half`` (MJCF geom_size).
-
-    Returns a (2, 2) array: [side axis x / y][outward sign + / -]. Points above the top face and
-    inside its outline are ignored: jaws pressed on the top near two opposite edges would otherwise be
-    as close to both side faces as jaws beside them (B8 review). inf when no point is left."""
-    p = np.asarray(points, dtype=float).reshape(-1, 3)
-    hx, hy, hz = (float(v) for v in half)
-    over_top = (p[:, 2] > hz) & (np.abs(p[:, 0]) <= hx) & (np.abs(p[:, 1]) <= hy)
-    p = p[~over_top]
-    if not len(p):
-        return np.full((2, 2), np.inf)
-    over_z = np.maximum(np.abs(p[:, 2]) - hz, 0.0) ** 2
-    over_x = np.maximum(np.abs(p[:, 0]) - hx, 0.0) ** 2
-    over_y = np.maximum(np.abs(p[:, 1]) - hy, 0.0) ** 2
-    out = np.empty((2, 2))
-    for axis, lateral, h in ((0, over_y + over_z, hx), (1, over_x + over_z, hy)):
-        out[axis, 0] = np.min((p[:, axis] - h) ** 2 + lateral)
-        out[axis, 1] = np.min((p[:, axis] + h) ** 2 + lateral)
-    return np.sqrt(out)
-
-
-def pair_distance(fixed: np.ndarray, moving: np.ndarray) -> float:
-    """e_pair (B8): over both pairs of opposite side faces and both jaw assignments, the smallest
-    distance of the farther jaw. Only both jaws near opposite faces make it small."""
-    return float(min(
-        max(fixed[axis, k], moving[axis, 1 - k]) for axis in (0, 1) for k in (0, 1)
-    ))
 
 
 def antipodal_alignment(closing_axis: np.ndarray, cube_rot: np.ndarray) -> float:
@@ -148,6 +82,7 @@ class PickPlacePotential:
                                                              multiplied by opening only in v18
     2 close     until both jaws hold the cube:              closing fraction of the MJCF gripper range,
                                                              antipodal alignment of the jaws to the cube faces
+    v21: as v20, but the hold fraction counts only samples with contact and enclosure together
     v20: before the formal lift, both jaws count only with the cube between them; a partial-step
          hold interpolates from the stage-1 level to the stage-2 level by the both-jaw substep fraction
     3 carry     while both jaws hold it or it is lifted:    airborne grasp fraction before lift in v19
@@ -183,6 +118,12 @@ class PickPlacePotential:
             np.zeros(3),
         )
 
+    def _without_contact(self, between_jaws, grip, closing_axis, cube_rot, span, pair_distance) -> Potential:
+        """v21 L_before: the stage-1 close score with the cube between the jaws, else the approach."""
+        if between_jaws:
+            return Potential(1, self._close_terms(grip, closing_axis, cube_rot, span))
+        return Potential(0, {"approach": closeness(pair_distance(), self.d0)})
+
     def _close_terms(self, grip: float, closing_axis: np.ndarray, cube_rot: np.ndarray, span: float) -> dict[str, float]:
         """Stage-1 terms: closing fraction of the MJCF gripper range and antipodal alignment."""
         # Strictly below 1: the fully closed limit is never reached with a cube between the jaws.
@@ -206,6 +147,7 @@ class PickPlacePotential:
         n_visible: int,
         airborne_grasp_fraction: float = 0.0,
         both_jaw_fraction: float = 0.0,
+        enclosed_fraction: float = 0.0,
         jaw_gap: float = float("inf"),
     ) -> Potential:
         if not judge.lifted:
@@ -240,6 +182,19 @@ class PickPlacePotential:
                 # L = L_before + f (L_grasp - L_before), L_grasp = 2 / N_STAGES (docs/NEXT_RUN.md).
                 return Potential(1, {"grasp_hold": inner + hold * (1.0 - inner)})
             both_jaws = False
+        if self.reward_version == "v21" and not judge.lifted and both_jaws:
+            # v21: f counts only physics samples with both jaws on the cube AND the cube inside the jaw
+            # wedge in that same sample. v20 counted contacts per substep but tested the wedge once,
+            # after the control step, so a contact and an enclosure at different moments could pass.
+            hold = _unit(enclosed_fraction)
+            if hold >= 1.0:
+                return Potential(2, {"lifted": 0.0, "closeness": 0.0})
+            if hold > 0.0:
+                # L = L_before + f (L_grasp - L_before); L_before is the level without the contact.
+                before = self._without_contact(between_jaws, grip, closing_axis, cube_rot, span, pair_distance).value
+                level = before + hold * (2.0 / N_STAGES - before)
+                return Potential(min(int(level * N_STAGES), 1), {"grasp_hold": hold}, level=level)
+            both_jaws = False
         if both_jaws or judge.lifted:
             if not judge.lifted:
                 lift_progress = airborne_grasp_fraction if self.reward_version == "v19" else 0.0
@@ -253,7 +208,7 @@ class PickPlacePotential:
         # Evaluate the expensive jaw geometry only in stage 0. v19 retains the v16 approach so
         # the lift signal can be compared separately from v18's opening multiplier.
         approach = closeness(pair_distance(), self.d0)
-        if self.reward_version in ("v19", "v20"):
+        if self.reward_version in ("v19", "v20", "v21"):
             return Potential(0, {"approach": approach})
         if self.reward_version == "v20-fit":
             # Jaw-tip gap against the cube width (PDF 25 mm): full once the cube fits between the tips,

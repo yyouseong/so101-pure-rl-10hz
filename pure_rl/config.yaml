@@ -1,7 +1,7 @@
 task:
   model_xml: models_pick_place/pick_place_scene.xml
 
-reward_version: v20  # v20-fit adds the jaw-gap fit to stage 0; v18 / v19 for the earlier pilots
+reward_version: v21  # v20 = control (wedge tested at the step end); v20-fit, v19, v18 = earlier arms
 
 training:
   total_timesteps: 3000000  # Redesign plan E2, per teacher seed

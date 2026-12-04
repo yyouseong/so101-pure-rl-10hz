@@ -160,16 +160,18 @@ def test_scripted_trajectory_levels_and_return(successful_trajectory) -> None:
     for _, info in success:
         assert (info["both_jaw_substeps"] > 0) == info["both_jaws"]
         assert 0 <= info["airborne_grasp_substeps"] <= info["both_jaw_substeps"] <= FRAME_SKIP
+        assert 0 <= info["enclosed_airborne_substeps"] <= info["enclosed_grasp_substeps"] <= info["both_jaw_substeps"]
+        assert info["longest_enclosed_run"] <= info["enclosed_grasp_substeps"]
         if info["stage_idx"] == 2 and not info["has_lifted"]:
-            # v20 (default): a pre-lift stage-2 grasp is a full-step hold and carries no lift term.
-            assert info["potential_terms"]["lifted"] == 0.0 and info["both_jaw_substeps"] == FRAME_SKIP
+            # v21 (default): a pre-lift stage-2 grasp is a full-step same-sample enclosed hold.
+            assert info["potential_terms"]["lifted"] == 0.0 and info["enclosed_grasp_substeps"] == FRAME_SKIP
         frac = info["both_jaw_substep_frac"]
         assert frac is None or 0.0 < frac <= 1.0
     for _, info in success:
-        if info["stage_idx"] == 1 and "grasp_hold" in info["potential_terms"]:
-            # v20: a partial-step hold of the cube between the jaws, below the stage-2 level.
-            assert 0 < info["both_jaw_substeps"] < FRAME_SKIP
-            assert info["phi"] == pytest.approx((1.0 + info["potential_terms"]["grasp_hold"]) / N_STAGES)
+        if "grasp_hold" in info["potential_terms"]:
+            # v21: a partial-step same-sample hold, interpolated below the stage-2 level.
+            assert info["potential_terms"]["grasp_hold"] == pytest.approx(info["enclosed_grasp_substeps"] / FRAME_SKIP)
+            assert 0 < info["enclosed_grasp_substeps"] < FRAME_SKIP and info["phi"] < 2 / N_STAGES
         elif info["stage_idx"] == 1:
             closing, align = info["potential_terms"]["closing"], info["potential_terms"]["align"]
             assert 0.0 <= closing < 1.0 and 0.0 <= align <= 1.0
@@ -428,7 +430,7 @@ def test_training_archive_waits_for_a_grasp_at_the_saved_pose(monkeypatch) -> No
     try:
         env.reset(seed=SCRIPTED_SEED, options={"reset_stage": "ready"})
         # The archive rule is about a one-sample touch scoring stage 2, which v19 allows at the ready pose.
-        env._potential.reward_version = "v19"
+        env.reward_version = env._potential.reward_version = "v19"
         scene_contacts = env.mon.contacts
         for keep_at_boundary in (False, True):
             samples = iter(range(FRAME_SKIP + 1))
@@ -646,3 +648,81 @@ def test_v20_fit_pays_opening_only_until_the_cube_fits_between_the_tips() -> Non
     assert fits.terms["fit_approach"] == pytest.approx(closeness(0.05, 0.1)) == wide.terms["fit_approach"]
     # v20 itself keeps the v16 approach in stage 0.
     assert _observe_v20("v20", grip=-1.0, gap=0.0056).terms == {"approach": pytest.approx(closeness(0.05, 0.1))}
+
+
+
+def _observe_v21(*, both_jaws=True, between_jaws=False, enclosed=0.0, grip=-0.5, distance=0.05):
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0, reward_version="v21")
+    return potential.observe(
+        PickPlaceJudge(), both_jaws=both_jaws, between_jaws=between_jaws, cube=np.zeros(3),
+        pair_distance=lambda: distance, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=grip,
+        n_visible=0, both_jaw_fraction=1.0, enclosed_fraction=enclosed,
+    )
+
+
+def test_v21_counts_only_samples_with_contact_and_enclosure_together() -> None:
+    # Both jaws touched in every sample (v20's f = 1) but never with the cube in the wedge: no grasp.
+    for between in (False, True):
+        assert _observe_v21(between_jaws=between, enclosed=0.0) == _observe_v21(
+            both_jaws=False, between_jaws=between, enclosed=0.0)
+    # Interpolation from the level without the contact, in the order 0 < 1 < 25 samples.
+    for between in (False, True):
+        before = _observe_v21(both_jaws=False, between_jaws=between).value
+        one = _observe_v21(between_jaws=between, enclosed=1 / FRAME_SKIP)
+        f = 9 / FRAME_SKIP
+        mid = _observe_v21(between_jaws=between, enclosed=f)
+        full = _observe_v21(between_jaws=between, enclosed=1.0)
+        assert before < one.value < mid.value < full.value == pytest.approx(2 / N_STAGES)
+        assert mid.value == pytest.approx(before + f * (2 / N_STAGES - before))
+        assert full.stage == 2
+        for p in (one, mid):
+            # The label is the band the interpolated level lies in.
+            assert p.stage / N_STAGES <= p.value < (p.stage + 1) / N_STAGES and p.stage <= 1
+
+
+def test_same_sample_counters_pair_each_contact_with_its_own_pose(monkeypatch) -> None:
+    env = PureRLPickPlace20HzEnv(eval_mode=True)
+    try:
+        env.reset(seed=SCRIPTED_SEED)
+        scene_contacts = env.mon.contacts
+        contact_at = {0, 1, 2, 5, 6, 7}
+        wedge_at = {1, 2, 3, 6, 7, 8}
+        counter = iter(range(10 * FRAME_SKIP))
+        current = {"i": -1}
+
+        def contacts(data):
+            current["i"] = next(counter)
+            both = current["i"] in contact_at
+            return scene_contacts(data) | dict(fixed=both, moving=both, robot_cube=both, cube_floor=current["i"] != 7)
+
+        monkeypatch.setattr(env.mon, "contacts", contacts)
+        monkeypatch.setattr(env.mon, "cube_between_jaws", lambda data: current["i"] in wedge_at)
+        _, _, terminated, truncated, info = env.step(np.zeros(env.action_space.shape))
+        assert not terminated and not truncated
+        assert info["both_jaw_substeps"] == 6
+        assert info["enclosed_grasp_substeps"] == 4  # samples 1, 2, 6, 7
+        assert info["enclosed_airborne_substeps"] == 1  # sample 7
+        assert info["longest_enclosed_run"] == 2
+        assert info["reached_same_sample_enclosed_grasp"]
+    finally:
+        env.close()
+
+
+def test_v21_archive_needs_the_cube_in_the_wedge_at_the_saved_pose(monkeypatch) -> None:
+    env = PureRLPickPlace20HzEnv(eval_mode=False, dr_config=DRConfig.clean(), visited_state_resets=True)
+    try:
+        assert env.reward_version == "v21"
+        env.reset(seed=SCRIPTED_SEED, options={"reset_stage": "ready"})
+        scene_contacts = env.mon.contacts
+        monkeypatch.setattr(env.mon, "contacts", lambda data: scene_contacts(data) | dict(
+            fixed=True, moving=True, robot_cube=True, cube_floor=True))
+        for wedge_at_saved_pose in (False, True):
+            calls = iter(range(FRAME_SKIP + 1))
+            # Enclosed in all 25 samples; the extra call is the archive check at the step-end pose.
+            monkeypatch.setattr(env.mon, "cube_between_jaws",
+                                lambda data: next(calls) < FRAME_SKIP or wedge_at_saved_pose)
+            _, _, _, _, info = env.step(np.zeros(env.action_space.shape))
+            assert info["stage_idx"] == 2 and info["enclosed_grasp_substeps"] == FRAME_SKIP
+            assert (2 in env.stage_archive) == wedge_at_saved_pose
+    finally:
+        env.close()
