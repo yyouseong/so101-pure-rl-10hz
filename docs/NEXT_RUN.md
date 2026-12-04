@@ -2,6 +2,70 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
+## 다음 실험 v21-fit — 집게가 큐브 폭만큼 벌어진 접근 (`reward-v21-fit`)
+
+v21의 파지 판정은 그대로 두고 0단계 점수에만 `fit`을 곱한다. `pure_rl/config.yaml`의 기본 `reward_version`이 `v21-fit`이다. 대조군은 아래 v21 3M 실행이다.
+
+### v21 3M 결과 (i7-12700 PC, 2026-12-04)
+
+`teacher_v21_s20060`: v21, seed `20060`, 50k마다 DEV `100–129` 검증. 2.35M에서 사용자 결정으로 멈췄다.
+
+| 구간 | 양쪽 집게 접촉 (clean · latency) | 감싼 파지 (v20 · v21 기준) | 공중 파지 | lift · 성공 |
+|---|---|---|---|---|
+| 0–400k | 0–30% | 0 | 0–7% | 0 |
+| 450k–950k | 23–77% | 0 | 3–37% | 0 |
+| 1.0M (go/no-go) | 0% | 0 | 0 | 0, no-go |
+| 1.05M–1.65M | 0–80% | 0 | 0–37% | 0 |
+| 1.7M–2.3M | 0–93% (2.05M: 83% · 87%) | 0 | 최대 40% · 60% | 0 |
+
+2.05M 체크포인트 진단 (`diagnose_grasp`, clean 30회, 그리퍼 추적 포함):
+
+| 항목 | 값 |
+|---|---|
+| 양쪽 접촉 회차 / step | 100% / 648 (latency 87% / 609) |
+| 감싼 파지, lift | 0 |
+| 양쪽 접촉 step의 그리퍼 각도 | 648/648이 −0.175 rad(닫힌 한계). 전체 step의 10·50·90 백분위도 모두 −0.175 |
+| 접촉 중 집게 끝 간격 | 5.6 mm (큐브 폭 25 mm) |
+| 접촉 중 큐브 중심–쐐기 거리 중앙값 | 17.3 mm. 쐐기 안 투영 0.5%, 그때도 평면에서 20 mm(> `CUBE_HALF`) |
+| 종료 (clean) | 작업 영역 이탈 10, 바닥 10, 시간 10 |
+
+정책은 처음부터 끝까지 그리퍼를 닫고 큐브 바깥을 누르거나 밀어 올린다. v21은 이것에 파지 점수를 주지 않지만, 0단계 `approach`가 닫은 집게로 큐브 옆에 붙어도 약 0.8이라 집게를 벌릴 이유가 없다. 판단표의 "그리퍼를 닫은 채 0단계" → 피드백 4다.
+
+### v21-fit 변경
+
+- 0단계: `fit_approach = approach × fit`, `fit = min(집게 끝 간격 / (2 × CUBE_HALF), 1)`. 간격은 MJCF `gripperframe`–`moving_fingertip` site 거리, 큐브 폭은 PDF 25 mm. 코드에 있던 `v20-fit`과 같은 식이다.
+- v21 유지 보간의 `L_before`도 0단계이면 같은 `fit_approach` 점수에서 출발한다. 1단계 이후, 같은 샘플 파지 판정, Go-Explore 2단계 저장 조건(쐐기 확인)은 v21과 같다.
+- 닫힌 한계(5.6 mm)는 `fit` 0.22, 0 rad(19.2 mm)는 0.77, 준비 자세 0.2 rad(35.1 mm)부터 1이다. 준비 자세 점수는 v21과 같고, 더 벌려도 오르지 않는다(v18의 과개방 방지).
+- 닫힘 방향 투영 폭은 넣지 않았다. 지금 병목은 그리퍼를 아예 벌리지 않는 것이다.
+
+### 제약·상수 확인
+
+새 상수는 없다. `CUBE_HALF`(PDF), MJCF site 위치(매 step 계산), 기존 단계 구조만 쓴다. 그리퍼는 정책 출력이고 스크립트·사전 계산 자세·행동은 없다. 특권 교사 보상에만 쓴다.
+
+### 테스트
+
+`PYTHONPATH=. MUJOCO_GL=egl python -m pytest -q tests`: 107개 통과. v21 보간·저장 테스트를 `v21`, `v21-fit` 둘 다로 돌리고, `fit`의 포화·닫힌 집게 점수·`L_before` 출발점을 확인한다.
+
+### 실행 (i7 PC는 한 번에 하나)
+
+```bash
+git fetch && git checkout reward-v21-fit
+PYTHONPATH=. MUJOCO_GL=egl python -m pytest -q tests
+mkdir -p outputs
+PYTHONPATH=. nohup python -m pure_rl.train --obs-mode privileged --seed 20060 --run-name teacher_v21fit_pilot_s20060 --steps 300000 --val-offset 50000 --eval-workers 2 > outputs/teacher_v21fit_pilot_s20060.log 2>&1 &
+PYTHONPATH=. python -m pure_rl.diagnose_grasp --policy outputs/teacher_v21fit_pilot_s20060/policy_final.zip --out outputs/diag_teacher_v21fit_pilot_s20060
+```
+
+### 판단 기준 (300k, v21 3M 실행의 같은 step과 비교)
+
+| 결과 | 다음 행동 |
+|---|---|
+| 1단계 진입(`max_stage` ≥ 1)과 감싼 파지가 나오고 lift > 0 | v21-fit 3M (seed `20036`, `20048`, `20060`) |
+| 감싼 파지는 나오고 lift 0 | 진단의 파지 후 항목 → 피드백 3(높이 진행 항) |
+| 그리퍼는 벌리는데 쐐기에 못 들어감 | 피드백 4의 닫힘 방향 투영 폭 |
+| 여전히 닫은 채 0단계 | 접촉 중 그리퍼 각도부터 다시 진단 |
+
+
 ## 다음 실험 v21 — 같은 물리 샘플에서 판정한 파지 유지 (`reward-v21-same-sample`)
 
 v21은 v20의 유지 보간에서 "양쪽 접촉"과 "큐브가 집게 사이"를 같은 물리 샘플에서 함께 확인한다. `pure_rl/config.yaml`의 기본 `reward_version`이 `v21`이다. v20은 같은 코드에서 대조군으로 함께 돌린다. 학습은 다른 PC에서 한다.

@@ -153,7 +153,8 @@ def test_scripted_trajectory_levels_and_return(successful_trajectory) -> None:
         assert Potential(stage, {"term": 0.0}).value == pytest.approx(stage / N_STAGES)
         assert Potential(stage, {"term": 1.0}).value == pytest.approx((stage + 1) / N_STAGES)
     # The two-jaw approach peaks on the last step before the cube centre is between the jaws.
-    approach = [info["potential_terms"]["approach"] for _, info in success if info["stage_idx"] == 0]
+    # (v21-fit names it fit_approach: the scripted gripper is open, so the fit factor is 1.)
+    approach = [next(iter(info["potential_terms"].values())) for _, info in success if info["stage_idx"] == 0]
     first_close = next(i for i, (_, info) in enumerate(success) if info["stage_idx"] == 1)
     assert len(approach) == first_close and approach[-1] == max(approach) > 0.8
     # Simultaneous-contact substeps: 0 without a both-jaw step, at most the 25 physics substeps.
@@ -651,33 +652,60 @@ def test_v20_fit_pays_opening_only_until_the_cube_fits_between_the_tips() -> Non
 
 
 
-def _observe_v21(*, both_jaws=True, between_jaws=False, enclosed=0.0, grip=-0.5, distance=0.05):
-    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0, reward_version="v21")
+def _observe_v21(version="v21", *, both_jaws=True, between_jaws=False, enclosed=0.0, grip=-0.5, distance=0.05,
+                  gap=0.0056):
+    potential = PickPlacePotential(0.1, SURFACE_Z, 1.0, -1.0, reward_version=version)
     return potential.observe(
         PickPlaceJudge(), both_jaws=both_jaws, between_jaws=between_jaws, cube=np.zeros(3),
         pair_distance=lambda: distance, closing_axis=np.array([1.0, 0, 0]), cube_rot=np.eye(3), grip=grip,
-        n_visible=0, both_jaw_fraction=1.0, enclosed_fraction=enclosed,
+        n_visible=0, both_jaw_fraction=1.0, enclosed_fraction=enclosed, jaw_gap=gap,
     )
 
 
-def test_v21_counts_only_samples_with_contact_and_enclosure_together() -> None:
+@pytest.mark.parametrize("version", ["v21", "v21-fit"])
+def test_v21_counts_only_samples_with_contact_and_enclosure_together(version) -> None:
     # Both jaws touched in every sample (v20's f = 1) but never with the cube in the wedge: no grasp.
     for between in (False, True):
-        assert _observe_v21(between_jaws=between, enclosed=0.0) == _observe_v21(
-            both_jaws=False, between_jaws=between, enclosed=0.0)
+        assert _observe_v21(version, between_jaws=between, enclosed=0.0) == _observe_v21(
+            version, both_jaws=False, between_jaws=between, enclosed=0.0)
     # Interpolation from the level without the contact, in the order 0 < 1 < 25 samples.
     for between in (False, True):
-        before = _observe_v21(both_jaws=False, between_jaws=between).value
-        one = _observe_v21(between_jaws=between, enclosed=1 / FRAME_SKIP)
+        before = _observe_v21(version, both_jaws=False, between_jaws=between).value
+        one = _observe_v21(version, between_jaws=between, enclosed=1 / FRAME_SKIP)
         f = 9 / FRAME_SKIP
-        mid = _observe_v21(between_jaws=between, enclosed=f)
-        full = _observe_v21(between_jaws=between, enclosed=1.0)
+        mid = _observe_v21(version, between_jaws=between, enclosed=f)
+        full = _observe_v21(version, between_jaws=between, enclosed=1.0)
         assert before < one.value < mid.value < full.value == pytest.approx(2 / N_STAGES)
         assert mid.value == pytest.approx(before + f * (2 / N_STAGES - before))
         assert full.stage == 2
         for p in (one, mid):
             # The label is the band the interpolated level lies in.
             assert p.stage / N_STAGES <= p.value < (p.stage + 1) / N_STAGES and p.stage <= 1
+
+
+def test_v21_fit_stage0_pays_opening_only_until_the_cube_fits() -> None:
+    """v21 3M pressed the cube with closed jaws (5.6 mm tip gap); v21-fit scales stage 0 by the gap
+    over the PDF cube width, saturating once the cube fits (no pay for opening wider, unlike v18)."""
+    approach = closeness(0.05, 0.1)
+    closed = _observe_v21("v21-fit", both_jaws=False, grip=-1.0, gap=0.0056)
+    fits = _observe_v21("v21-fit", both_jaws=False, grip=0.0, gap=2 * CUBE_HALF)
+    wide = _observe_v21("v21-fit", both_jaws=False, grip=1.0, gap=0.136)
+    assert closed.stage == fits.stage == wide.stage == 0
+    assert closed.terms == {"fit_approach": pytest.approx(approach * 0.0056 / (2 * CUBE_HALF))}
+    assert fits.terms == wide.terms == {"fit_approach": pytest.approx(approach)}
+    assert closed.value < fits.value == pytest.approx(wide.value)
+    # Pressing the outside with closed jaws (no same-sample enclosure) scores as the closed stage 0.
+    assert _observe_v21("v21-fit", grip=-1.0, gap=0.0056, enclosed=0.0) == closed
+    # v21 keeps the v16 approach whatever the gap.
+    assert _observe_v21("v21", both_jaws=False, gap=0.0056).terms == {"approach": pytest.approx(approach)}
+    # Stage 1 and the hold interpolation from it do not depend on the gap.
+    for gap in (0.0056, 0.136):
+        assert _observe_v21("v21-fit", between_jaws=True, enclosed=0.4, gap=gap) == _observe_v21(
+            "v21", between_jaws=True, enclosed=0.4, gap=gap)
+    # The hold interpolation in stage 0 starts from the fit-scaled level.
+    f = 9 / FRAME_SKIP
+    mid = _observe_v21("v21-fit", enclosed=f, gap=0.0056)
+    assert mid.value == pytest.approx(closed.value + f * (2 / N_STAGES - closed.value))
 
 
 def test_same_sample_counters_pair_each_contact_with_its_own_pose(monkeypatch) -> None:
@@ -708,10 +736,16 @@ def test_same_sample_counters_pair_each_contact_with_its_own_pose(monkeypatch) -
         env.close()
 
 
-def test_v21_archive_needs_the_cube_in_the_wedge_at_the_saved_pose(monkeypatch) -> None:
-    env = PureRLPickPlace20HzEnv(eval_mode=False, dr_config=DRConfig.clean(), visited_state_resets=True)
+@pytest.mark.parametrize("version", ["v21", "v21-fit"])
+def test_v21_archive_needs_the_cube_in_the_wedge_at_the_saved_pose(monkeypatch, tmp_path, version) -> None:
+    settings = load_config()
+    settings["reward_version"] = version
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(settings))
+    env = PureRLPickPlace20HzEnv(config_path=config, eval_mode=False, dr_config=DRConfig.clean(),
+                                 visited_state_resets=True)
     try:
-        assert env.reward_version == "v21"
+        assert env.reward_version == version
         env.reset(seed=SCRIPTED_SEED, options={"reset_stage": "ready"})
         scene_contacts = env.mon.contacts
         monkeypatch.setattr(env.mon, "contacts", lambda data: scene_contacts(data) | dict(

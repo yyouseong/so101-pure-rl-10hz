@@ -20,7 +20,7 @@ from .latency import DRConfig
 from .model_cache import load_model
 from .observation import ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, ObservationBuilder, expected_version_for_obs_mode
 from .reward import (
-    PickPlacePotential, ReleaseDisplacementMonitor, compute_step_reward, configured_reward_version,
+    SAME_SAMPLE_VERSIONS, PickPlacePotential, ReleaseDisplacementMonitor, compute_step_reward, configured_reward_version,
     cube_between_jaws, pair_distance,
 )
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
@@ -292,7 +292,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         # at the control boundary, so query contacts for the exact pose the archive will restore.
         mujoco.mj_collision(self.model, self.data)
         contacts = self.mon.contacts(self.data)
-        if self.reward_version == "v21":
+        if self.reward_version in SAME_SAMPLE_VERSIONS:
             # v21 also needs the cube inside the jaw wedge at the pose the archive will restore.
             return contacts["fixed"] and contacts["moving"] and self.mon.cube_between_jaws(self.data)
         return contacts["fixed"] and contacts["moving"]

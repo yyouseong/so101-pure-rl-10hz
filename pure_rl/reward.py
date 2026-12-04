@@ -1,4 +1,4 @@
-"""Staged rewards for the v18 approach, v19 lift, v20 enclosed-grasp and v21 same-sample experiments."""
+"""Staged rewards for the v18 approach, v19 lift, v20 enclosed-grasp, v21 same-sample and v21-fit experiments."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,7 +12,8 @@ from .kinematics import (  # noqa: F401  (geometry re-exported for callers and t
 from .vision import N_VISIBILITY_RAYS
 
 REWARD_VERSION = "v20"
-REWARD_VERSIONS = ("v18", "v19", REWARD_VERSION, "v20-fit", "v21")
+REWARD_VERSIONS = ("v18", "v19", REWARD_VERSION, "v20-fit", "v21", "v21-fit")
+SAME_SAMPLE_VERSIONS = ("v21", "v21-fit")  # Pre-lift hold counted per physics sample
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
 N_STAGES = 4  # approach, close, carry, release
@@ -83,6 +84,7 @@ class PickPlacePotential:
     2 close     until both jaws hold the cube:              closing fraction of the MJCF gripper range,
                                                              antipodal alignment of the jaws to the cube faces
     v21: as v20, but the hold fraction counts only samples with contact and enclosure together
+    v21-fit: v21 with the stage-0 approach multiplied by fit = min(jaw-tip gap / cube width, 1)
     v20: before the formal lift, both jaws count only with the cube between them; a partial-step
          hold interpolates from the stage-1 level to the stage-2 level by the both-jaw substep fraction
     3 carry     while both jaws hold it or it is lifted:    airborne grasp fraction before lift in v19
@@ -118,11 +120,24 @@ class PickPlacePotential:
             np.zeros(3),
         )
 
-    def _without_contact(self, between_jaws, grip, closing_axis, cube_rot, span, pair_distance) -> Potential:
-        """v21 L_before: the stage-1 close score with the cube between the jaws, else the approach."""
+    def _without_contact(self, between_jaws, grip, closing_axis, cube_rot, span, pair_distance, jaw_gap) -> Potential:
+        """v21 L_before: the stage-1 close score with the cube between the jaws, else the stage-0 score."""
         if between_jaws:
             return Potential(1, self._close_terms(grip, closing_axis, cube_rot, span))
-        return Potential(0, {"approach": closeness(pair_distance(), self.d0)})
+        return self._approach(pair_distance, jaw_gap)
+
+    def _approach(self, pair_distance, jaw_gap: float) -> Potential:
+        """Stage 0 for v19, v20, v21 (approach) and v21-fit (approach x fit)."""
+        approach = closeness(pair_distance(), self.d0)
+        if self.reward_version == "v21-fit":
+            # v21 3M (seed 20060) pressed the cube with the gripper at the closed limit in every step
+            # (2.05M checkpoint: 648/648 both-jaw steps at -0.175 rad, tip gap 5.6 mm < 25 mm cube):
+            # the v16 approach pays the same near a face whether or not the cube can enter. fit is the
+            # gap between the jaw-tip sites (MJCF gripperframe, moving_fingertip) over the PDF cube
+            # width; it saturates once the cube fits, so opening wider than that earns nothing (v18).
+            fit = _unit(jaw_gap / (2.0 * CUBE_HALF))
+            return Potential(0, {"fit_approach": approach * fit})
+        return Potential(0, {"approach": approach})
 
     def _close_terms(self, grip: float, closing_axis: np.ndarray, cube_rot: np.ndarray, span: float) -> dict[str, float]:
         """Stage-1 terms: closing fraction of the MJCF gripper range and antipodal alignment."""
@@ -182,7 +197,7 @@ class PickPlacePotential:
                 # L = L_before + f (L_grasp - L_before), L_grasp = 2 / N_STAGES (docs/NEXT_RUN.md).
                 return Potential(1, {"grasp_hold": inner + hold * (1.0 - inner)})
             both_jaws = False
-        if self.reward_version == "v21" and not judge.lifted and both_jaws:
+        if self.reward_version in SAME_SAMPLE_VERSIONS and not judge.lifted and both_jaws:
             # v21: f counts only physics samples with both jaws on the cube AND the cube inside the jaw
             # wedge in that same sample. v20 counted contacts per substep but tested the wedge once,
             # after the control step, so a contact and an enclosure at different moments could pass.
@@ -191,7 +206,7 @@ class PickPlacePotential:
                 return Potential(2, {"lifted": 0.0, "closeness": 0.0})
             if hold > 0.0:
                 # L = L_before + f (L_grasp - L_before); L_before is the level without the contact.
-                before = self._without_contact(between_jaws, grip, closing_axis, cube_rot, span, pair_distance).value
+                before = self._without_contact(between_jaws, grip, closing_axis, cube_rot, span, pair_distance, jaw_gap).value
                 level = before + hold * (2.0 / N_STAGES - before)
                 return Potential(min(int(level * N_STAGES), 1), {"grasp_hold": hold}, level=level)
             both_jaws = False
@@ -207,9 +222,9 @@ class PickPlacePotential:
             return Potential(1, self._close_terms(grip, closing_axis, cube_rot, span))
         # Evaluate the expensive jaw geometry only in stage 0. v19 retains the v16 approach so
         # the lift signal can be compared separately from v18's opening multiplier.
+        if self.reward_version in ("v19", "v20") + SAME_SAMPLE_VERSIONS:
+            return self._approach(pair_distance, jaw_gap)
         approach = closeness(pair_distance(), self.d0)
-        if self.reward_version in ("v19", "v20", "v21"):
-            return Potential(0, {"approach": approach})
         if self.reward_version == "v20-fit":
             # Jaw-tip gap against the cube width (PDF 25 mm): full once the cube fits between the tips,
             # so opening wider earns nothing. v18 paid the open fraction of the whole range; its pilot

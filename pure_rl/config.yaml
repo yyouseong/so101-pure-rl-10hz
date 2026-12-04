@@ -1,7 +1,7 @@
 task:
   model_xml: models_pick_place/pick_place_scene.xml
 
-reward_version: v21  # v20 = control (wedge tested at the step end); v20-fit, v19, v18 = earlier arms
+reward_version: v21-fit  # v21 = control (same-sample hold, v16 approach); v20, v20-fit, v19, v18 = earlier arms
 
 training:
   total_timesteps: 3000000  # Redesign plan E2, per teacher seed
