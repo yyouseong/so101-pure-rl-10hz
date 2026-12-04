@@ -2,9 +2,53 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs3, hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs4, hs3, hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 hs4 — 2단계에서 닫을수록 오르는 점수 (`reward-hs4-contact-slope`)
+
+hs3에 2단계 진행 항만 바꿨다. 코드는 `pure_rl/reward_hs4.py`(`ContactSlopePotential`, hs3의 `StraddlePotential`을 상속), 설정은 `pure_rl/config_hs4.yaml`(`config_hs3.yaml`과 `reward_version`만 다름). 교사 버전은 `pure_rl_6dof_20hz_teacher_v8_hs4`.
+
+### hs3 500k 진단 (2026-12-05)
+
+| 진단 | 결과 |
+|---|---|
+| 검증, 준비 자세 결정적 30회 (s20060 500k) | 25회 0단계, 5회 1단계. 집게가 큐브 위 50–115 mm, xy 15–110 mm 떨어진 채 머묾. 평균 최고 단계 0.3(hs1 같은 step 0.73) |
+| 학습 회차, 재시작 단계별 step당 보상 | 2단계 재시작이 0–0.1M부터 0.085–0.106(0단계 수준), s20096도 같음. hs1은 0.1M 0.20, 0.3M부터 0.34 |
+| 학습 환경에서 2단계 재시작 17회 (500k 정책) | 17회 모두 1–2 step 안에 2단계를 떠남(2단계 step 비율 0.1%). 행동 약 (x −0.95, y −0.9, z +0.9) |
+| critic Q, 강제로 넣은 2단계 상태 | 그리퍼·z 명령을 바꿔도 10.6–10.9(0단계 수준). hs1 500k는 24–30 |
+| 정책 없이 2단계 유지(20 step) | 행동 0: 100%, N(0, 0.2): 58%(hs1 46%), N(0, 0.4): 36%(hs1 41%). 2단계가 hs1보다 얇지 않다 |
+| 2단계에서 그리퍼만 −0.3씩 닫기 | 열린 `e_pair` 9–14 mm, 첫 1–2 step은 0.311–0.316으로 제자리. 3–5 step에 양쪽 접촉(0.39–0.43, 한 번은 3단계 0.52) |
+
+원인: 2단계 진행 항 셋(`jaw_contact` 5 mm, `depth`, `hold`)이 닿기 전에는 모두 거의 0이다. 열린 `e_pair`에서 `jaw_contact` 0.03, 사이에 둔 자세의 `depth` ≤ 0, `hold`는 접촉이 필요하다. 그래서 2단계가 1단계보다 조금 나을 뿐 닫는 쪽으로 기울기가 없고, critic이 2단계를 0단계와 같게 배웠다. hs1은 `closing`이 바로 0.72를 줘서 2단계가 0.36이었다.
+
+### hs4 변경 (2단계 진행 항만)
+
+| | 항 | 내용 |
+|---|---|---|
+| G | `closing` | 집게 간격을 70 mm(`GAP_ENTRY_M` 상한)에서 큐브 폭 25 mm까지 선형으로. 양쪽 집게가 닿으면 1이라, 닿은 뒤 더 조여도 오르지 않는다(hs1 1.7M: 계속 조이면 큐브가 빠짐). 큐브가 이미 집게 사이인 2단계에서만 주므로 허공에서 닫기에는 주지 않는다 |
+| H | `jaw_contact` | 기준 5 mm → 15 mm(`CONTACT_SLOPE_M`). 열린 `e_pair` 9–14 mm가 꼬리(0.03)가 아니라 기울기(0.3–0.55) 위에 온다 |
+| | `depth` | 뺐다(사이에 둔 파지에서 ≤ 0, 쐐기 진입도 1–4 mm) |
+
+- 2단계 진행 = 평균(`closing`, `jaw_contact`, `hold`). 나머지 단계·관문·상수는 hs3와 같다.
+- 같은 강제 2단계 상태에서 −0.3씩 닫으면 hs4는 진입 0.336–0.358에서 닫는 step마다 올라 접촉 때 0.429(hs3 0.311–0.316에서 시작, 첫 step 제자리).
+
+### 테스트
+
+`tests/test_hs4_reward.py`: 측정한 닫기 순서에서 2단계 점수가 step마다 오르고 hs3보다 높게 시작, 닿으면 `closing` 1·완전히 열면 0, 2단계 밖에서는 `closing` 없음, 단계 구간·보상 ≥ 0, 교사 버전과 실제 환경 rollout.
+
+### 실행
+
+hs3와 같은 seed(20060, 20072, 20084, 20096, 20108). 이 PC에서는 hs3 s20060을 550k에서 멈추고 hs4 s20060을 돌린다(hs3 s20096은 계속).
+
+```bash
+cd <hs4 작업 폴더>   # 브랜치 reward-hs4-contact-slope
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs4.yaml --obs-mode privileged \
+  --seed 20060 --run-name teacher_hs4_s20060 --val-offset 50000 --eval-workers 2
+```
+
+판단(500k 전후): 2단계 재시작 회차의 step당 보상이 0.3 이상인지, 준비 자세 검증의 평균 최고 단계, 학습 회차의 파지·lift.
 
 ## 실험 hs3 — 집게가 큐브를 사이에 두면 2단계 (`reward-hs3-straddle`)
 
