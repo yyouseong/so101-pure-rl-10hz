@@ -27,7 +27,8 @@ from . import PROJECT_ROOT
 from .timing import MAX_STEPS
 from .env import DRConfig, PureRLPickPlace20HzEnv, load_config
 from .evaluate import DEV_SEEDS, EvalWorkerPool, evaluate_policy_on_seeds
-from .observation import ACTOR_ENV_VERSION, ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION
+from .observation import ACTOR_ENV_VERSION, ACTOR_OBS_SIZE, PRIVILEGED_OBS_SIZE, TEACHER_ENV_VERSION, expected_version_for_obs_mode
+from .reward import configured_reward_version
 from .train import _compute_validation_score
 
 ROLLOUT_SEED_BASE = 30000
@@ -432,7 +433,7 @@ def evaluate_student(
     return clean, stress
 
 
-def load_teacher(teacher_path: Path | str, device: str) -> Any:
+def load_teacher(teacher_path: Path | str, device: str, expected_version: str = TEACHER_ENV_VERSION) -> Any:
     """Plain ``SAC.load`` (custom_objects=None) + strict teacher version / shape check.
 
     The teacher must carry ``environment_version == TEACHER_ENV_VERSION`` with the privileged observation
@@ -442,8 +443,8 @@ def load_teacher(teacher_path: Path | str, device: str) -> Any:
 
     teacher = SAC.load(str(Path(teacher_path).resolve()), device=device)
     ver = getattr(teacher, "environment_version", None)
-    if ver != TEACHER_ENV_VERSION:
-        raise ValueError(f"Teacher environment_version={ver!r} != {TEACHER_ENV_VERSION!r}")
+    if ver != expected_version:
+        raise ValueError(f"Teacher environment_version={ver!r} != {expected_version!r}")
     obs_shape = tuple(teacher.observation_space.shape)
     if obs_shape != (PRIVILEGED_OBS_SIZE,):
         raise ValueError(f"Teacher ({ver}) observation shape {obs_shape} != ({PRIVILEGED_OBS_SIZE},)")
@@ -539,7 +540,9 @@ def run_distillation(
     if out_dir.exists():
         raise FileExistsError(f"Run already exists: {out_dir}")
     # Strict teacher isolation check BEFORE anything is written.
-    teacher = load_teacher(teacher_path, device)
+    # hs1 teachers carry their own version (observation.HS1_TEACHER_ENV_VERSION) and need the hs1 config.
+    teacher = load_teacher(teacher_path, device, expected_version_for_obs_mode(
+        "privileged", configured_reward_version(load_config(config_path))))
     out_dir.mkdir(parents=True)
 
     settings = {

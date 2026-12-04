@@ -23,16 +23,21 @@ OBSERVATION_VERSION = "v3"
 ACTOR_ENV_VERSION = f"pure_rl_6dof_20hz_{OBSERVATION_VERSION}"
 # The teacher's grip vector changed with the moving_fingertip reference.
 TEACHER_ENV_VERSION = "pure_rl_6dof_20hz_teacher_v8"
+# hs1 (constraint-exception reward) stores its lift-peak latch in the d_lift slot, so its teachers
+# carry their own version and never mix with v-series environments.
+HS1_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs1"
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
 _CUBE_XY_HIGH = np.array([CUBE_X[1], CUBE_Y[1]])
 _CUBE_SPEED_SCALE = ACTION_SCALE_XYZ_M / DT  # Week11 displacement per control step
 
 
-def expected_version_for_obs_mode(obs_mode: str) -> str:
+def expected_version_for_obs_mode(obs_mode: str, reward_version: str | None = None) -> str:
     if obs_mode not in OBS_MODES:
         raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
-    return ACTOR_ENV_VERSION if obs_mode == "actor" else TEACHER_ENV_VERSION
+    if obs_mode == "actor":
+        return ACTOR_ENV_VERSION
+    return HS1_TEACHER_ENV_VERSION if reward_version == "hs1" else TEACHER_ENV_VERSION
 
 
 def obs_size_for_obs_mode(obs_mode: str) -> int:

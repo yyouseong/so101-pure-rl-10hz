@@ -80,7 +80,7 @@ def expected_version_for_env(environment: Any) -> str:
     env_ver = getattr(environment, "environment_version", None)
     if obs_mode == "actor":
         return str(env_ver) if env_ver is not None else expected_version_for_obs_mode(obs_mode)
-    want = expected_version_for_obs_mode(obs_mode)
+    want = expected_version_for_obs_mode(obs_mode, getattr(environment, "reward_version", None))
     if env_ver is not None and str(env_ver) != want:
         raise ValueError(f"environment obs_mode={obs_mode!r} has environment_version={env_ver!r} != {want!r}")
     return want

@@ -156,7 +156,7 @@ def main() -> None:
         parser.error(str(exc))
     training = config["training"]
     obs_mode = str(args.obs_mode)
-    env_version = expected_version_for_obs_mode(obs_mode)
+    env_version = expected_version_for_obs_mode(obs_mode, reward_version)
 
     total_steps = int(args.steps or training["total_timesteps"])
     seed = int(training["seed"] if args.seed is None else args.seed)
