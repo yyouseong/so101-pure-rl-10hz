@@ -2,6 +2,8 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
+> **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
 ## 다음 실험 v21-fit — 집게가 큐브 폭만큼 벌어진 접근 (`reward-v21-fit`)
 
 v21의 파지 판정은 그대로 두고 0단계 점수에만 `fit`을 곱한다. `pure_rl/config.yaml`의 기본 `reward_version`이 `v21-fit`이다. 대조군은 아래 v21 3M 실행이다.
@@ -52,15 +54,19 @@ v21의 파지 판정은 그대로 두고 0단계 점수에만 `fit`을 곱한다
 git fetch && git checkout reward-v21-fit
 PYTHONPATH=. MUJOCO_GL=egl python -m pytest -q tests
 mkdir -p outputs
-PYTHONPATH=. nohup python -m pure_rl.train --obs-mode privileged --seed 20060 --run-name teacher_v21fit_pilot_s20060 --steps 300000 --val-offset 50000 --eval-workers 2 > outputs/teacher_v21fit_pilot_s20060.log 2>&1 &
-PYTHONPATH=. python -m pure_rl.diagnose_grasp --policy outputs/teacher_v21fit_pilot_s20060/policy_final.zip --out outputs/diag_teacher_v21fit_pilot_s20060
+# 3M (config 기본값), seed 20060, 50k마다 검증
+PYTHONPATH=. nohup python -m pure_rl.train --obs-mode privileged --seed 20060 --run-name teacher_v21fit_s20060 --val-offset 50000 --eval-workers 2 > outputs/teacher_v21fit_s20060.log 2>&1 &
+# 중간 진단은 체크포인트로: outputs/teacher_v21fit_s20060/checkpoints/sac_pick_place_<step>_steps.zip
+PYTHONPATH=. python -m pure_rl.diagnose_grasp --policy outputs/teacher_v21fit_s20060/policy_final.zip --out outputs/diag_teacher_v21fit_s20060
 ```
 
-### 판단 기준 (300k, v21 3M 실행의 같은 step과 비교)
+- 실행 기록: i7-12700 PC(WSL)에서 `teacher_v21fit_s20060`(3M)을 2026-12-04에 시작했다. 앞서 시작한 300k pilot(`teacher_v21fit_pilot_s20060`)은 20k에서 멈췄다.
+
+### 판단 기준 (v21 3M 실행의 같은 step과 비교: 300k에 첫 확인, 1M go/no-go, 3M 최종)
 
 | 결과 | 다음 행동 |
 |---|---|
-| 1단계 진입(`max_stage` ≥ 1)과 감싼 파지가 나오고 lift > 0 | v21-fit 3M (seed `20036`, `20048`, `20060`) |
+| 1단계 진입(`max_stage` ≥ 1)과 감싼 파지가 나오고 lift > 0 | v21-fit 3M을 seed `20036`, `20048`에서도 재현 |
 | 감싼 파지는 나오고 lift 0 | 진단의 파지 후 항목 → 피드백 3(높이 진행 항) |
 | 그리퍼는 벌리는데 쐐기에 못 들어감 | 피드백 4의 닫힘 방향 투영 폭 |
 | 여전히 닫은 채 0단계 | 접촉 중 그리퍼 각도부터 다시 진단 |
