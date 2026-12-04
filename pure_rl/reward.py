@@ -12,7 +12,7 @@ from .kinematics import (  # noqa: F401  (geometry re-exported for callers and t
 from .vision import N_VISIBILITY_RAYS
 
 REWARD_VERSION = "v20"
-REWARD_VERSIONS = ("v18", "v19", REWARD_VERSION, "v20-fit", "v21", "v21-fit", "v21-fit-align")
+REWARD_VERSIONS = ("v18", "v19", REWARD_VERSION, "v20-fit", "v21", "v21-fit", "v21-fit-align", "hs1")  # hs1: reward_hs1.py
 SAME_SAMPLE_VERSIONS = ("v21", "v21-fit", "v21-fit-align")  # Pre-lift hold counted per physics sample
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty
@@ -112,6 +112,8 @@ class PickPlacePotential:
     4 release   once the lifted cube rests inside the target: opening from the placing angle,
                                                              visible top-view points / 5, hold / 40
     Success (PDF 2 s hold) ends the episode with +100."""
+
+    grasp_stages = (2,)  # Stages whose saved states must still hold the cube (env Go-Explore check)
 
     def __init__(
         self, d0: float, board_top: float, grip_upper: float, grip_lower: float, *, reward_version: str = REWARD_VERSION

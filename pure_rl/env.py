@@ -23,6 +23,7 @@ from .reward import (
     SAME_SAMPLE_VERSIONS, PickPlacePotential, ReleaseDisplacementMonitor, compute_step_reward, configured_reward_version,
     cube_between_jaws, pair_distance,
 )
+from .reward_hs1 import HS1_VERSION, HS1State, HandSetPotential
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -243,13 +244,21 @@ class PureRLPickPlace20HzEnv(gym.Env):
         e_pair0 = self._pair_distance()
         if not np.isfinite(e_pair0):
             raise RuntimeError("Ready pose must give a finite two-jaw approach distance")
-        self._potential = PickPlacePotential(
-            e_pair0,
-            self._step_contacts.board_top,
-            self.action_interface.ranges[-1, 1],
-            self.action_interface.ranges[-1, 0],
-            reward_version=self.reward_version,
-        )
+        if self.reward_version == HS1_VERSION:
+            # Constraint exception: hand-set constants in the reward only (pure_rl/reward_hs1.py).
+            self._potential = HandSetPotential(
+                self._step_contacts.board_top,
+                self.action_interface.ranges[-1, 1],
+                self.action_interface.ranges[-1, 0],
+            )
+        else:
+            self._potential = PickPlacePotential(
+                e_pair0,
+                self._step_contacts.board_top,
+                self.action_interface.ranges[-1, 1],
+                self.action_interface.ranges[-1, 0],
+                reward_version=self.reward_version,
+            )
         self._grasp_penalties = ReleaseDisplacementMonitor(cube)
         self._grasp_depth_m: float | None = None
         self._both_jaw_substeps = self._both_jaw_steps = 0
@@ -292,7 +301,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         # at the control boundary, so query contacts for the exact pose the archive will restore.
         mujoco.mj_collision(self.model, self.data)
         contacts = self.mon.contacts(self.data)
-        if self.reward_version in SAME_SAMPLE_VERSIONS:
+        if self.reward_version in SAME_SAMPLE_VERSIONS + (HS1_VERSION,):
             # v21 also needs the cube inside the jaw wedge at the pose the archive will restore.
             return contacts["fixed"] and contacts["moving"] and self.mon.cube_between_jaws(self.data)
         return contacts["fixed"] and contacts["moving"]
@@ -405,6 +414,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         if not np.all(np.isfinite(a)):
             raise ValueError("action contains NaN or infinity")
         a = np.clip(a, -1.0, 1.0)
+        a_prev = np.asarray(self._prev_action, dtype=np.float64).copy()
         q_obs_prev = self._q_obs
         self._history = [
             self._obs_builder.make_snap(q_obs_prev, self._prev_action), self._history[0],
@@ -442,21 +452,45 @@ class PureRLPickPlace20HzEnv(gym.Env):
         between_jaws = cube_between_jaws(self._jaw_pivot(), self._gripperframe(), self._moving_fingertip(), cube)
         self._reached_enclosed_grasp |= facts.both_jaws and between_jaws
         self._reached_same_sample_enclosed |= facts.enclosed_grasp_substeps > 0
-        potential = self._potential.observe(
-            j,
-            both_jaws=facts.both_jaws,
-            airborne_grasp_fraction=facts.airborne_grasp_substeps / FRAME_SKIP,
-            both_jaw_fraction=facts.both_jaw_substeps / FRAME_SKIP,
-            enclosed_fraction=facts.enclosed_grasp_substeps / FRAME_SKIP,
-            jaw_gap=float(np.linalg.norm(self._gripperframe() - self._moving_fingertip())),
-            between_jaws=between_jaws,
-            cube=cube,
-            pair_distance=self._pair_distance,
-            closing_axis=self._closing_axis(),
-            cube_rot=self.data.xmat[self.mon.cube_bid].reshape(3, 3),
-            grip=self.data.qpos[interface.qadr[-1]],
-            n_visible=self.n_visible,
-        )
+        if self.reward_version == HS1_VERSION:
+            site_rot = self.data.site_xmat[interface.sid_eef].reshape(3, 3)
+            potential = self._potential.observe(j, HS1State(
+                board_top=self._step_contacts.board_top,
+                tcp=self._gripperframe(),
+                fingertip=moving_fingertip.copy(),
+                finger_axis=site_rot[:, 0].copy(),
+                closing_axis=site_rot[:, 2].copy(),
+                cube=cube,
+                cube_rot=self.data.xmat[self.mon.cube_bid].reshape(3, 3).copy(),
+                cube_speed=float(np.linalg.norm(self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3])),
+                cube_bottom=self.mon.cube_bottom_above_surface(self.data),
+                grip=float(self.data.qpos[interface.qadr[-1]]),
+                jaw_gap=float(np.linalg.norm(self._gripperframe() - moving_fingertip)),
+                between_jaws=between_jaws,
+                both_jaws=facts.both_jaws,
+                enclosed_fraction=facts.enclosed_grasp_substeps / FRAME_SKIP,
+                robot_cube=facts.robot_cube,
+                n_visible=self.n_visible,
+                monitor_clear_mm=clearance_mm,
+                action=a,
+                prev_action=a_prev,
+            ))
+        else:
+            potential = self._potential.observe(
+                j,
+                both_jaws=facts.both_jaws,
+                airborne_grasp_fraction=facts.airborne_grasp_substeps / FRAME_SKIP,
+                both_jaw_fraction=facts.both_jaw_substeps / FRAME_SKIP,
+                enclosed_fraction=facts.enclosed_grasp_substeps / FRAME_SKIP,
+                jaw_gap=float(np.linalg.norm(self._gripperframe() - self._moving_fingertip())),
+                between_jaws=between_jaws,
+                cube=cube,
+                pair_distance=self._pair_distance,
+                closing_axis=self._closing_axis(),
+                cube_rot=self.data.xmat[self.mon.cube_bid].reshape(3, 3),
+                grip=self.data.qpos[interface.qadr[-1]],
+                n_visible=self.n_visible,
+            )
         self._grasp_penalties.observe(j, cube=cube, both_jaws=facts.both_jaws)
         prev_phi = self._phi
         self._phi = potential.value
@@ -484,7 +518,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # at least the PDF 2 s hold.
             and not self._robot_floor
             and MAX_STEPS - j.n_steps >= HOLD_STEPS_REQUIRED
-            and (potential.stage != 2 or not self.confirm_grasp_at_archive or self._both_jaws_at_saved_pose())
+            and (potential.stage not in self._potential.grasp_stages or not self.confirm_grasp_at_archive
+                 or self._both_jaws_at_saved_pose())
         ):
             # A one-sample touch can score stage 2 but need not provide a usable grasp at reset.
             self.stage_archive.setdefault(potential.stage, []).append(self._snapshot(obs))
