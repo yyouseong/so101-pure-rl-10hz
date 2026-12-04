@@ -28,7 +28,9 @@ TEACHER_ENV_VERSION = "pure_rl_6dof_20hz_teacher_v8"
 HS1_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs1"
 # hs2 keeps the hs1 latches and slots but scores differently, so its teachers are kept apart too.
 HS2_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs2"
-_HS_TEACHER_VERSIONS = {"hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION}
+# hs3 enters stage 2 on a straddle as well, so its teachers are kept apart from hs2 too.
+HS3_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs3"
+_HS_TEACHER_VERSIONS = {"hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION}
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
 _CUBE_XY_HIGH = np.array([CUBE_X[1], CUBE_Y[1]])

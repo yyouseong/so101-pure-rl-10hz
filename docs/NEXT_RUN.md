@@ -2,9 +2,53 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs3, hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 hs3 — 집게가 큐브를 사이에 두면 2단계 (`reward-hs3-straddle`)
+
+hs2에 2단계 진입 조건 하나를 더했다. 코드는 `pure_rl/reward_hs3.py`(`StraddlePotential`, hs2의 `StableGraspPotential`을 상속), 설정은 `pure_rl/config_hs3.yaml`(`config_hs2.yaml`과 `reward_version`만 다름). 교사 버전은 `pure_rl_6dof_20hz_teacher_v8_hs3`. hs2 s20060은 60k step에서 멈췄다(2026-12-05, 같은 벽에 막힐 것이라 hs3로 대체).
+
+### hs1 3M 진단: 1단계에서 멈춤 (2026-12-05)
+
+| 진단 | 결과 |
+|---|---|
+| 최종 정책, 준비 자세, 결정적 30회 | 성공 0, 3단계 0. 시간의 52%가 2단계, 39%가 1단계. 2단계에 들어간 18회는 37–43 step에 들어가 머문다(간격 46 mm, 그리퍼 명령 0, 단계 점수 0.36, 그중 `closing` 0.72) |
+| 1단계에서 끝난 11회 | 10회가 정렬을 마친 채(xy 1–4 mm, 기울기 2–13°, yaw 4–14°, 간격 47–56 mm) 판 위 20–33 mm에 떠 있다. z 명령 +0.05, IK·충돌 거부 0% |
+| critic Q(s, a), z 명령만 0 / −0.25 / −0.5 / −1로 바꿈 | 차이 0.1 이하. 내려가도 얻을 게 없다고 배웠다 |
+| 강제로 z −1을 12 step(진단 전용) | 손가락이 거의 수직이면 gripperframe이 판 위 12.6 mm(week11 TCP 하한)에서 멈추고, 큐브 중심(12.4 mm)이 집게 끝 선보다 1.0–2.1 mm 위로 남아 쐐기 판정(`between_jaws`)이 끝내 거짓. 손목이 기울어 움직이는 집게 끝이 판 위 3–5 mm까지 내려간 경우만 2단계, 더 기울면 바닥 접촉으로 회차 종료 |
+| 1단계 점수 | 바닥까지 내려가도 0.26, 떠 있으면 0.24. 기울기 항은 수직에 가까운 손가락에 점수를 준다 |
+
+원인: 2단계 입구가 TCP 하한 아래에 있었다. 보상이 정책을 수직 정렬로 이끌고, 그 자세에서는 2단계로 갈 수 없다. hs2의 `depth`가 1–4 mm에 그친 것도 같은 이유이고, hs1 1.7M 진단에서 얕은 파지도 조이기만 멈추면 130 mm까지 들었다.
+
+### hs3 변경 (보상식만)
+
+| | 위치 | 내용 |
+|---|---|---|
+| E | 1 → 2단계 | 쐐기 판정에 더해 `cube_straddled`도 2단계로 본다: 두 집게 끝(gripperframe, moving_fingertip)이 모두 큐브 윗면 아래이고, 수평면에서 큐브 중심이 두 끝을 잇는 선 위로 두 끝 사이에 투영되며 그 선에서 `CUBE_HALF`(12.5 mm) 이내 |
+| F | 2단계 진행 | hs2의 `enclosed_hold`(같은 샘플 쐐기 파지, 얕은 파지로는 못 얻음) 대신 `hold`: 양쪽 집게가 큐브에 닿으면 1, 아니면 감싼 비율. 얕은 파지로 들면 PDF lift(양쪽 접촉, 큐브가 바닥에서 떨어짐)로 3단계가 된다 |
+| | Go-Explore 저장 | 3단계 상태 저장 시 쐐기 판정 대신 사이에 둔 파지도 받는다(`env.py`) |
+
+- 위 진단의 11개 멈춤 상태를 강제로 내리면 hs3에서는 11개 모두 2단계(쐐기 거짓이던 102·112·126 포함).
+- 나머지 단계·관문·상수는 hs2와 같다.
+
+### 테스트
+
+`tests/test_hs3_reward.py`: 사이에 둠 판정 기하, 진단의 바닥 멈춤 자세가 hs2에서는 1단계·hs3에서는 2단계, 양쪽 접촉의 `hold`, 떠 있으면 여전히 1단계, 얕은 파지로 들면 3단계, 단계 구간·보상 ≥ 0, 교사 버전과 실제 환경 rollout.
+
+### 실행 (seed 4개)
+
+seed는 n_envs(12) 간격으로 20060, 20072, 20084, 20096. 이 PC(WSL 20코어, v21-fit-align이 `--core-offset 4`로 같이 돌고 있음)에서 20060, 다른 PC에서 20072·20084, 20096은 자리가 나면 돌린다.
+
+```bash
+cd <hs3 작업 폴더>   # 브랜치 reward-hs3-straddle
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs3.yaml --obs-mode privileged \
+  --seed 20072 --run-name teacher_hs3_s20072 --val-offset 50000 --eval-workers 2
+```
+
+- 한 PC에서 둘을 같이 돌리면 env 작업자 코어가 겹치지 않게 두 번째에 `--core-offset`을 준다(작업자는 `seed + rank + offset`번째 코어에 고정, 12개씩). 메모리는 학습 하나에 약 3–4 GB(이 PC 기준).
+- 판단(hs1 같은 seed·step과 비교): 준비 자세 검증 회차의 2·3단계 도달, PDF lift율, 3단계 구간 길이와 40 mm 도달(4단계). 증류·평가는 `--config pure_rl/config_hs3.yaml`.
 
 ## 실험 hs2 — 놓치지 않는 파지 (`reward-hs2-stable-grasp`)
 
