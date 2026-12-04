@@ -24,6 +24,9 @@ from .reward import (
     cube_between_jaws, pair_distance,
 )
 from .reward_hs1 import HS1_VERSION, HS1State, HandSetPotential
+from .reward_hs2 import HS2_VERSION, StableGraspPotential
+
+HS_VERSIONS = (HS1_VERSION, HS2_VERSION)  # Hand-set staged rewards (HS1State interface)
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -244,9 +247,10 @@ class PureRLPickPlace20HzEnv(gym.Env):
         e_pair0 = self._pair_distance()
         if not np.isfinite(e_pair0):
             raise RuntimeError("Ready pose must give a finite two-jaw approach distance")
-        if self.reward_version == HS1_VERSION:
-            # hs1: hand-set constants in the reward only (pure_rl/reward_hs1.py).
-            self._potential = HandSetPotential(
+        if self.reward_version in HS_VERSIONS:
+            # hs1 / hs2: hand-set constants in the reward only (pure_rl/reward_hs1.py, reward_hs2.py).
+            potential_cls = StableGraspPotential if self.reward_version == HS2_VERSION else HandSetPotential
+            self._potential = potential_cls(
                 self._step_contacts.board_top,
                 self.action_interface.ranges[-1, 1],
                 self.action_interface.ranges[-1, 0],
@@ -301,7 +305,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         # at the control boundary, so query contacts for the exact pose the archive will restore.
         mujoco.mj_collision(self.model, self.data)
         contacts = self.mon.contacts(self.data)
-        if self.reward_version in SAME_SAMPLE_VERSIONS + (HS1_VERSION,):
+        if self.reward_version in SAME_SAMPLE_VERSIONS + HS_VERSIONS:
             # v21 also needs the cube inside the jaw wedge at the pose the archive will restore.
             return contacts["fixed"] and contacts["moving"] and self.mon.cube_between_jaws(self.data)
         return contacts["fixed"] and contacts["moving"]
@@ -452,8 +456,14 @@ class PureRLPickPlace20HzEnv(gym.Env):
         between_jaws = cube_between_jaws(self._jaw_pivot(), self._gripperframe(), self._moving_fingertip(), cube)
         self._reached_enclosed_grasp |= facts.both_jaws and between_jaws
         self._reached_same_sample_enclosed |= facts.enclosed_grasp_substeps > 0
-        if self.reward_version == HS1_VERSION:
+        if self.reward_version in HS_VERSIONS:
             site_rot = self.data.site_xmat[interface.sid_eef].reshape(3, 3)
+            site_vel = np.zeros(6)
+            # cvel of the step-end state (mj_step leaves the pre-integration one; kinematics is fresh).
+            mujoco.mj_comPos(self.model, self.data)
+            mujoco.mj_comVel(self.model, self.data)
+            mujoco.mj_objectVelocity(self.model, self.data, mujoco.mjtObj.mjOBJ_SITE, interface.sid_eef, site_vel, 0)
+            cube_vel = self.data.qvel[self.mon.cube_dadr : self.mon.cube_dadr + 3]
             potential = self._potential.observe(j, HS1State(
                 board_top=self._step_contacts.board_top,
                 tcp=self._gripperframe(),
@@ -475,6 +485,9 @@ class PureRLPickPlace20HzEnv(gym.Env):
                 monitor_clear_mm=clearance_mm,
                 action=a,
                 prev_action=a_prev,
+                jaw_pivot=self._jaw_pivot().copy(),
+                pair_distance=float(self._pair_distance()),
+                slip_speed=float(np.linalg.norm(cube_vel - site_vel[3:])),
             ))
         else:
             potential = self._potential.observe(

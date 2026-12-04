@@ -26,6 +26,9 @@ TEACHER_ENV_VERSION = "pure_rl_6dof_20hz_teacher_v8"
 # hs1 (hand-set reward) stores its lift-peak latch in the d_lift slot, so its teachers
 # carry their own version and never mix with v-series environments.
 HS1_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs1"
+# hs2 keeps the hs1 latches and slots but scores differently, so its teachers are kept apart too.
+HS2_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs2"
+_HS_TEACHER_VERSIONS = {"hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION}
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
 _CUBE_XY_HIGH = np.array([CUBE_X[1], CUBE_Y[1]])
@@ -37,7 +40,7 @@ def expected_version_for_obs_mode(obs_mode: str, reward_version: str | None = No
         raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {obs_mode!r}")
     if obs_mode == "actor":
         return ACTOR_ENV_VERSION
-    return HS1_TEACHER_ENV_VERSION if reward_version == "hs1" else TEACHER_ENV_VERSION
+    return _HS_TEACHER_VERSIONS.get(str(reward_version), TEACHER_ENV_VERSION)
 
 
 def obs_size_for_obs_mode(obs_mode: str) -> int:
