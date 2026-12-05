@@ -2,9 +2,70 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs6, hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 hs6 — 그리퍼 힘 0.5 N·m와 조여서 유지 (`reward-hs6-grip-force`)
+
+hs1–hs5 전체 결과를 종합한 결론은 "잡은 채 유지"가 시뮬레이션 그리퍼에서 거의 불가능했다는 것이다. hs6는 그리퍼 힘 상한을 낮추고(환경 설정, 사용자 결정 2026-12-06), 보상의 유지 항을 그에 맞춘다. 코드는 `pure_rl/reward_hs6.py`(`GripForcePotential`, hs5의 `ContactGraspPotential`을 상속), 설정은 `pure_rl/config_hs6.yaml`(`config_hs5.yaml`에 `task.gripper_force_limit_nm: 0.5`, `reward_version: hs6`). 교사 버전은 `pure_rl_6dof_20hz_teacher_v8_hs6`.
+
+### hs1–hs5 종합 (2026-12-06)
+
+| 버전 | 바꾼 것 | 3M 결과 | 막힌 곳 |
+|---|---|---|---|
+| hs1 | 손으로 정한 단계 보상 | 성공 0, 평균 최고 단계 약 1.5 | 1단계: TCP 하한에서 쐐기 판정 불가 |
+| hs2 | 접촉·깊이·no_slip·정지 그리퍼 | (60k에서 중단) | – |
+| hs3 | 사이에 두면 2단계 | 5 seed 성공 0, lift 최고 7% | 2단계에서 벌린 채 머묾 |
+| hs4 | 닫을수록 오르는 2단계 | s20060 성공 0, 평균 최고 단계 1.7 | 2단계에서 벌린 채 머묾, 닿으면 벌림 |
+| hs5 | 양쪽 접촉 = 3단계 | 5 seed 성공 0. s20072 lift 23–30%(두드리기, 최고 8.6 mm), s20096 lift 최고 6.7% | 1–2 step 두드리기, 놓침 |
+
+이 PC의 hs5 3M: s20060 lift 최고 3.3%, 준비 자세 학습 회차 접촉 4%. s20096 lift 최고 6.7%(2.55M·2.7M), 준비 자세 학습 회차 접촉 89%·lift 10%, 접촉 상태 재시작에서도 lift 16%.
+
+**공통 원인 (측정, 진단 전용 스크립트)**
+1. 그리퍼 명령은 측정 위치에서 a × 0.22 rad를 더한 목표로 kp 998 위치 서보에 들어간다. |a| > 0.015면 힘이 상한 3.35 N·m에 걸려, 그리퍼는 사실상 "최대 조임 / 힘 없음 / 벌림"이다.
+2. 최대 조임은 집게 충돌 메시를 25 mm 큐브 안으로 3–9 mm 밀어 넣고, 큐브를 옆으로 17–24 mm 밀어낸다(5 step, 집게 사이 측정 간격 27 → 6 mm). 집게 높이 15–21 mm, 큐브 접촉 solref 0.005, TCP 하한을 낮춰도(이동 집게 끝이 바닥에 닿아 종료) 조여서 40 mm까지 든 경우는 0/8.
+3. 그래서 유지는 그리퍼 명령이 정확히 0일 때만 된다. 접촉 뒤 z +0.5로 들며 a ~ N(0, σ): 30 step 유지 88% (σ 0), 29% (0.05), 4% (0.1), 0% (0.2). 정책의 접촉 시 그리퍼 탐색 표준편차는 약 0.12라, 학습 경험은 "닿기 → 놓침"이 된다.
+4. 그 결과 critic은 접촉 상태 Q를 머묾보다 낮게 배웠고(hs5 s20096 1.8M: 예 27 → 18.6), 접촉에서 벌리기를 가장 높게 본다. hs3·hs4는 벌린 채 머물고, hs5는 접촉 점프만 받는 두드리기를 배웠다.
+
+**그리퍼 힘 상한 (진단 전용, 강제 접촉 뒤 들기, 14개 시작 상태)**
+
+| 힘 상한 | a = −1 조임: 40 mm 이상 | a = −0.5 + N(0, 0.3): 40 mm 이상 | a = −0.2 + N(0, 0.4) |
+|---|---|---|---|
+| 3.35 N·m (MJCF) | 0/8 | 0/8 | – |
+| 0.8 | 8/14 | 8/14 | 3/14 |
+| **0.5** | **12/14** | **12/14** | 5/14 |
+| 0.3 | 11/12 | 11/12 | 4/12 |
+
+0.5 N·m로 정했다. 실제 로봇 그리퍼의 토크 설정은 따로 확인이 필요하다(실기 이식 시 같은 상한을 쓰는지).
+
+### hs6 변경
+- 환경: `task.gripper_force_limit_nm: 0.5` → 그리퍼 actuator forcerange ±0.5 N·m(`env.py`, 설정에 있을 때만). 다른 설정의 env는 MJCF 3.35 그대로.
+- 보상 M: 3–5단계의 유지 항을 "정지"에서 "벌리지 않기"로 바꾼다. `grip_hold` = 1 − tanh(max(a_grip, 0) / 0.05). 3단계 진행 항(hs5 `grip_still` 대체)과 준수 항 `c_hold`(3–5단계)에 쓴다.
+- 보상 N: 들기 전 3단계 진행 항은 `lift`, `no_slip`, `grip_hold`. hs5에서 들기 전에도 1이던 `straight_lift`를 빼 높이 비중을 1/4 → 1/3로 키운다. 든 뒤 3단계는 hs5 항 + `grip_hold`.
+- 2단계 이하·관문·상수는 hs5와 같다.
+
+**장면 검증 (hs6 env, hs5 s20096 3M 정책의 2단계 상태 10개, 80 step)**
+
+| 행동 | 40 mm 이상 | 평균 스텝 보상 | 80 step 합 |
+|---|---|---|---|
+| 정책 그대로(머묾) | 0/10 | 0.363 | 29.0 |
+| 그리퍼 −0.5 + N(0, 0.3), z는 정책 | **10/10** (전부 4단계) | 0.496 | **39.7** |
+| 두드리기(닿으면 +0.2로 벌림) | 0/10 | 0.245 | 19.6 |
+
+- 0.5 N·m에서 빈 그리퍼 닫힘이 느려진다(−0.3 명령에 약 1.5 mm/step, 이전 약 6 mm/step). 접촉까지 2–12 step.
+
+### 테스트
+`tests/test_hs6_reward.py` 5개: 조임·정지는 유지 1, 벌림은 거의 0; 들기 전 3단계 항; 2단계는 hs5와 같음; 단계 구간·비음수; hs6 env만 힘 상한 0.5(hs5 env는 3.35)와 교사 버전. 전체 150개 통과.
+
+### 실행
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs6.yaml --obs-mode privileged --seed 20060 --run-name teacher_hs6_s20060 --val-offset 50000 --eval-workers 2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs6.yaml --obs-mode privileged --seed 20096 --run-name teacher_hs6_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
+```
+- 다른 PC는 seed 20072·20084·20108(`teacher_hs6_s<seed>`).
+- 판단은 `lift_rate`만이 아니라 4단계(40 mm) 도달률과 큐브 최고 높이, 그리고 준비 자세 시작 회차와 저장 상태 재시작 회차를 나눠서 본다.
+- 학생(actor) 관측 버전은 바꾸지 않았다. 증류·평가는 반드시 `--config pure_rl/config_hs6.yaml`(같은 힘 상한)로 한다.
 
 ## 실험 hs5 — 양쪽 집게가 닿으면 3단계 (`reward-hs5-contact-grasp`)
 
