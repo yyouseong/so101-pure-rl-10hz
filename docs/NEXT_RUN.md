@@ -2,9 +2,66 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs5, hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 hs5 — 양쪽 집게가 닿으면 3단계 (`reward-hs5-contact-grasp`)
+
+hs4에 두 3M 진단(아래 hs4 3M 진단, hs3 절의 "hs3 3M 진단")을 합쳐 2단계 다음을 고쳤다. 코드는 `pure_rl/reward_hs5.py`(`ContactGraspPotential`, hs4의 `ContactSlopePotential`을 상속), 설정은 `pure_rl/config_hs5.yaml`(`config_hs4.yaml`과 `reward_version`만 다름). 교사 버전은 `pure_rl_6dof_20hz_teacher_v8_hs5`.
+
+### hs4 3M 결과 (이 PC, s20060, 2026-12-05)
+
+성공 0/30. 평균 최고 단계(clean)는 1M 이후 1.4–1.9, 3M 1.7(hs3 s20096 3M 0.77, hs1 3M 약 1.5). lift는 1.2M 10%, 2.1M 3.3%, 3M 0. hs3 s20096도 3M 성공 0, lift 3.3%.
+
+### hs4 3M 진단: 2단계에서 벌린 채 머무름 (2026-12-05)
+
+DEV `100–129` clean, `policy_final.zip`. 진단 스크립트는 세션 임시 파일이었고 방법은 hs3 절의 `pure_rl/diagnose_hs3.py`·`pure_rl/probe_close_lift.py`와 같다(`--config pure_rl/config_hs4.yaml`).
+
+| | 결정적 | 확률적 |
+|---|---|---|
+| 평균 최고 단계 | 1.6 | 1.73 |
+| 단계별 시간 0 / 1 / 2 | 28 / 7 / 65% | 26 / 10 / 63% |
+| 2단계 중 사이에 둠(straddle) | 99.9% | 99.6% |
+| 2단계 양쪽 집게 접촉 | 0% | 0% |
+| 2단계 집게 간격 10/50/90% | 53 / 58 / 67 mm | 51 / 58 / 67 mm |
+| 2단계 그리퍼 명령 중앙값 | 0.00 | −0.01 |
+| 2단계 스텝 보상 | 0.336 | 0.333 |
+
+- critic Q, 2단계 상태 18개, 그리퍼 명령만 −1…+1로 바꿈: 차이 대부분 ≤ 0.5. hs3 3M(다른 PC)과 같은 평탄함이다.
+- 강제 닫기(정책 행동 + 그리퍼 −0.3): 18개 중 15개가 3–4 step 뒤 양쪽 접촉(간격 24–28 mm).
+- 접촉 뒤 그리퍼 명령별, 8개 seed, 60 step:
+
+| 접촉 뒤 그리퍼 | 결과 | 60 step 보상 합 |
+|---|---|---|
+| 0, z는 정책 | 7/8이 4단계, 큐브 바닥 63–176 mm, 놓침 없음 | 약 36 |
+| −0.05 | 약 20 step 뒤 모두 놓침(간격 6 mm) | 약 14 |
+| −0.1 / −0.2 | 10–15 step 뒤 모두 놓침 | 8–10 |
+| 정책 그대로 머묾(비교) | 2단계 유지 | 약 20 |
+| 접촉 뒤 정책에 맡김 | 첫 명령 약 +1(벌림), 60 step 안에 결정적 3/8, 확률적 11/24 놓침 | – |
+
+**원인 (두 진단 공통)**
+1. 머무는 2단계가 0.34/step이고 닿아도 0.42라, 놓쳤을 때(0단계 약 0.08)의 위험을 이길 만큼 닿는 이득이 크지 않다.
+2. 접촉 뒤 유지는 그리퍼 0에서만 된다. 탐색 잡음이 조금만 조여도 큐브가 빠지므로 학습 경험에서는 "닿기 → 놓침"이 쌓인다. 그 결과 정책은 닿으면 벌리고, critic은 그리퍼 명령에 평탄하다.
+
+### hs5 변경 (보상식만)
+- I. 2단계(사이에 둠 또는 쐐기)에서 양쪽 집게가 큐브에 닿으면 들기 전이라도 3단계다. 닫아서 닿는 것이 한 단계 점프(+1/7)가 된다(hs3 진단의 후보 B). 3단계는 그 자리부터 큐브 높이(`lift`)를 점수로 준다. 들기 전에 접촉을 잃으면 2단계로 돌아간다.
+- J. 3단계 진행 항 `grip_still` = 1 − tanh(|a_grip| / 0.05)(hs2 `c_hold`와 같은 척도). 측정된 유지 방법이 접촉 뒤 그리퍼 0이다. hs2의 준수 항 `c_hold`는 그대로 둔다(hs3 진단의 후보 C).
+- 2단계 항은 hs4 그대로(`depth`는 hs4에서 이미 뺌, hs3 진단의 후보 A에 해당). 그 밖의 단계·관문·상수는 hs4와 같다.
+- Go-Explore 보관: 3단계 저장 상태는 기존처럼 양쪽 접촉과 사이에 둠(쐐기 또는 straddle)을 다시 확인한다(`env.py`).
+
+같은 장면(hs4 3M 정책의 2단계 상태 8개)에서 hs5 보상: 머묾 0.34, 닿는 step 0.48, 그 뒤 그리퍼 0이면 0.52–0.53, −0.05 0.49–0.50, −0.2 0.47–0.48, 벌림 0.26–0.37.
+
+### 테스트
+`tests/test_hs5_reward.py` 6개: 들기 전 접촉이 3단계이고 머묾보다 0.1 넘게 높음, 접촉 중 그리퍼 정지 > 조임 > 벌림, 들면 높이 점수, 접촉을 잃으면 2단계, 단계 구간·비음수, 교사 버전과 rollout. 전체 145개 통과.
+
+### 실행
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs5.yaml --obs-mode privileged --seed 20060 --run-name teacher_hs5_s20060 --val-offset 50000 --eval-workers 2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs5.yaml --obs-mode privileged --seed 20096 --run-name teacher_hs5_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
+```
+- 다른 PC는 seed 20072·20084·20108(`teacher_hs5_s<seed>`).
+- 판단: 2단계 양쪽 접촉 비율, 들기 전 3단계 체류와 그 뒤 lift, 40 mm 도달(4단계), 접촉 뒤 그리퍼 명령 분포.
 
 ## 실험 hs4 — 2단계에서 닫을수록 오르는 점수 (`reward-hs4-contact-slope`)
 

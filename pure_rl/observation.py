@@ -32,8 +32,10 @@ HS2_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs2"
 HS3_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs3"
 # hs4 changes the stage-2 score, so its teachers are kept apart from hs3 too.
 HS4_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs4"
+# hs5 moves both-jaw contact into stage 3, so its teachers are kept apart from hs4 too.
+HS5_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs5"
 _HS_TEACHER_VERSIONS = {
-    "hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION, "hs4": HS4_TEACHER_ENV_VERSION,
+    "hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION, "hs4": HS4_TEACHER_ENV_VERSION, "hs5": HS5_TEACHER_ENV_VERSION,
 }
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
