@@ -2,9 +2,74 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs8, hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 hs8 — 목표 위에서 천천히 내려야 5단계, 바닥 접촉은 진행 보상 반환 (`reward-hs8-place`)
+
+hs7(최고 기록 증가분만 지급)과 0.5 N·m 그리퍼는 그대로 두고, 5단계와 바닥 접촉만 바꿨다. 코드는 `pure_rl/reward_hs8.py`(`PlacePotential`, hs7의 `BestProgressPotential`을 상속)이고, 설정은 `pure_rl/config_hs8.yaml`이다(`config_hs7.yaml`과 `reward_version`만 다르다). 교사 버전은 `pure_rl_6dof_20hz_teacher_v8_hs8`이다. 관측은 hs7과 같다.
+
+### hs7 3M 종합 (5 seed, 두 PC)
+
+| seed | 3M DEV lift | 3M 평균 최고 단계 | 끝나는 방식 |
+|---|---|---|---|
+| 20060 (이 PC) | 100% | 4.0 | 4단계 뒤 목표 밖(약 45 mm)에 큐브를 내려놓고 바닥 접촉 |
+| 20096 (이 PC) | 100% | 4.0 | 같음 |
+| 20072 | 100% | 4.0 | 목표에 39 mm보다 가까이 가지 않음, 바닥 접촉 |
+| 20084 | 100% | 5.0 | 목표 위를 2–3 step 지나치며 5단계를 찍고 50–90 mm 지나 내려놓아 바닥 접촉 |
+| 20108 | 93% | 4.87 | 같음 |
+
+- 접근, 잡기, 들기는 해결됐다(hs1–hs6 최고 lift 10%). 성공은 0이고(s20084 1.25M에 1/30), DEV 바닥 접촉 종료가 100%다.
+- 이 PC 정책은 4단계 뒤 critic Q가 약 0이다. 4단계 다음에 받을 것이 없다고 본다.
+- 학습 rollout에서 6단계(놓은 뒤) 저장 상태 재시작은 75–87% 성공했다. 반면 5단계 재시작은 16–23 step 안에 바닥 접촉으로 끝났다(보상 약 0).
+
+**원인**
+1. **최고 기록을 찍은 뒤 망쳐도 손해가 없다.** 바닥 접촉은 남은 보상만 없앤다. hs7의 장점(시도해도 손해 없음)이 놓기 단계에서는 "찍고 버리기"가 됐다.
+2. **5단계를 지나치기만 해도 받는다.** 목표 10 mm 안을 지나가는 순간 5단계가 새 최고 기록이 된다.
+3. **(기각) 잡는 높이.** 처음에는 손끝이 바닥 가까이 잡는다고 의심했다. 측정해 보니 첫 양쪽 접촉 때 가장 낮은 집게 site가 바닥 위 8.7 / 9.7 mm(중앙값, s20060 / s20096)였다. 운반 중에는 큐브 바닥 위 8.8 / 10.3 mm였다. 손끝 0–1 mm는 큐브를 보드에 눌러 내려놓은 마지막 step의 값이었다.
+4. **(참고) 목표까지 팔이 닿는 자세.** 이 PC 정책의 4단계 자세에서는 x +1, z +1을 줘도 집게가 step당 3 mm만 나가고 아래로 처진다(목표 x 0.39 m, 작업 영역 x ≤ 0.40 m). 손목 굽힘(wrist_flex)을 처음 몇 step −0.5 ~ −1로 주면 6/6 모두 높이 40 mm 이상을 유지한 채 목표 10 mm 안에 간다. 물리나 행동 인터페이스 문제가 아니라 정책이 찾아야 할 자세다. 운반 거리 항(`carry`)이 이 방향을 보상한다.
+
+### 변경 U–V (보상 안에서만)
+
+- **U. 5단계는 큐브가 느릴 때만.** 목표 10 mm 안이어도 큐브 xy 속도가 `PLACE_XY_SPEED_MS` = 0.02 m/s(step당 1 mm)를 넘으면 4단계(운반)로 센다. 4단계 항(`carry`, `no_slip`)은 hs7과 같아서, 가까워질수록 점수는 오른다. 지나치기는 5단계 진입 보상(약 +14)을 받지 못한다.
+- **V. 바닥 접촉은 진행 보상을 돌려준다.** 바닥 접촉으로 끝나는 step에 `−100·B`를 준다(B는 에피소드 최고 레벨). 진행 보상으로 받은 것을 모두 돌려주므로, 진행한 뒤의 바닥 접촉은 멈춰 있는 것보다 나쁘다. B는 이미 교사 관측에 있다(hs7 T). 충돌과 작업 영역 이탈은 week11 −100 그대로다.
+  - 접근 중 바닥 접촉에도 B가 작은 만큼만 감점된다(준비 자세 B ≈ 0.05 → −5). v12의 고정 −100처럼 접근 자체를 막지는 않는다.
+- 상수는 `PLACE_XY_SPEED_MS` 하나만 새로 추가했다. 나머지 단계, 게이트, 상수는 hs7과 같다.
+- **넣지 않은 후보:** W(놓을 때 올리면서 열기)는 V가 그 자리 열기의 바닥 접촉을 이미 감점하므로 넣지 않았다. X(커리큘럼)는 쓰지 않았다.
+
+### 장면 검증 (hs8 환경, hs7 s20096 3M 정책이 처음 4단계에 든 상태 20곳, 진단 전용)
+
+4단계 진입 step부터 아래 행동을 넣고, 그 뒤 보상 합을 쟀다. 고정 동작의 운반은 큐브 바닥 50 mm를 유지하게 z와 손목을 조절했다. 검증 스크립트는 커밋하지 않았다.
+
+| 행동 | hs8 보상 (평균 / 중앙값) | 끝 | 최고 단계 |
+|---|---|---|---|
+| 정책 그대로 (목표 밖에 내려놓아 바닥 접촉) | **−64.3** / −64.6 | 바닥 접촉 20 | 4 |
+| 4단계에서 높이만 유지하고 정지 | 2.9 / 2.7 | 시간 초과 20 | 4 |
+| 목표 위를 지나 70 mm 너머로 운반 | −32.7 / 4.8 | 작업 영역 이탈 7, 시간 초과 12, 충돌 1 | 5단계 5/20 (되돌아올 때 느려진 회차) |
+| 목표 위에서 멈춤 → 천천히 내림 → 올리며 열기 | **25.5** / 16.2 | 성공 4, 시간 초과 13, 이탈 2, 충돌 1 | 5: 14, 6: 6 |
+
+- hs7에서는 정책 그대로가 0(손해 없음)이었다. hs8에서는 −64로 가장 나쁘다.
+- 멈춰서 내리면 20/20이 5단계에 든다. U의 속도 조건(1 mm/step)은 실제 내리기를 막지 않는다.
+- 고정 놓기 동작은 다듬지 않아 성공이 4/20뿐이다. 다른 PC의 고정 동작(s20084·s20108 상태)은 56/58 성공했다.
+
+### 테스트
+
+`tests/test_hs8_reward.py` 5개: 5단계 속도 조건(느리면 5, 빠르면 4이고 4단계 항은 hs7과 같음), 느린 5단계와 먼 운반의 항이 hs7과 같음, 바닥 접촉 반환 계산, 단계 범위, 환경(버전 `_hs8`, 0.5 N·m, 바닥 접촉 step 보상 = 증가분 − 100·B < 0, 그 전 step은 0 이상).
+
+### 실행
+
+```bash
+cd ~/so101-pure-rl-10hz-hs7   # 브랜치 reward-hs8-place (이 PC의 worktree 이름은 hs7)
+PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_hs8.yaml --obs-mode privileged --seed 20060 \
+  --run-name teacher_hs8_s20060 --val-offset 50000 --eval-workers 2 > outputs/teacher_hs8_s20060.log 2>&1 &
+PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_hs8.yaml --obs-mode privileged --seed 20096 \
+  --run-name teacher_hs8_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4 > outputs/teacher_hs8_s20096.log 2>&1 &
+```
+
+- 다른 PC는 seed 20072·20084·20108을 같은 형식으로 돌린다.
+- **판단 기준:** DEV 성공, 바닥 접촉률, 5단계에 머문 step 수, 6단계 도달률.
+- **위험:** V 때문에 접근과 잡기에서 바닥 근처를 피할 수 있다. 0.5M과 1M의 DEV lift를 hs7(같은 seed)과 비교한다. hs7은 1M에 43–90%였다.
 
 ## 실험 hs7 — 에피소드 최고 기록을 넘을 때만 보상 (`reward-hs7-best-progress`)
 
