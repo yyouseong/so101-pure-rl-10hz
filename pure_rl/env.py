@@ -30,8 +30,9 @@ from .reward_hs4 import HS4_VERSION, ContactSlopePotential
 from .reward_hs5 import HS5_VERSION, ContactGraspPotential
 from .reward_hs6 import HS6_VERSION, GripForcePotential
 from .reward_hs7 import HS7_VERSION, BestProgressPotential, best_progress_reward
+from .reward_hs8 import HS8_VERSION, PlacePotential, place_reward
 
-HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION)  # Hand-set staged rewards (HS1State interface)
+HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION)  # Hand-set staged rewards (HS1State interface)
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -260,7 +261,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # hs1-hs6: hand-set constants in the reward only (pure_rl/reward_hs1.py .. reward_hs6.py).
             potential_cls = {HS2_VERSION: StableGraspPotential, HS3_VERSION: StraddlePotential, HS4_VERSION: ContactSlopePotential,
                              HS5_VERSION: ContactGraspPotential, HS6_VERSION: GripForcePotential,
-                             HS7_VERSION: BestProgressPotential}.get(
+                             HS7_VERSION: BestProgressPotential, HS8_VERSION: PlacePotential}.get(
                 self.reward_version, HandSetPotential)
             self._potential = potential_cls(
                 self._step_contacts.board_top,
@@ -321,7 +322,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # v21 also needs the cube inside the jaw wedge at the pose the archive will restore;
             # hs3 - hs6 also accept the jaws straddling the cube (reward_hs3.cube_straddled).
             inside = self.mon.cube_between_jaws(self.data) or (
-                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION)
+                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION)
                 and cube_straddled(self._gripperframe(), self._moving_fingertip(), self._cube_pos()))
             return contacts["fixed"] and contacts["moving"] and inside
         return contacts["fixed"] and contacts["moving"]
@@ -524,18 +525,23 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._grasp_penalties.observe(j, cube=cube, both_jaws=facts.both_jaws)
         prev_phi = self._phi
         self._phi = potential.value
-        # hs7 pays the gain over the episode-best level (reward_hs7.py); the best is a potential latch.
-        reward, terms = (best_progress_reward(self._potential.gain(self._phi), success=j.success,
-                                              failed=bool(j.failure_reason) and j.failure_reason != "floor_contact",
-                                              floor_touched=self._robot_floor)
-                         if self.reward_version == HS7_VERSION else compute_step_reward(
-            self._phi, success=j.success,
-            # Floor contact ends the episode without the week11 -100 (v13): with step rewards >= 0,
-            # ending early already loses the rest of the stream. v12 with -100 against about +5 of
-            # approach progress kept the teacher ~100 mm from the cube.
-            failed=bool(j.failure_reason) and j.failure_reason != "floor_contact",
-            floor_touched=self._robot_floor,
-        ))
+        # Floor contact ends the episode without the week11 -100 (v13): with step rewards >= 0,
+        # ending early already loses the rest of the stream. v12 with -100 against about +5 of
+        # approach progress kept the teacher ~100 mm from the cube.
+        failed = bool(j.failure_reason) and j.failure_reason != "floor_contact"
+        if self.reward_version == HS8_VERSION:
+            # hs8: hs7's gain, and the floor contact that ends the episode takes the progress back (reward_hs8.py).
+            gain = self._potential.gain(self._phi)
+            reward, terms = place_reward(gain, self._potential.best, success=j.success, failed=failed,
+                                         floor_contact=j.failure_reason == "floor_contact",
+                                         floor_touched=self._robot_floor)
+        elif self.reward_version == HS7_VERSION:
+            # hs7 pays the gain over the episode-best level (reward_hs7.py); the best is a potential latch.
+            reward, terms = best_progress_reward(self._potential.gain(self._phi), success=j.success,
+                                                 failed=failed, floor_touched=self._robot_floor)
+        else:
+            reward, terms = compute_step_reward(self._phi, success=j.success, failed=failed,
+                                                floor_touched=self._robot_floor)
         # Built after the potential update so the privileged references match this step's Phi.
         obs = self._observation(q_obs_prev, facts)
         self._max_stage = max(self._max_stage, potential.stage)

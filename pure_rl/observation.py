@@ -37,8 +37,9 @@ HS5_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs5"
 # hs6 also lowers the gripper force limit (config_hs6.yaml), so its teachers are kept apart from hs5 too.
 HS6_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs6"
 HS7_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs7"  # hs7: episode-best level in the grasp-grip reference slot
+HS8_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs8"  # hs8: same observation as hs7, different reward
 _HS_TEACHER_VERSIONS = {
-    "hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION, "hs4": HS4_TEACHER_ENV_VERSION, "hs5": HS5_TEACHER_ENV_VERSION, "hs6": HS6_TEACHER_ENV_VERSION, "hs7": HS7_TEACHER_ENV_VERSION,
+    "hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION, "hs4": HS4_TEACHER_ENV_VERSION, "hs5": HS5_TEACHER_ENV_VERSION, "hs6": HS6_TEACHER_ENV_VERSION, "hs7": HS7_TEACHER_ENV_VERSION, "hs8": HS8_TEACHER_ENV_VERSION,
 }
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
