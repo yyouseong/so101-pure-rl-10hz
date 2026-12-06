@@ -2,9 +2,47 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs8, hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs9, hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 hs9 — 바닥 접촉은 들어 올린 뒤의 진행만 반환 (`reward-hs9-carry-refund`)
+
+hs8의 U(5단계는 큐브 xy 속도 0.02 m/s 이하)는 그대로 두고, V(바닥 접촉 시 −100·B)를 W로 바꿨다. 코드는 `pure_rl/reward_hs9.py`(`CarryRefundPotential`, hs8의 `PlacePotential`을 상속)이고, 설정은 `pure_rl/config_hs9.yaml`이다(`config_hs8.yaml`과 `reward_version`만 다르다). 교사 버전은 `pure_rl_6dof_20hz_teacher_v8_hs9`이다. 관측은 hs7과 같다.
+
+### hs8 1.6M 결과 (이 PC, 중단)
+
+| seed | DEV 최고 단계 (0.05M–1.6M) | DEV lift | 학습 ready 에피소드 |
+|---|---|---|---|
+| 20060 | 0.00 (1.15M 한 번 0.07) | 0 | 최고 단계 0.00–0.02, 보상 +2–3 (서보 정착분) |
+| 20096 | 0.00 | 0 | 같음 |
+
+hs7은 같은 1.0M에 DEV 단계 3.5–3.9, lift 70–90%였다. 사용자 결정(2026-12-07)으로 1.6M에서 멈췄다.
+
+**원인 (V의 설계 오류)**
+1. 한 에피소드의 진행 보상 합은 100·(B − B₀)이다(B₀은 첫 step의 단계값). V가 있으면 바닥 접촉으로 끝난 에피소드는 얼마나 나아갔든 −100·B₀를 받는다. 학습 초기에는 나아가는 에피소드 대부분이 바닥 접촉으로 끝나므로(hs7 0–0.5M 84–98%) 진행 신호가 사라졌고, 가만히 있기(+2)가 최선이 됐다.
+2. Go-Explore 재시작은 B를 복원하므로, 바닥 접촉 때 재시작 전에 쌓인(이번 에피소드가 벌지 않은) 진행까지 빼앗겼다. s20096 2단계 재시작은 바닥 접촉 78–100%, 평균 보상 −23 ~ −29였다.
+
+### 변경 (W)
+
+바닥 접촉으로 에피소드가 끝나면 `−100·max(0, B − max(B_start, 4/7))`만 반환한다. B_start는 에피소드 첫 step 또는 재시작 시점의 B다(`CarryRefundPotential.start_best`, 재시작 때 `env._restore`가 `restart()`를 부른다).
+- 4/7(4단계 진입, 운반 시작)까지의 접근·잡기·들기 진행은 바닥 접촉 때도 남는다. 이 부분은 hs7과 같아서 lift까지의 학습이 hs7처럼 되기를 기대한다.
+- 운반·5단계·6단계에서 얻은 진행은 바닥 접촉 때 반환한다. hs7의 "목표를 지나치며 찍고 큐브를 보드에 눌러 끝내기"는 큐브를 들고 버티는 것보다 나을 게 없다.
+- 재시작 에피소드는 재시작 뒤에 번 만큼만 잃는다.
+
+### 실행
+
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs9.yaml --obs-mode privileged --seed 20060 --run-name teacher_hs9_s20060 --val-offset 50000 --eval-workers 2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs9.yaml --obs-mode privileged --seed 20096 --run-name teacher_hs9_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
+```
+
+이 PC는 20060, 20096을 돌린다. 다른 PC는 20072, 20084, 20108을 같은 설정으로 돌린다.
+
+### 볼 것
+- 0.5M, 1.0M DEV lift가 hs7(1.0M 70–90%)만큼 오르는지. 오르지 않으면 W도 탐색을 막는 것이다.
+- 4단계 이후: 5단계 도달, 바닥 접촉 비율, 6단계·성공.
+- 학습 에피소드는 `training.monitor.csv`의 `reset_stage`별로 나눠 본다.
 
 ## 실험 hs8 — 목표 위에서 천천히 내려야 5단계, 바닥 접촉은 진행 보상 반환 (`reward-hs8-place`)
 
