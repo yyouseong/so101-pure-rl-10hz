@@ -2,9 +2,64 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs11, hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs12, hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 hs12 — 들고 있는 동안 스텝 보상, 바닥 접촉 고정 비용 (`reward-hs11-post-lift-potential`)
+
+hs11 위에 보상 두 가지만 더했습니다(`pure_rl/reward_hs12.py`). stage, potential, 관측 슬롯은 hs11과 같습니다.
+
+### hs11 경과와 중단 (이 PC, s20060·s20096)
+
+- s20060: 90만에서 lift가 시작되어 155만에 DEV lift 100 %, max stage 4.00. 그러나 바닥 접촉 100 %, place 0 %, 성공 0.
+- s20096: 180만까지 DEV lift 0 (ent_coef 0.0009로 탐색 위축, hs10 같은 seed도 늦게 출발).
+- 원인이 확인되어 2026-12-08 02:10에 중단했습니다(s20060 185만, s20096 180만 체크포인트). 최종 정책 파일은 없습니다.
+
+### hs11 원인 (측정, 진단 전용, `scratchpad/why_hs11.py`, `why_hs11b.py`)
+
+- 정책 추적(DEV 10개): 40–44 mm까지 올려 stage 4 진입 스텝(+10~12: best +7.5, P +3~5)을 받은 뒤, 목표 밖으로 7–8스텝에 걸쳐 내려놓고(P만 반납), 5–15스텝 뒤 jaw가 바닥에 닿아 끝납니다.
+- SAC 엔트로피가 생존 비용: ent_coef 0.0065 × 평균 log π 7.3 = 스텝당 0.047(할인 지평 약 4.7). 종료하면 사라집니다. P(약 4.7)의 반납을 한 스텝 늦추는 이득 (1 − γ)·P = 0.047과 정확히 상쇄되어, 들고 버티기의 한 스텝 정책 개선 이득이 0이었습니다.
+- 4/7 아래에서는 바닥 접촉 비용이 0이라, 큐브를 내려놓은 뒤 끝내는 것이 soft 최적이었습니다(학습 에피소드 바닥 접촉 100 %).
+- critic Q(정책) −5.7은 현재 정책의 soft 리턴(약 −5.6)과 맞습니다. 600스텝 들고 있기의 실제 리턴은 +0.8이지만 엔트로피 비용이 거의 지웁니다.
+
+### 변경 (보상 안에서만, 사용자 설계 검토 반영)
+
+- K: 실패하지 않은 스텝에서 stage 4는 `0.1 × carry`, stage 5–6은 `0.1`(고정)을 매 스텝 줍니다. 막 들어 올린 위치(carry 약 0.5)에서는 엔트로피 비용과 비슷하고, 목표 위(carry 약 1)에서는 그보다 큽니다. stage 4 → 5/6 전환에서 깎이지 않습니다.
+- F: 로봇 바닥 접촉(에피소드 종료)은 진행도와 무관하게 −5. hs11의 P 반납은 그대로입니다. hs8의 −100·B와 달리 진행에 비례하지 않습니다.
+- target_entropy 변경은 하지 않습니다(α가 0으로 떨어져 탐색이 죽을 위험).
+
+### 장면 검증 (hs11 s20060 155만 정책의 상태에서 분기, γ = 0.99, 괄호는 스텝당 0.047을 뺀 soft, `scratchpad/probe_hs12.py`)
+
+| 분기 | 이어가기 | hs11 | hs12 |
+|---|---|---|---|
+| stage 3 최고 높이 | 50 mm까지 올리고 들고 있기 | 12.0 (7.3) | 15.6 (10.9) |
+| | 현재 정책 | 7.2 (6.3) | 3.2 (2.3) |
+| stage 4 진입 | 목표에 내려놓기 (21/26 성공) | 57.1 (54.6) | 60.6 (58.1) |
+| | 목표 위에서 떠 있기 | 7.2 (2.5) | 14.5 (9.8) |
+| | 목표 20 mm 근처까지 옮기고 들고 있기 | 5.1 (0.4) | 11.7 (7.0) |
+| | 현재 정책 | −4.7 (−5.4) | −8.8 (−9.5) |
+| ready | 현재 정책 | 34.3 (31.9) | 31.9 (29.5) |
+| stage 2 | 현재 정책 | 19.6 (18.2) | 16.1 (14.8) |
+
+들고 버티기와 끝내기의 soft 차이: stage 3에서 1.0 → 8.6, stage 4에서 5.8 → 16.5. 떠 있기(9.8)는 내려놓기(58.1)보다 훨씬 낮고, ready·stage 2 기대 리턴은 양수로 남습니다.
+
+### 테스트
+
+`tests/test_hs12_reward.py` 6개 추가, 전체 188 passed.
+
+### 실행 (이 PC, 2026-12-08 02:13 시작)
+
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs12.yaml --obs-mode privileged --seed 20060 --run-name teacher_hs12_s20060 --val-offset 50000 --eval-workers 2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs12.yaml --obs-mode privileged --seed 20096 --run-name teacher_hs12_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
+```
+
+### 볼 것
+
+- stage 4 재시작 에피소드 리턴의 부호, place 도달, 바닥 접촉 비율.
+- 목표 위에서 떠 있기만 하는지(stage 5 timeout 비율).
+- s20096은 hs10·hs11에서 α가 일찍 떨어진 seed라 seed 차이를 감안합니다.
 
 ## 실험 hs11 — 들기까지는 최고 기록, 들어 올린 뒤는 양방향 차분 (`reward-hs11-post-lift-potential`)
 

@@ -34,8 +34,9 @@ from .reward_hs8 import HS8_VERSION, PlacePotential, place_reward
 from .reward_hs9 import HS9_VERSION, CarryRefundPotential, carry_refund_reward
 from .reward_hs10 import HS10_VERSION, CarrySignalPotential, carry_signal_reward
 from .reward_hs11 import HS11_VERSION, PostLiftPotential, post_lift_reward
+from .reward_hs12 import HS12_VERSION, HeldCubePotential, held_cube_reward
 
-HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION)  # Hand-set staged rewards (HS1State interface)
+HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION)  # Hand-set staged rewards (HS1State interface)
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -266,7 +267,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
                              HS5_VERSION: ContactGraspPotential, HS6_VERSION: GripForcePotential,
                              HS7_VERSION: BestProgressPotential, HS8_VERSION: PlacePotential,
                              HS9_VERSION: CarryRefundPotential, HS10_VERSION: CarrySignalPotential,
-                             HS11_VERSION: PostLiftPotential}.get(
+                             HS11_VERSION: PostLiftPotential, HS12_VERSION: HeldCubePotential}.get(
                 self.reward_version, HandSetPotential)
             self._potential = potential_cls(
                 self._step_contacts.board_top,
@@ -327,7 +328,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # v21 also needs the cube inside the jaw wedge at the pose the archive will restore;
             # hs3 - hs6 also accept the jaws straddling the cube (reward_hs3.cube_straddled).
             inside = self.mon.cube_between_jaws(self.data) or (
-                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION)
+                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION)
                 and cube_straddled(self._gripperframe(), self._moving_fingertip(), self._cube_pos()))
             return contacts["fixed"] and contacts["moving"] and inside
         return contacts["fixed"] and contacts["moving"]
@@ -536,7 +537,14 @@ class PureRLPickPlace20HzEnv(gym.Env):
         # ending early already loses the rest of the stream. v12 with -100 against about +5 of
         # approach progress kept the teacher ~100 mm from the cube.
         failed = bool(j.failure_reason) and j.failure_reason != "floor_contact"
-        if self.reward_version == HS11_VERSION:
+        if self.reward_version == HS12_VERSION:
+            # hs12: hs11 plus a per-step pay while the cube is carried and a fixed floor-contact cost (reward_hs12.py).
+            gain, d_post = self._potential.step_gains(self._phi, failed=bool(j.failure_reason))
+            reward, terms = held_cube_reward(gain, d_post, self._potential.hold_score(failed=bool(j.failure_reason)),
+                                             success=j.success, failed=failed,
+                                             floor_contact=j.failure_reason == "floor_contact",
+                                             floor_touched=self._robot_floor)
+        elif self.reward_version == HS11_VERSION:
             # hs11: hs7's gain up to 4/7, two-way post-lift potential difference above it (reward_hs11.py).
             gain, d_post = self._potential.step_gains(self._phi, failed=bool(j.failure_reason))
             reward, terms = post_lift_reward(gain, d_post, success=j.success, failed=failed,
