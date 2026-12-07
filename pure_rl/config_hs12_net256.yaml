@@ -1,0 +1,38 @@
+task:
+  model_xml: models_pick_place/pick_place_scene.xml
+  gripper_force_limit_nm: 0.5  # hs6 (user decision 2026-12-06): MJCF STS3215 gripper 3.35 N*m squeezed the cube out; 0.5 holds a squeeze
+
+reward_version: hs12  # hs11 (post-lift potential) plus a per-step pay while the cube is carried (0.1 x carry in stage 4, 0.1 in stages 5-6) and a fixed -5 on robot floor contact (pure_rl/reward_hs12.py); hand-set reward constants (allowed: course TA answer 2026-12-04). Train with --config pure_rl/config_hs12_net256.yaml (hs12 with a [256, 256] network)
+
+training:
+  total_timesteps: 3000000  # Redesign plan E2, per teacher seed
+  seed: 20000  # Redesign plan E4, training seeds start at 20000
+  teacher_runs: 3  # Redesign plan E2 (three base seeds), run together on the 128-core / 755 GB server (E4)
+  device: cpu  # CPU only (week11 setup; pure_rl hides CUDA). [128, 128] SAC updates are faster on CPU here
+  n_envs: 12  # Redesign plan E4, environments per run; gradient steps, not envs, bound the speed
+  threads: 1  # Redesign plan E4, learner torch threads (server: 1 thread 5.8 ms/update vs 4 threads 7.1 ms)
+  pin_env_workers: true  # Redesign plan E4, one fixed core per env worker (12-env step 17 -> 12 ms)
+  learning_rate: 0.0003  # week11 config.yaml training.learning_rate
+  learning_starts: 5000  # week11 config.yaml training.learning_starts
+  batch_size: 256        # week11 config.yaml training.batch_size
+  gamma: 0.99            # week11 config.yaml training.gamma, also used by the potential
+  tau: 0.005             # week11 config.yaml training.tau
+  ent_coef: auto_0.1      # week11 config.yaml training.ent_coef
+  train_freq: 1          # week11 config.yaml training.train_freq
+  network_architecture: [256, 256]  # hs12-net256 (user decision 2026-12-08, as hs11-net256): wider actor and critics than week11 [128, 128]; also the DAgger student default (distill.py)
+  eval_workers: 4        # Redesign plan E4, validation workers per run (about 20 s per validation)
+  log_interval: 20
+  progress_interval: 10000
+  checkpoint_frequency: 50000
+  validation_interval: 50000  # DEV validation cadence (user decision 2026-12-03)
+  # Training resets may restart from states the policy itself first reached in a stage
+  # (Go-Explore); evaluation always starts from the PDF ready pose.
+  visited_state_resets: true
+  confirm_grasp_at_archive: true  # Stage 2 snapshots must still have both jaws on the cube at the saved pose
+
+evaluation:
+  eval_workers: 6  # Standalone evaluation workers (about 650 MB each)
+
+distill:
+  n_envs: 4        # DAgger rollout workers (spawn, about 650 MB each)
+  eval_workers: 2  # DAgger DEV evaluation workers, alive alongside the rollout workers

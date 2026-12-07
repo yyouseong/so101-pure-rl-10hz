@@ -55,6 +55,17 @@ PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs12.yaml --obs-mod
 PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs12.yaml --obs-mode privileged --seed 20096 --run-name teacher_hs12_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
 ```
 
+### 다른 PC: hs12 + [256, 256] 네트워크 (사용자 결정, 2026-12-08)
+
+`pure_rl/config_hs12_net256.yaml`은 `config_hs12.yaml`에서 `training.network_architecture`만 [256, 256]이다(보상·환경·교사 버전은 같다). hs11-net256과 같은 방식이며, 이 PC의 [128, 128] 두 run과 네트워크 크기만 다르다. DAgger 학생도 이 설정의 기본값([256, 256])을 쓴다(`distill.py`, `--net-arch`로 바꿀 수 있다).
+
+```bash
+git fetch && git checkout reward-hs11-post-lift-potential && git pull
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs12_net256.yaml --obs-mode privileged --seed 20072 --run-name teacher_hs12n256_s20072 --val-offset 50000 --eval-workers 2
+```
+
+seed 20084, 20108도 같은 방식으로 run 이름의 seed만 바꿔 돌린다. 여러 run을 한 PC에서 함께 돌리면 `--core-offset`으로 코어를 나눈다(예: 두 번째 run에 `--core-offset 4`).
+
 ### 볼 것
 
 - stage 4 재시작 에피소드 리턴의 부호, place 도달, 바닥 접촉 비율.

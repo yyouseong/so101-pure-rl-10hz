@@ -113,3 +113,10 @@ def test_hs12_env(hs12_config) -> None:
                 break
     finally:
         env.close()
+
+
+def test_net256_config_is_hs12_with_a_wider_network(hs12_config) -> None:
+    wide, base = load_config(PACKAGE_DIR / "config_hs12_net256.yaml"), load_config(hs12_config)
+    assert wide["training"]["network_architecture"] == [256, 256] and base["training"]["network_architecture"] == [128, 128]
+    wide["training"]["network_architecture"] = base["training"]["network_architecture"]
+    assert wide == base
