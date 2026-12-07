@@ -2,9 +2,144 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs9(다른 PC 몫 3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs11, hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 hs11 — 들기까지는 최고 기록, 들어 올린 뒤는 양방향 차분 (`reward-hs11-post-lift-potential`)
+
+코드는 `pure_rl/reward_hs11.py`(`PostLiftPotential`, hs7의 `BestProgressPotential`을 상속, hs8–hs10의 반환 규칙은 쓰지 않음)이고, 설정은 `pure_rl/config_hs11.yaml`이다(`config_hs7.yaml`과 `reward_version`만 다르다). 교사 버전은 `pure_rl_6dof_20hz_teacher_v8_hs11`이다. 관측 크기는 같고, hs7의 B 칸에 `min(B, 4/7) + P`가 들어간다. 이 PC에서만 돌린다.
+
+### hs10 3M 결과 (이 PC, s20060·s20096)
+
+| | s20060 | s20096 |
+|---|---|---|
+| 3M DEV lift (clean / latency) | 93 / 90% | 77 / 77% |
+| DEV 평균 최고 단계 (3M 동안 최고) | 3.0 (3.03) | 3.0 (3.1) |
+| `policy_final` DEV 30회 | 바닥 접촉 30/30, 약 74 step | 바닥 접촉 30/30, 약 58 step |
+| 큐브 최고 높이 | 중앙값 9 mm (3–11) | 중앙값 7 mm (0–12) |
+| 성공 | 0 | 0 |
+
+- lift는 몇 mm 들어 올린 것까지 센 값이다. 4단계(큐브 최고 높이 40 mm 이상) 진입은 DEV 60회 중 0이다.
+- 4단계 재시작 21,253회 중 양의 보상은 0회다. 6단계 재시작은 98–100% 성공했다.
+
+### hs10 원인 (측정, 진단 전용)
+- 최종 정책이 가장 높이 든 3단계 지점(약 10 mm)에서 45 mm까지 강제로 들면, 정책 그대로보다 할인 보상 합이 약 +3.3 높았다(s20060 9/9 4단계). 그 지점에서 critic은 정책 행동과 z = +1의 Q가 같았다(예: 1.5 / 1.5). 즉 들 이유를 배우지 못했다.
+- 3단계 진행은 lift·straight_lift·no_slip·grip_hold의 평균이라 lift가 켜지는 순간 3/4을 받는다. 10 → 40 mm는 +2.1뿐이었다.
+- hs10 X가 운반 점수를 `soft(d, 0.05)`와의 곱으로 바꿔, 4단계 진입 순간의 보상이 hs7 +9.9에서 +1.5로 줄었다(진입 위치에서 목표까지 90–106 mm, 점수 0.04).
+- 1.5배 반환은 아직 성공하지 못하는 정책에게 "운반 후 실패"를 "즉시 실패"보다 손해로 만들었다(R = G − 1.5(Δ₀ + G)).
+- 최고 기록 방식에서는 최고 단계 뒤 남은 기대 보상이 0이고 끝내는 비용이 없어, 바닥 접촉 종료가 100%였다(hs7–hs10 공통).
+- hs10 장면 검증은 4단계에 든 뒤의 동작만 비교해 이 원인들을 놓쳤다.
+
+### 변경 (보상 안에서만, 사용자와 두 차례 설계 검토 반영)
+- **A. 보상 형태:** 단계값 L이 4/7 아래면 hs7과 같이 `100·max(0, min(L, 4/7) − B)`. 4/7 위는 P = max(0, L − 4/7)의 양방향 차분 `100·(Pₜ − Pₜ₋₁)`. 실패로 끝나면(로봇 바닥 접촉, 충돌, 작업 영역 이탈) P = 0으로 처리해 P를 모두 돌려준다. 시간 초과와 성공은 P를 유지한다. 떨어뜨리면 단계가 4 아래라 그 step에 P = 0이 된다.
+- **M. 관측:** B 칸에 `min(B, 4/7) + P`. 직전 B, 직전 P, 직전에 5단계 이상이었는지(칸 ≥ 5/7)를 관측에서 알 수 있다. 직전 P는 보상 객체 안에 있어 Go-Explore 저장·복원 때 함께 복사된다.
+- **B. 3단계:** `0.6·lift + 0.4·(나머지 hs6 3단계 항의 곱)`. 10 → 40 mm가 약 +5, 양쪽 집게 접촉 순간 +5.7.
+- **C. 4단계:** `운반 = 높이 구간 × no_slip × (0.3 + 0.7·거리 점수)`.
+  - 거리 점수는 `0.5·unit(1 − d/0.25 m) + 0.5·soft(d, 0.04 m)`이다. 0.25 m 밖은 선형 항이 0이다(작업 영역 구석은 282 mm).
+  - 높이 구간 상한은 120 mm다. 하한은 `35 mm·unit((d − 15 mm)/30 mm)`라 목표 15 mm 안에서는 0이다.
+- **H. 5단계:**
+  - 들어갈 때는 목표 10 mm 안에서 그 step 동안 큐브 xy 이동이 2 mm 이하여야 한다.
+  - 이미 5단계 이상이었으면(직전 P ≥ 1/7) 목표 15 mm 안, step 이동 4 mm 이하로 유지한다. hs1은 10 mm 밖을 4단계로 자르므로 10–15 mm 구간은 직접 5단계로 올린다.
+  - 진행은 `0.7·lower + 0.3·(on_target × no_slip)`이다.
+- **O. 6단계:** hs10과 같다(열기 × 집게–바닥 여유).
+
+### 장면 검증 (학습 전, 진단 전용, `scratchpad/probe_hs11.py`, 커밋하지 않음)
+할인 보상 합(γ = 0.99) 평균. 3단계 분기점은 hs10 최종 정책이 가장 높이 든 3단계 지점(30곳씩)이고, 4단계 분기점은 hs9 최종 정책이 처음 4단계에 든 지점(29곳, 14곳)이다.
+
+| 분기 | 이어 붙인 동작 | s20060 | s20096 |
+|---|---|---|---|
+| 3단계 (~10 mm) | 45 mm까지 들고 유지 | 8.9 | 10.2 |
+| | 45 mm까지 들고 정책에 넘김 | 7.0 | 6.4 |
+| | 바로 아래로 | 0.4 | 0.4 |
+| 4단계 진입 | 목표로 운반, 내려놓기 | 59.0 (성공 24/29) | 78.2 (14/14) |
+| | 목표 위 50 mm에서 대기 | 8.7 | 5.7 |
+| | 목표 20 mm까지 운반 후 유지 | 6.3 | 8.0 |
+| | 목표 20 mm까지 운반 후 아래로 | −2.8 | −2.8 |
+| | 바로 아래로 / 열고 위로 | −4.2 / −4.2 | −4.2 / −4.1 |
+
+- 붙여 주신 검토의 기준(3단계: 들기 > 바로 실패, 4단계: 운반 후 유지 > 운반 후 실패 > 바로 실패 ≥ 떨어뜨리기, 내려놓기 ≫ 공중 대기)이 모두 성립했다.
+- 하강 중 h < 12 mm에서 한 step 3 mm 옆으로 흔들어도 그 step과 다음 두 step의 보상은 −0.7 ~ +4.4였다. ±24 절벽은 없다.
+
+### 테스트
+`tests/test_hs11_reward.py` 8개(3단계 들기 몫, 거리 기울기·0.25 m 밖 자르기, 양방향 차분·실패 반환·떨어뜨림, 5단계 유지·승격, 하강 보상, 관측 칸, 단계 범위, env 관측 칸과 재시작 중복 지급 없음). 전체 181 passed.
+
+### 실행 (이 PC)
+
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs11.yaml --obs-mode privileged --seed 20060 --run-name teacher_hs11_s20060 --val-offset 50000 --eval-workers 2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs11.yaml --obs-mode privileged --seed 20096 --run-name teacher_hs11_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
+```
+
+### 다른 PC: hs11 + [256, 256] 네트워크 (사용자 결정, 2026-12-07)
+`pure_rl/config_hs11_net256.yaml`은 `config_hs11.yaml`에서 `training.network_architecture`만 [256, 256]이다(보상·환경·교사 버전은 같다). 이 PC의 [128, 128] 두 run과 네트워크 크기만 다르다. DAgger 학생도 이 설정의 기본값([256, 256])을 쓴다(`distill.py`, `--net-arch`로 바꿀 수 있다). 파라미터는 약 3.2배이고 gradient update가 무거워져 3M이 더 오래 걸린다.
+
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs11_net256.yaml --obs-mode privileged --seed 20072 --run-name teacher_hs11n256_s20072 --val-offset 50000 --eval-workers 2
+```
+
+seed 20084, 20108도 같은 방식으로 run 이름의 seed만 바꿔 돌린다. 여러 run을 한 PC에서 함께 돌리면 `--core-offset`으로 코어를 나눈다.
+
+### 볼 것 (0.5M, 1M)
+- DEV lift와 큐브 최고 높이 40 mm 이상 비율.
+- 처음 시작 에피소드와 4·5단계 재시작 에피소드의 평균 길이·시간 초과 비율(평균 250 step 이상이면 공중 대기 신호).
+- 4단계 재시작 에피소드의 양의 보상, 5·6단계 도달, 성공.
+
+## 실험 hs10 — 운반 신호 복구, 이탈 시 반환, 한 step 변위로 5단계 (`reward-hs10-carry-signal`)
+
+hs9 분석과 설계 방향은 `docs/hs9_analysis_and_hs10_design.md`에 있다. 이 절은 그 문서를 코드와 측정으로 검토한 결과와 실제로 넣은 변경이다. 코드는 `pure_rl/reward_hs10.py`(`CarrySignalPotential`, hs7의 `BestProgressPotential`을 상속, hs8의 U와 hs9의 W는 쓰지 않음)이고, 설정은 `pure_rl/config_hs10.yaml`이다(`config_hs7.yaml`과 `reward_version`만 다르다). 교사 버전은 `pure_rl_6dof_20hz_teacher_v8_hs10`이다. 관측은 hs7과 같다. 이번 실험은 이 PC에서만 돌린다(사용자 결정, 2026-12-07).
+
+### hs9 3M (이 PC 몫, `policy_final`, DEV 100–129 clean)
+
+| seed | 끝나는 방식 | 큐브 최고 높이 | 운반 중 목표 최소 거리 (중앙값) |
+|---|---|---|---|
+| 20060 | 바닥 접촉 30/30 (4단계 진입 약 50 step 뒤 큐브를 보드에 눌러 끝냄) | 59–99 mm | 63 mm |
+| 20096 | 시간 초과 28/30 (떨어뜨리고 0단계로 대기) | 45–87 mm | 27 mm |
+
+다섯 seed 모두 DEV에서 목표 10 mm 안에 든 적이 없다(최소 12 mm).
+
+### 설계 문서 검토
+- 4.1(떨어뜨리면 손해 없음), 4.3(`start_best` 미관측), 4.4(할인 차익)는 맞다.
+- 4.5(U 때문에 5단계 0회)는 원인으로는 과장이다. U(순간 속도 ≤ 0.02 m/s)가 잘못된 조건인 것은 맞지만(hs2 D: 순간 xy 속도가 직선으로 들 때도 0.05–0.12 m/s), hs9 정책은 목표 10 mm 안에 든 적이 없어 U가 막은 것이 아니다.
+- 4.6(운반 보상 과소)에 빠진 원인이 있다. 운반 점수는 높이 구간 35–65 mm와의 곱이라, 75 mm에서 0.11, 85 mm에서 0.02, 100 mm 이상에서 0이다. 정책들은 60–230 mm로 운반한다. 구간 안에서도 60 → 20 mm가 +2.4뿐이다.
+- 문서의 5단계 대안 중 "연속 3–4 step 체류"는 관측에 없는 카운터가 필요해 4.3과 같은 문제가 생기므로, 한 step 변위를 택했다(직전·현재 상태의 함수).
+
+### 변경 (보상 안에서만)
+- **X. 운반 단계:** 4단계 진행 항은 `carry = band(h, 35–120 mm, 10 mm) × soft(d, 0.05 m) × no_slip` 하나다. 60 → 10 mm 운반이 높이 45·90·115 mm 모두에서 +6 이상이다(hs9 구간 안 +2.4, 90 mm에서 약 0).
+- **Y. 이탈 시 반환:** B > 4/7에서 lift가 꺼지거나(떨어뜨림, 목표 밖 보드 접촉) 로봇이 바닥에 닿으면 `−1.5·100·(B − 4/7)`을 주고 B를 4/7로 되돌린다. 관측에 있는 B와 lifted만 쓰므로 처음 시작과 재시작에서 같다. 떨어뜨려도 에피소드는 계속되고, 다시 집어 옮기면 운반 보상을 다시 받는다(계수 1.5라 떨어뜨리고 다시 집기는 손해).
+- **Z. 5단계 조건:** 목표 10 mm 안 + 큐브 xy가 그 step 동안 2 mm 이하로 움직임(평균 0.04 m/s). 최대 속도 통과는 8 mm/step이다.
+- **O. 6단계 열기:** `opening`에 집게 site 두 개 중 낮은 쪽의 바닥 여유(5 mm에서 1)를 곱한다.
+
+### 장면 검증 (학습 전, 진단 전용)
+hs9 3M 정책이 처음 4단계에 든 상태에서 고정 동작을 이어 붙였다(s20060 29곳, s20096 15곳). 값은 4단계 진입 뒤 할인 보상 합(γ = 0.99) 평균이다. 스크립트는 `scratchpad/probe_hs10.py`(커밋하지 않음).
+
+| 이어 붙인 동작 | s20060 | s20096 | 끝나는 방식 |
+|---|---|---|---|
+| 목표로 운반 → 내림 → 올리며 열기 | 55.2 | 66.0 | 성공 21/29, 12/15 |
+| 목표로 운반 → 내림 → 제자리 열기 | 67.9 | 70.7 | 성공 26/29, 13/15 |
+| 목표 70 mm 지나쳐 내리꽂기 | −3.5 | −0.8 | 바닥 접촉 23/29, 11/15 |
+| 열고 위로 피하기 | −0.3 | −1.2 | 시간 초과 |
+| 제자리 유지 | 0.2 | 0.3 | 시간 초과 |
+| 정책 그대로 | −0.3 | −8.7 | 바닥 접촉 / 시간 초과 |
+
+- 내려놓기 경로가 실패 경로보다 55–70 높다. 4단계 뒤 내리꽂기·떨어뜨리기는 유지보다 낫지 않다.
+- 설계 문서의 기준 중 "올리며 열기 > 제자리 열기"는 성립하지 않았다. 이 검증에서는 제자리 열기도 26/29 성공했다(내린 뒤 그리퍼 −0.5 유지, 손목 0). 둘 다 성공 경로이므로 상수는 그대로 뒀다.
+- 처음 검증에서는 그리퍼 0으로 유지해 큐브가 서서히 빠졌고, 열 때 손목 명령이 남아 큐브를 밀어냈다. 둘 다 검증 스크립트 문제였고 고친 결과가 위 표다.
+
+### 테스트
+`tests/test_hs10_reward.py` 7개. 전체 173 passed.
+
+### 실행 (이 PC)
+
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs10.yaml --obs-mode privileged --seed 20060 --run-name teacher_hs10_s20060 --val-offset 50000 --eval-workers 2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs10.yaml --obs-mode privileged --seed 20096 --run-name teacher_hs10_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
+```
+
+### 볼 것
+- 0.5M, 1.0M DEV lift가 hs7(1.0M 43–90%) 수준인지.
+- 4단계 이후: 운반 중 목표 최소 거리, 5단계 도달, 떨어뜨림·바닥 접촉 반환(`take_back`) 빈도, 성공.
+- 학습 에피소드는 `training.monitor.csv`의 `reset_stage`별로 나눠 본다.
 
 ## 실험 hs9 — 바닥 접촉은 들어 올린 뒤의 진행만 반환 (`reward-hs9-carry-refund`)
 

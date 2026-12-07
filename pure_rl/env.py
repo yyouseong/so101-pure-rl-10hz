@@ -32,8 +32,10 @@ from .reward_hs6 import HS6_VERSION, GripForcePotential
 from .reward_hs7 import HS7_VERSION, BestProgressPotential, best_progress_reward
 from .reward_hs8 import HS8_VERSION, PlacePotential, place_reward
 from .reward_hs9 import HS9_VERSION, CarryRefundPotential, carry_refund_reward
+from .reward_hs10 import HS10_VERSION, CarrySignalPotential, carry_signal_reward
+from .reward_hs11 import HS11_VERSION, PostLiftPotential, post_lift_reward
 
-HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION)  # Hand-set staged rewards (HS1State interface)
+HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION)  # Hand-set staged rewards (HS1State interface)
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -263,7 +265,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             potential_cls = {HS2_VERSION: StableGraspPotential, HS3_VERSION: StraddlePotential, HS4_VERSION: ContactSlopePotential,
                              HS5_VERSION: ContactGraspPotential, HS6_VERSION: GripForcePotential,
                              HS7_VERSION: BestProgressPotential, HS8_VERSION: PlacePotential,
-                             HS9_VERSION: CarryRefundPotential}.get(
+                             HS9_VERSION: CarryRefundPotential, HS10_VERSION: CarrySignalPotential,
+                             HS11_VERSION: PostLiftPotential}.get(
                 self.reward_version, HandSetPotential)
             self._potential = potential_cls(
                 self._step_contacts.board_top,
@@ -324,7 +327,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # v21 also needs the cube inside the jaw wedge at the pose the archive will restore;
             # hs3 - hs6 also accept the jaws straddling the cube (reward_hs3.cube_straddled).
             inside = self.mon.cube_between_jaws(self.data) or (
-                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION)
+                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION)
                 and cube_straddled(self._gripperframe(), self._moving_fingertip(), self._cube_pos()))
             return contacts["fixed"] and contacts["moving"] and inside
         return contacts["fixed"] and contacts["moving"]
@@ -533,7 +536,18 @@ class PureRLPickPlace20HzEnv(gym.Env):
         # ending early already loses the rest of the stream. v12 with -100 against about +5 of
         # approach progress kept the teacher ~100 mm from the cube.
         failed = bool(j.failure_reason) and j.failure_reason != "floor_contact"
-        if self.reward_version == HS9_VERSION:
+        if self.reward_version == HS11_VERSION:
+            # hs11: hs7's gain up to 4/7, two-way post-lift potential difference above it (reward_hs11.py).
+            gain, d_post = self._potential.step_gains(self._phi, failed=bool(j.failure_reason))
+            reward, terms = post_lift_reward(gain, d_post, success=j.success, failed=failed,
+                                             floor_touched=self._robot_floor)
+        elif self.reward_version == HS10_VERSION:
+            # hs10: hs7's gain; a lost lift or floor contact takes back the post-lift progress (reward_hs10.py).
+            gain = self._potential.gain(self._phi)
+            taken = self._potential.take_back(floor_contact=j.failure_reason == "floor_contact")
+            reward, terms = carry_signal_reward(gain, taken, success=j.success, failed=failed,
+                                                floor_touched=self._robot_floor)
+        elif self.reward_version == HS9_VERSION:
             # hs9: hs8 with the floor contact taking back only post-lift progress of this episode (reward_hs9.py).
             gain = self._potential.gain(self._phi)
             reward, terms = carry_refund_reward(gain, self._potential.best, self._potential.refund_base(),
