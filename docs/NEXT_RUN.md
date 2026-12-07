@@ -2,7 +2,7 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs9, hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs9(다른 PC 몫 3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
 
@@ -43,6 +43,54 @@ PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs9.yaml --obs-mode
 - 0.5M, 1.0M DEV lift가 hs7(1.0M 70–90%)만큼 오르는지. 오르지 않으면 W도 탐색을 막는 것이다.
 - 4단계 이후: 5단계 도달, 바닥 접촉 비율, 6단계·성공.
 - 학습 에피소드는 `training.monitor.csv`의 `reset_stage`별로 나눠 본다.
+
+### hs9 3M 결과 (128코어 서버, 다른 PC 몫 seed 20072·20084·20108)
+
+세 seed를 128코어 서버에서 동시에 학습했다(2026-12-07 01:33 시작, 각 7시간 12–29분, 평균 111–116 step/s). 이 PC 몫인 20060·20096 결과는 아직 없다. DEV `100–129`, clean / latency 각 30회.
+
+| seed | 1.0M DEV lift (clean/lat) | 3M DEV lift (clean/lat) | 3M 평균 최고 단계 | 3M 바닥 접촉 | 최고 lift (시점) | 성공 |
+|---|---|---|---|---|---|---|
+| 20072 | 60 / 47% | 93 / 87% | 3.80 | 3% | 97% (2.75M) | 30회 중 1회 이하 (2.0M·2.25M latency) |
+| 20084 | 0 / 0% | 70 / 50% | 3.17 | 30% | 70% (3.0M) | 30회 중 1회 (2.55M clean) |
+| 20108 | 7 / 10% | 87 / 80% | 3.77 | 13% | 93% (2.2M) | 30회 중 1회 (1.55M·2.75M latency) |
+
+- **들기까지 늦게 배운다.** 1.0M lift가 hs7(70–90%)보다 낮다. 20084와 20108은 1.0M에 lift 10% 미만 판정(`go_no_go.flag`)을 받았다. 1.5–2.5M에는 들기까지 배웠다.
+- **3M 수치가 hs7보다 낮다.** 3M lift는 70–93%(hs7은 93–100%), 평균 최고 단계는 3.2–3.8(hs7은 4.0–5.0)이다. 5단계에 평균적으로 든 검증 시점은 없다.
+
+**끝나는 방식** (`policy_final.zip`, DEV `100–129`, 준비 자세에서 결정적으로, clean)
+
+| seed | 시간 초과 | 로봇 바닥 접촉 | 작업 영역 이탈 | 성공 | 최고 단계 |
+|---|---|---|---|---|---|
+| 20072 | 26 | 4 | 0 | 0 | 4: 20, 3: 8, 2 이하: 2 |
+| 20084 | 18 | 11 | 1 | 0 | 4: 16, 3: 6, 2: 2, 0: 6 |
+| 20108 | 28 | 2 | 0 | 0 | 4: 28, 3: 2 |
+
+- **시간 초과 72회 모두 "들고 가다 떨어뜨리고 피하기"다.**
+  1. 들어서 운반을 시작한다(대부분 최고 4단계). 큐브는 20108이 약 45 mm, 20072가 60–100 mm, 20084가 140–230 mm까지 올라간다.
+  2. 2–6초 안에 큐브를 놓친다. 최고 단계 마지막 step의 중앙값은 58 / 78 / 115 step(20108 / 20072 / 20084)이다.
+     - 20108, 20072: 낮은 높이에서 그리퍼를 열어 내려놓는 경우가 많다.
+     - 20084: 그리퍼를 닫으라는 명령(−1)을 계속 내는데도 높은 곳에서 큐브가 빠져 떨어진다(140–230 mm).
+  3. 끝날 때 큐브는 단계 0이고, 완전히 놓인 채 보드 위에 있다.
+     - 목표와의 거리 중앙값은 58 / 118 / 73 mm(20072 / 20084 / 20108)다. 목표 사각형 안(12.5 mm 이내)은 0회다.
+     - 운반 중 목표에 가장 가까이 간 거리도 중앙값이 20–40 mm다. 5단계 조건인 10 mm 안에는 들어가지 않는다.
+  4. 남은 약 500 step 동안 팔을 위로 든 채 기다린다. 마지막 50 step의 z 명령 평균은 +0.3 ~ +0.9다.
+- **로봇 바닥 접촉 17회는 대부분 잡기 전이다.** 바닥에 닿을 때 단계는 0–3이다. 20084의 11회는 모두 단계 0에서 닿았고, 그중 6회는 아무것도 하지 못한 에피소드다.
+
+**원인 (W의 빈틈)**
+- W는 **로봇이** 바닥에 닿을 때만 운반 이후 진행을 반환한다.
+- hs7부터의 최고 기록 지급 규칙에서는 큐브를 떨어뜨려 단계가 내려가도 손해가 없다.
+- 그래서 4/7까지 받은 보상을 챙긴 뒤 큐브를 놓고 로봇만 보드에서 떨어뜨려 두면 아무것도 잃지 않는다.
+- hs7의 "지나치며 찍고 버리기"가 "들고 가다 떨어뜨리고 피하기"로 바뀌었을 뿐, 목표까지 옮겨 내려놓기는 여전히 배우지 않는다.
+- 다음 후보: 로봇 바닥 접촉 대신 **큐브가 목표 밖에서 보드에 다시 닿는 순간**(또는 lift 뒤 그리퍼에서 빠지는 순간)에 운반 이후 진행을 반환한다.
+
+**진단과 결과 파일**
+- 서버 `../so101-pure-rl-10hz-hs9/outputs/teacher_hs9_s{20072,20084,20108}/`:
+  - 정책: `policy_final.zip`, `policy_best.zip`, `policy_best_lift.zip`
+  - 검증 기록: `evaluations/history.csv`
+- 끝나는 방식 진단:
+  - 명령: `PYTHONPATH=. python -m pure_rl.diagnose_hs7 --config pure_rl/config_hs9.yaml --policy outputs/RUN/policy_final.zip --out outputs/diag_hs9/RUN.json`
+  - 결과: `outputs/diag_hs9/`에 저장했다.
+  - 떨어뜨린 시점과 마지막 상태를 뽑은 시간 순서 스크립트는 커밋하지 않았다.
 
 ## 실험 hs8 — 목표 위에서 천천히 내려야 5단계, 바닥 접촉은 진행 보상 반환 (`reward-hs8-place`)
 
