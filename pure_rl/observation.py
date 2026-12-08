@@ -42,8 +42,10 @@ HS9_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs9"  # hs9: same observation 
 HS10_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs10"  # hs10: same observation as hs7, different reward
 HS11_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs11"  # hs11: hs7 slot carries min(B, 4/7) + post-lift progress
 HS12_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs12"  # hs12: same observation as hs11, different reward
+HS13_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs13"  # hs13: floor slot carries the contact run; short floor touches allowed
+HS14_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_hs14"  # hs14: same observation as hs13, dense convex stage pay
 _HS_TEACHER_VERSIONS = {
-    "hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION, "hs4": HS4_TEACHER_ENV_VERSION, "hs5": HS5_TEACHER_ENV_VERSION, "hs6": HS6_TEACHER_ENV_VERSION, "hs7": HS7_TEACHER_ENV_VERSION, "hs8": HS8_TEACHER_ENV_VERSION, "hs9": HS9_TEACHER_ENV_VERSION, "hs10": HS10_TEACHER_ENV_VERSION, "hs11": HS11_TEACHER_ENV_VERSION, "hs12": HS12_TEACHER_ENV_VERSION,
+    "hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION, "hs4": HS4_TEACHER_ENV_VERSION, "hs5": HS5_TEACHER_ENV_VERSION, "hs6": HS6_TEACHER_ENV_VERSION, "hs7": HS7_TEACHER_ENV_VERSION, "hs8": HS8_TEACHER_ENV_VERSION, "hs9": HS9_TEACHER_ENV_VERSION, "hs10": HS10_TEACHER_ENV_VERSION, "hs11": HS11_TEACHER_ENV_VERSION, "hs12": HS12_TEACHER_ENV_VERSION, "hs13": HS13_TEACHER_ENV_VERSION, "hs14": HS14_TEACHER_ENV_VERSION,
 }
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
@@ -136,7 +138,7 @@ class ObservationBuilder:
         released: bool,
         all_visible: bool,
         hold_fraction: float,
-        floor_touched: bool,
+        floor_touched: bool | float,
         placed: bool,
         potential_refs: tuple,
         grip_range: np.ndarray,
@@ -156,7 +158,8 @@ class ObservationBuilder:
             [flag(fixed_jaw), flag(moving_jaw), h_bottom / self.workspace_span[2]],
             [flag(lifted), flag(resting_inside), flag(released), flag(all_visible)],
             [hold_fraction],
-            [flag(floor_touched), flag(placed)],
+            # Strict rule: the episode touched the floor. hs13: the floor-contact run over its limit, in [0, 1].
+            [2.0 * float(floor_touched) - 1.0, flag(placed)],
             [
                 d0 / span, d_lift / span,
                 lin_norm(grip_at_grasp, grip_range[0], grip_range[1]),

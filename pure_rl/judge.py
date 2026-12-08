@@ -43,6 +43,7 @@ class StepFacts:
     robot_cube: bool | None = None
     robot_obstacle: bool | None = None
     robot_floor: bool = False
+    robot_floor_depth_mm: float = 0.0  # deepest robot-floor penetration over the step (hs13)
     robot_monitor: bool = False
     other_obstacle: bool = False
     floor_outside: bool = False
@@ -58,7 +59,16 @@ class StepFacts:
 class PickPlaceJudge:
     """State machine for the PDF's lift, release and hold rules."""
 
-    def __init__(self) -> None:
+    def __init__(self, floor_run_limit: int | None = None, floor_depth_mm: float | None = None) -> None:
+        # hs13 (user decision 2026-12-08): with floor_run_limit set, robot floor contact fails the episode
+        # only after more than floor_run_limit consecutive control steps of contact, or deeper than
+        # floor_depth_mm; shorter touches (grazing while grasping or releasing) are allowed. The PDF has
+        # no floor rule; the strict rule (any touch fails) is v12's, against v11 resting a jaw on the floor.
+        self.floor_run_limit = floor_run_limit
+        self.floor_depth_mm = floor_depth_mm
+        self.floor_run = 0          # consecutive control steps with robot floor contact, up to this one
+        self.max_floor_run = 0
+        self.floor_touch_steps = 0  # control steps with any robot floor contact
         self.n_steps = 0
         self.lifted = False
         self.ever_lifted = False
@@ -86,7 +96,14 @@ class PickPlaceJudge:
         # episodes; with the action-level collision query random actions touch it ~7 steps late
         # in an episode (first contact ~step 510).
         self.collision |= bool(facts.robot_monitor or facts.other_obstacle)
-        self.floor_contact |= bool(facts.robot_floor)
+        self.floor_run = self.floor_run + 1 if facts.robot_floor else 0
+        self.max_floor_run = max(self.max_floor_run, self.floor_run)
+        self.floor_touch_steps += int(bool(facts.robot_floor))
+        if self.floor_run_limit is None:
+            self.floor_contact |= bool(facts.robot_floor)
+        else:
+            self.floor_contact |= self.floor_run > self.floor_run_limit or (
+                self.floor_depth_mm is not None and facts.robot_floor_depth_mm > self.floor_depth_mm)
         self.out_of_workspace |= facts.out_of_workspace
         if self.collision:
             self.failure_reason = "collision"
@@ -183,6 +200,8 @@ class SimStepContacts:
         f.robot_cube |= c["robot_cube"]
         f.robot_obstacle |= c["robot_obstacle"]
         f.robot_floor |= c["robot_floor"]
+        if c["robot_floor"]:
+            f.robot_floor_depth_mm = max(f.robot_floor_depth_mm, self.scene.robot_floor_depth_mm(data))
         f.robot_monitor |= c["monitor_hit"]
         f.other_obstacle |= c["other_obstacle"]
         inside = False

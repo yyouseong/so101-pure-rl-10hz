@@ -35,8 +35,11 @@ from .reward_hs9 import HS9_VERSION, CarryRefundPotential, carry_refund_reward
 from .reward_hs10 import HS10_VERSION, CarrySignalPotential, carry_signal_reward
 from .reward_hs11 import HS11_VERSION, PostLiftPotential, post_lift_reward
 from .reward_hs12 import HS12_VERSION, HeldCubePotential, held_cube_reward
+from .reward_hs13 import HS13_VERSION, lifted_floor_reward
+from .reward_hs14 import HS14_VERSION, DenseStagePotential, dense_stage_reward
+from .reward_hs11 import LIFT_LEVEL as HS11_LIFT_LEVEL
 
-HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION)  # Hand-set staged rewards (HS1State interface)
+HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION, HS13_VERSION, HS14_VERSION)  # Hand-set staged rewards (HS1State interface)
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -101,6 +104,11 @@ class PureRLPickPlace20HzEnv(gym.Env):
         grip_force = self.full_config["task"].get("gripper_force_limit_nm")
         if grip_force is not None:
             self.model.actuator_forcerange[self.model.actuator("gripper").id] = (-float(grip_force), float(grip_force))
+        # Optional floor-contact tolerance (hs13): consecutive contact steps allowed, deepest allowed penetration.
+        run_limit = self.full_config["task"].get("floor_touch_steps")
+        self._floor_run_limit = None if run_limit is None else int(run_limit)
+        depth = self.full_config["task"].get("floor_depth_mm")
+        self._floor_depth_mm = None if depth is None else float(depth)
         self.data = mujoco.MjData(self.model)
         self.action_interface = ActionInterface(self.model)
         self.mon = SceneMonitor(self.model)
@@ -237,7 +245,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             raise RuntimeError("Ready pose must be clear of the cube and obstacles")
 
         self.q_target = self.q_ready.copy()
-        self.judge = PickPlaceJudge()
+        self.judge = PickPlaceJudge(floor_run_limit=self._floor_run_limit, floor_depth_mm=self._floor_depth_mm)
         self._step_contacts.restart()
         self._robot_floor = self._monitor_hit = False
         self._min_monitor_clear_mm = self.mon.min_monitor_clearance_mm(self.data)
@@ -267,7 +275,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
                              HS5_VERSION: ContactGraspPotential, HS6_VERSION: GripForcePotential,
                              HS7_VERSION: BestProgressPotential, HS8_VERSION: PlacePotential,
                              HS9_VERSION: CarryRefundPotential, HS10_VERSION: CarrySignalPotential,
-                             HS11_VERSION: PostLiftPotential, HS12_VERSION: HeldCubePotential}.get(
+                             HS11_VERSION: PostLiftPotential, HS12_VERSION: HeldCubePotential, HS13_VERSION: HeldCubePotential, HS14_VERSION: DenseStagePotential}.get(
                 self.reward_version, HandSetPotential)
             self._potential = potential_cls(
                 self._step_contacts.board_top,
@@ -328,7 +336,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # v21 also needs the cube inside the jaw wedge at the pose the archive will restore;
             # hs3 - hs6 also accept the jaws straddling the cube (reward_hs3.cube_straddled).
             inside = self.mon.cube_between_jaws(self.data) or (
-                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION)
+                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION, HS13_VERSION, HS14_VERSION)
                 and cube_straddled(self._gripperframe(), self._moving_fingertip(), self._cube_pos()))
             return contacts["fixed"] and contacts["moving"] and inside
         return contacts["fixed"] and contacts["moving"]
@@ -403,7 +411,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             released=j.released,
             all_visible=j.retreated,
             hold_fraction=j.hold_fraction,
-            floor_touched=self._robot_floor,
+            floor_touched=(self.judge.floor_run / (self._floor_run_limit + 1) if self._floor_run_limit is not None
+                           else self._robot_floor),
             placed=self._grasp_penalties.has_placed,
             potential_refs=self._potential.references(),
             grip_range=self.action_interface.ranges[-1],
@@ -468,7 +477,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
         facts = self._step_contacts.finish(self.data, self.all_visible)
         j = self.judge
         j.advance(facts)
-        self._robot_floor |= facts.robot_floor
+        # Strict rule: any touch. hs13: the judge's floor failure (short touches allowed).
+        self._robot_floor = j.floor_contact if self._floor_run_limit is not None else self._robot_floor or facts.robot_floor
         self._monitor_hit |= facts.robot_monitor
         clearance_mm = self.mon.min_monitor_clearance_mm(self.data)
         self._min_monitor_clear_mm = min(self._min_monitor_clear_mm, clearance_mm)
@@ -537,7 +547,19 @@ class PureRLPickPlace20HzEnv(gym.Env):
         # ending early already loses the rest of the stream. v12 with -100 against about +5 of
         # approach progress kept the teacher ~100 mm from the cube.
         failed = bool(j.failure_reason) and j.failure_reason != "floor_contact"
-        if self.reward_version == HS12_VERSION:
+        if self.reward_version == HS14_VERSION:
+            # hs14: Markov per-step pay of the current stage and progress, convex by stage (reward_hs14.py).
+            reward, terms = dense_stage_reward(self._potential.step_pay(self._phi, failed=bool(j.failure_reason)),
+                                               success=j.success, failed=failed, floor_touched=self._robot_floor)
+        elif self.reward_version == HS13_VERSION:
+            # hs13: hs12's hold pay; the floor cost only after the lift level was reached (reward_hs13.py).
+            gain, d_post = self._potential.step_gains(self._phi, failed=bool(j.failure_reason))
+            reward, terms = lifted_floor_reward(
+                gain, d_post, self._potential.hold_score(failed=bool(j.failure_reason)),
+                success=j.success, failed=failed, floor_contact=j.failure_reason == "floor_contact",
+                lifted_before=self._potential.best is not None and self._potential.best >= HS11_LIFT_LEVEL - 1e-9,
+                floor_touched=self._robot_floor)
+        elif self.reward_version == HS12_VERSION:
             # hs12: hs11 plus a per-step pay while the cube is carried and a fixed floor-contact cost (reward_hs12.py).
             gain, d_post = self._potential.step_gains(self._phi, failed=bool(j.failure_reason))
             reward, terms = held_cube_reward(gain, d_post, self._potential.hold_score(failed=bool(j.failure_reason)),
@@ -590,6 +612,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # A start must still allow a valid success: no floor contact so far, and time left for
             # at least the PDF 2 s hold.
             and not self._robot_floor
+            and j.floor_run == 0  # hs13: a restart never starts inside a floor-contact run
             and MAX_STEPS - j.n_steps >= HOLD_STEPS_REQUIRED
             and (potential.stage not in self._potential.grasp_stages or not self.confirm_grasp_at_archive
                  or self._both_jaws_at_saved_pose())
@@ -629,6 +652,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "any_other_obstacle": facts.other_obstacle,
             "episode_collision": j.collision,
             "episode_robot_floor": self._robot_floor,
+            "floor_touch_steps": j.floor_touch_steps,
+            "max_floor_run": j.max_floor_run,
             "episode_monitor_hit": self._monitor_hit,
             "min_monitor_clear_mm": self._min_monitor_clear_mm,
             "step_min_monitor_clear_mm": clearance_mm,

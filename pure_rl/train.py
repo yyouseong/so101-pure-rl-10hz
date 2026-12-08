@@ -241,6 +241,8 @@ def main() -> None:
         "reached_lift",
         "reached_place",
         "reached_release",
+        "floor_touch_steps",
+        "max_floor_run",
     )
     if n_envs == 1:
         raw_env = PureRLPickPlace20HzEnv(

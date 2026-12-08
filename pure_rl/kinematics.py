@@ -239,6 +239,16 @@ class SceneMonitor:
         rot = data.xmat[self.cube_bid].reshape(3, 3)
         return float(np.arctan2(rot[1, 0], rot[0, 0]))
 
+    def robot_floor_depth_mm(self, data: mujoco.MjData) -> float:
+        """Deepest robot-floor penetration in this sample, mm (0 without such a contact)."""
+        n = int(data.ncon)
+        if n == 0:
+            return 0.0
+        g = data.contact.geom[:n]
+        dist = data.contact.dist[:n]
+        mask = ((g[:, 0] == self.floor_gid) & self.is_robot[g[:, 1]]) | ((g[:, 1] == self.floor_gid) & self.is_robot[g[:, 0]])
+        return float(max(0.0, -1000.0 * dist[mask].min())) if mask.any() else 0.0
+
     def target_margin_mm(self, data: mujoco.MjData) -> float:
         b = self.cube_bottom_corners(data)
         mx = TARGET_HALF - np.abs(b[:, 0] - TARGET_XY[0])

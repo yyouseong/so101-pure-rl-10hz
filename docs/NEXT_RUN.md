@@ -2,9 +2,133 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs12, hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`로 씁니다. 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 hs14 — 현재 상태만으로 정하는 매 스텝 보상, 단계별로 가파르게 증가 (`reward-hs11-post-lift-potential`)
+
+### 왜 재구성했나 (v10–hs13 전체 검토)
+
+실패는 세 가지 국소 최적을 돌아가며 반복했습니다.
+
+| 국소 최적 | 만든 보상 구조 | 실험 |
+|---|---|---|
+| 주차 (안전한 단계에 머물기) | 현재 단계 점수를 매 스텝 지급, 다음 단계 이득(+0.14)이 실패 손실(0.15–0.29/스텝)보다 작음 | v14, hs1–hs6 |
+| 챙기고 끝내기 | 한 번만 받는 진행 보상 + 바닥 종료 무비용, SAC 엔트로피 생존 비용 | v10–v13, hs7, hs9–hs11 (바닥 종료 92–99 %) |
+| 얼어붙기 / 멈추기 | 실패·바닥 비용 또는 반납이 초반 탐색에 걸림 | v12, hs8, hs12, hs10 |
+
+hs7–hs13은 B, P, start_best, F′ 같은 이력 의존 장치를 덧붙여 왔습니다. 학습 중 성공의 99 % 이상은 stage 6 재시작에서 나왔고, stage 5 재시작 상태는 hs7 이후 한 번도 저장되지 않았습니다(병목: stage 4 → 5).
+
+### 변경 (보상 안에서만, hs11의 stage 항 B·C·O, hs13 판정 유지)
+
+- D: 매 스텝 r(s) = 단계 k의 하한 + (상한 − 하한) × 단계 안 진행도. stage 0–2: 0 → 0.05, stage 3: 0.05 → 0.30, stage 4: 0.30 → 0.55, stage 5: 0.55 → 0.70, stage 6: 0.70 → 0.85. 성공 +100, 충돌·작업 영역 이탈 −100, 실패한 스텝은 0. B, P, 반납, 바닥 비용 없음.
+  - 최대 0.85 < (1 − γ) · 100이라 어디에 머물러도 성공보다 낮습니다.
+  - 들어 올린 뒤 r ≥ 0.30이라 끝내면 양수 스트림을 잃습니다. 바닥 비용 없이도 진행에 비례한 종료 비용이 생깁니다.
+  - 잡기 전 상한 0.05는 엔트로피 비용(0.047) 수준입니다. 0.10으로 probe했을 때 stage 2 주차(+2.4)와 닫고 들기(+2.5)가 같았습니다.
+- E: stage 5는 hs1의 조건(들린 상태, 목표 10 mm 안)이며 hs10 Z, hs11 H의 이동·머무름 조건을 뺐습니다. 스쳐 지나가도 그 스텝만 조금 더 받을 뿐입니다.
+
+### 장면 검증 (hs11 185만 정책의 상태, γ = 0.99, 스텝당 0.047을 뺀 soft, `scratchpad/probe_hs14_slot.py`: hs11 정책이 평소 관측을 받도록 probe에서만 B/P 슬롯을 유지)
+
+| 분기 | 이어가기 | hs13 | hs14 |
+|---|---|---|---|
+| stage 4 | 목표에 내려놓기 (성공 24/28) | 65.7 | 73.1 |
+| | 목표 위 떠 있기 | 11.5 | 44.4 |
+| | 옮기고 들고 있기 | 9.6 | 41.9 |
+| | 현재 정책 (내려놓고 끝내기) | −9.7 | 4.2 |
+| stage 3 | 50 mm 들고 있기 | 12.8 | 32.2 |
+| | 잡은 채 바닥에 머물기 | −4.7 | 7.9 |
+| stage 2 | 그 자리에 머물기 | −3.3 | −1.1 |
+| | 닫고 들기 (진단용 스크립트, 17/29 lift) | 12.5 | 2.0 |
+| ready | 가만히 / 현재 정책 | −4.1 / 30.4 | −4.0 / 1.4 |
+
+위험: stage 2에서 닫기의 이점(+3.1)이 작고, ready 리턴이 작아 초반 탐색의 끌어당김이 hs13보다 약합니다.
+
+### 테스트
+
+`tests/test_hs14_reward.py` 6개(net256 설정 포함) 추가.
+
+### 다른 PC: hs14 + [256, 256] 네트워크 (사용자 결정, 2026-12-08)
+
+`pure_rl/config_hs14_net256.yaml`은 `config_hs14.yaml`에서 `training.network_architecture`만 [256, 256]이다. DAgger 학생도 이 설정의 기본값([256, 256])을 쓴다(`distill.py`, `--net-arch`로 바꿀 수 있다).
+
+```bash
+git fetch && git checkout reward-hs11-post-lift-potential && git pull
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs14_net256.yaml --obs-mode privileged --seed 20060 --run-name teacher_hs14n256_s20060 --val-offset 50000 --eval-workers 2
+```
+
+다른 seed도 run 이름의 seed만 바꿔 돌린다. 한 PC에서 함께 돌리면 두 번째 run부터 `--core-offset 4`처럼 코어를 나눈다.
+
+### 볼 것
+
+- 처음 50만: stage 3 이상 재시작 상태가 쌓이는지, stage 2 주차(timeout 비율과 평균 길이)가 생기지 않는지.
+- lift 이후: 학습 에피소드 종료 원인(바닥 종료가 줄어드는지), stage 5 재시작 상태와 place 도달, 성공.
+
+## 실험 hs13 — 짧은 바닥 접촉 허용, 바닥 비용은 들어 올린 뒤에만 (`reward-hs11-post-lift-potential`)
+
+### hs12 3M 결과 (이 PC, s20060·s20096)
+
+- DEV lift 0, max stage 최고 0.13 / 0.27, 성공 0. 마지막 10만 스텝은 대부분 600스텝 timeout이고, 그리퍼가 큐브 쪽으로 내려가지 않았습니다.
+- 원인: 처음 25만 스텝에서 hs11은 바닥 접촉 77 %를 겪으며 stage 2–4 상태(재시작 목록 325개)를 모았지만, hs12는 모든 바닥 접촉에 −5를 받아 "내려가면 손해"를 먼저 배웠고 stage 2 이상 상태가 하나도 저장되지 않았습니다(hs8과 같은 방식의 실패).
+- hs12 probe는 학습된 hs11 정책의 상태에서 분기해서 이 초반 탐색 효과를 놓쳤습니다.
+
+### 바닥 접촉 측정 (진단 전용, 종료를 끈 상태, `scratchpad/floor_tol.py`, DEV 20개씩)
+
+| 행동 | 에피소드당 접촉 스텝 | 최장 연속 접촉 | 깊이 중앙 / 최대 | 힘 중앙 / 최대 |
+|---|---|---|---|---|
+| hs11 185만 정책 | 363–529 | 246–525 | 0.16 / 3.7 mm | 3.0 / 35 N |
+| hs11 10만 정책 | 0–528 | 1–526 | 0.08 / 2.6 mm | 1.7 / 38 N |
+| 무작위 행동 | 0–29 | 1–9 | 0.61 / 4.5 mm | 8.6 / 69 N |
+| z = −1 누르기 | 1–2 | 1–2 | 0.51 / 1.3 mm | 5.6 / 30 N |
+| 바닥에 대고 끌기 | 10–31 | 3–31 | 0.13 / 1.8 mm | 2.5 / 30 N |
+
+종료를 끄면 hs11 정책은 v11처럼 jaw를 바닥에 대고 머뭅니다. 깊이·힘으로는 대고 있기(0.16 mm, 3 N)와 스치기(0.3–1 mm, 순간 10–38 N)를 나눌 수 없고, 지속 시간으로 나눌 수 있습니다. 과제 PDF에는 바닥 규정이 없습니다(바닥 접촉 = 실패는 v12에서 정한 규칙).
+
+### 변경 (사용자 결정 2026-12-08, 선택지 2, 설계 검토 반영)
+
+- T (판정, `config_hs13.yaml`의 `task.floor_touch_steps: 5`, `task.floor_depth_mm: 3.0`): 로봇-바닥 접촉은 연속 6스텝(0.3 s) 이상이거나 깊이 3 mm를 넘을 때만 실패입니다. 떨어지면 연속 카운터가 0이 됩니다. 짧은 접촉 뒤의 성공도 인정하고 +100을 줍니다. 관측의 바닥 슬롯은 연속 접촉 / 6을 담습니다. 재시작 목록에는 연속 접촉 중이 아닌 상태만 저장합니다. 다른 버전은 이전 규칙(한 번만 닿아도 실패) 그대로입니다.
+- F′: 바닥 접촉 실패의 −5는 이번 에피소드의 best가 4/7(들어 올리기)에 도달한 뒤에만 줍니다. 들어 올리기 전 보상은 hs11과 같습니다.
+- K: hs12와 같습니다(stage 4에서 0.1 × carry, stage 5–6에서 0.1).
+- 지표: `training.monitor.csv`와 info에 `floor_touch_steps`, `max_floor_run`을 추가했습니다. 이전 엄격 기준의 바닥 접촉률은 `floor_touch_steps > 0`으로 계산할 수 있습니다.
+
+### 학습 전 검증 (진단 전용, `scratchpad/probe_early.py`, `probe_hs12.py`)
+
+초반 탐색(hs11 10만 정책 확률적 행동, 무작위 행동, DEV 40개):
+
+| | hs11 할인 리턴 | hs13 할인 리턴 | hs11 바닥 종료 | hs13 바닥 종료 | 바닥 항 합 |
+|---|---|---|---|---|---|
+| 무작위 | 2.06 | 1.85 | 13 | 3 | 0 |
+| 10만 정책 | 2.37 | 2.32 | 28 | 12 | 0 |
+
+분기 probe (hs11 185만 정책의 상태, γ = 0.99, 괄호는 스텝당 0.047을 뺀 soft):
+
+| 분기 | 이어가기 | hs11 | hs13 |
+|---|---|---|---|
+| stage 3 | 50 mm 들고 있기 | 13.2 (8.6) | 17.5 (12.8) |
+| | 현재 정책 | 7.0 (6.4) | 3.8 (2.3) |
+| stage 4 | 목표에 내려놓기 | 53.9, 성공 21/28, 바닥 6 | 68.6, 성공 24/28, 바닥 0 |
+| | 목표 위 떠 있기 | 8.1 (3.4) | 16.2 (11.5) |
+| | 옮기고 들고 있기 | 6.7 (2.0) | 14.2 (9.6) |
+| | 내려놓고 바닥 누르기 | −1.3, 바닥 27/28 | −1.1, 바닥 26/28 |
+| | 현재 정책 | −4.8 (−5.3) | −8.3 (−9.7) |
+| ready / stage 2 | 현재 정책 | 35.1 / 20.3 | 33.2 / 17.5 |
+
+### 테스트
+
+`tests/test_hs13_reward.py` 5개 추가, 전체 194 passed.
+
+### 실행 (이 PC)
+
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs13.yaml --obs-mode privileged --seed 20060 --run-name teacher_hs13_s20060 --val-offset 50000 --eval-workers 2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_hs13.yaml --obs-mode privileged --seed 20096 --run-name teacher_hs13_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
+```
+
+### 볼 것
+
+- 처음 25만 스텝: 재시작 목록에 stage 2 이상 상태가 hs11처럼 쌓이는지(hs12의 얼어붙기 재발 여부).
+- `max_floor_run` 분포: 대고 머물기(6스텝 실패)가 늘지 않는지.
+- stage 4 재시작 리턴의 부호, place 도달, 성공.
 
 ## 실험 hs12 — 들고 있는 동안 스텝 보상, 바닥 접촉 고정 비용 (`reward-hs11-post-lift-potential`)
 
