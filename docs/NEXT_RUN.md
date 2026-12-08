@@ -2,9 +2,80 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(i7 PC의 pbt2–pbt4 [128, 128] 결과·원인·준비 자세 A, pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## i7-12700 PC: pbt2–pbt4 [128, 128] 결과, 실패 원인, 준비 자세 A, 개선 제안 (`ready-pose-a`, 2026-12-09)
+
+이 PC는 seed 20072·20084로 pbt2·pbt3·pbt4를 [128, 128] 네트워크로 돌렸습니다(사용자 결정 2026-12-08). 각 설정은 원래 config에서 `network_architecture`만 바꾼 `config_pbt2_net128.yaml`, `config_pbt3_net128.yaml`, `config_pbt4_net128.yaml`입니다. 모두 사용자 결정으로 3M 전에 멈췄습니다. 이 PC의 pbt4 run은 311d0cb에서 시작했으므로 924e8f5의 큐브 이탈 부트스트랩(`cube_out_bootstraps`)이 **없습니다**.
+
+### 결과 (DEV 100–129, clean 30회; 결과 파일은 이 PC의 `outputs/teacher_pbt*n128*_s*/`)
+
+| run | 멈춘 시점 | 성공 (clean / latency, 전체 검증 중 최고) | DEV 잡기 최고 | DEV lift 최고 | 마지막 검증 잡기 / lift |
+|---|---|---|---|---|---|
+| pbt2 s20072 | 0.75M | 0 / 0 | 3% | 0% | 0 / 0 |
+| pbt2 s20084 | 0.75M | 0 / 0 | 3% | 3% | 0 / 0 |
+| pbt3 s20072 | 1.20M | 0 / 0 | 40% (0.9M) | 27% (0.9M) | 0 / 0 |
+| pbt3 s20084 | 1.25M | 0 / 0 | 37% (0.5M) | 20% (0.15M) | 0 / 0 |
+| pbt4 s20072 | 0.65M | 0 / 0 | 20% | 3% | 3% / 0 |
+| pbt4 s20084 | 0.60M | 0 / 0 | 13% | 7% | 0 / 0 |
+| pbt4 + 준비 자세 A s20072 | 1.05M | 0 / 0 | 40% (0.25M) | 23% (0.25M) | 0 / 0 |
+| pbt4 + 준비 자세 A s20084 | 1.00M | 0 / 0 | 27% (0.35M) | 3% | 0 / 0 |
+
+학습 rollout(100k step당 약 167회, 잡기 / lift / 목표 안에 놓기 / 큐브 이탈):
+
+| run | 잡기가 가장 많던 구간 | 마지막 구간 |
+|---|---|---|
+| pbt3 s20072 | 1.0M: 42 / 25 / 1 / 2 | 1.2M: 6 / 4 / 0 / 0 |
+| pbt3 s20084 | 0.3M: 39 / 23 / 0 / 7 | 1.2M: 0 / 0 / 0 / 0 |
+| pbt4 A s20072 | 0.3M: 53 / 15 / 0 / 14 (0.2–0.7M 동안 36–53 / 9–23) | 0.8M: 0 / 0 / 0 / 0, 이후 9–11 / 1–6 |
+| pbt4 A s20084 | 0.4M: 32 / 2 / 0 / 11 | 0.8–1.0M: 0–1 / 0–1 / 0 / 0 |
+
+- 여덟 run 모두 준비 자세에서 시작한 회차에서 성공이 0이고, 목표 안에 놓기도 pbt3 s20072의 회차당 1% 미만뿐입니다.
+- pbt3·pbt4는 처음 0.2–0.7M에 잡기·들기가 생겼다가 0.5–0.8M에 사라지는 같은 모양을 반복했습니다. pbt2는 처음부터 거의 0이었습니다.
+
+### 결정적 정책의 행동 (pbt4 A 0.95M, DEV 100–104)
+- **s20072: 큐브 앞 2.5–4 cm에서 대기.** 처음 50 step은 y −0.10 ~ −0.13 m, 높이 10–15 cm로 크게 돌아 나갑니다. 그 뒤 집게 중점을 큐브 중심 높이(보드 위 12–16 mm)까지 내리고, 큐브에서 2.5–4 cm 떨어진 곳에 600 step까지 머뭅니다. z 명령은 −0.8 ~ −0.9로 작업공간 하한을 계속 누릅니다. 양쪽 집게 접촉은 0이고, 큐브도 거의 건드리지 않습니다.
+- **s20084: 큐브 반대쪽으로 물러남.** x 명령이 약 −1이라 gripperframe이 x 0.15 m(작업공간 뒤쪽 끝)에 붙고, 집게는 닫혀 있습니다. 5회 중 2회는 보드 위 39 cm까지 올라가, 큐브에서 40 cm 넘게 멀어집니다.
+- 두 seed 모두 바닥 접촉과 IK 거부는 0입니다.
+
+### 실패 원인 (관측 근거 → 판단)
+1. **준비 자세에서 성공을 한 번도 보지 못했습니다(가장 큰 원인).** pbt2부터 Go-Explore 재시작이 꺼져 있어(`visited_state_resets: false`), 잡기(학습 회차의 10–30%) 다음 단계인 운반·놓기 경험이 거의 없습니다. 성공 +100이 critic에 한 번도 들어가지 않았습니다.
+   - hs7 계열 학습 중 성공의 99% 이상은 6단계 재시작에서 나왔습니다(hs14 절).
+2. **critic 가치가 시간 비용 바닥으로 내려간 뒤 잡기가 사라졌습니다.** actor loss로 본 Q는 처음 −14 ~ +70에서 약 −90 ~ −120으로 내려갔습니다(600 step 시간 비용 합 −100 + 엔트로피 항). pbt4 A s20072는 0.5M에 Q −47, 0.7M에 −105였고, 바로 다음 0.8M 구간에서 잡기가 43 → 0회가 됐습니다. 어디서 무엇을 하든 비슷한 −100으로 보는 critic에서는 잡기·들기의 이득(쥐기 +20점, 0단계 접근 전체 약 6점)이 critic 오차에 묻혔다고 봅니다.
+3. **탐색이 줄었습니다.** 자동 엔트로피 계수 α가 0.004 ~ 0.017에서 0.0008 ~ 0.002로 떨어졌습니다. gSDE 탐색 std 파라미터(로그의 `train/std`, SB3 SAC 기본 `log_std_init −3`)도 0.043 ~ 0.053에서 0.023 ~ 0.032로 줄었습니다. 엔트로피 항이 거의 사라지면서 정책 평균이 위의 대기 자세로 굳었고, 남은 노이즈로는 2.5 cm(s20072)나 10 cm 이상(s20084)을 넘지 못합니다.
+   - 다른 PC의 pbt3 [256, 256]은 반대로 α가 올라가 큐브를 밀어내 끝내기를 배웠습니다(924e8f5). 같은 보상에서 네트워크·seed에 따라 α가 양쪽으로 갈립니다. 이 PC run은 이탈이 0으로 줄었으므로, 924e8f5의 수정은 이 PC의 붕괴를 막지 못했을 것으로 봅니다.
+4. **0단계의 마지막 몇 cm에 이득이 작고 위험은 큽니다(s20072 대기의 원인으로 추정).** 15 cm 접근이 Φ로 약 6점이고, 큐브에 닿으면 1 cm당 −0.5, 밀려 나가면 −100(이 PC run은 terminal)입니다. 집게 사이에 넣는 마지막 2–3 cm에서 얻을 것이 critic 오차보다 작습니다.
+5. **준비 자세 A는 초반 잡기를 늘렸지만 병목은 풀지 못했습니다.** 같은 seed s20072의 0.3–0.4M 학습 회차에서 잡기 52 vs 26, lift 20 vs 3으로 늘었습니다. 하지만 놓기 0이고, 0.8M에 같은 붕괴가 났습니다. 큐브 이탈은 6–9%로 기존의 2–3배입니다(낮게 접근하며 쓸어 냄).
+
+### 개선 제안 (이 PC 판단, 사용자 검토 전)
+- **E1. hs7 정책에서 이어서 학습(권장).** 이 PC의 hs7 s20084·s20108 `policy_final.zip`은 DEV lift 93–100%, 5단계 97%였습니다. 그 정책이 만든 상태에서 고정 놓기 동작을 넣으면 56/58이 성공했습니다(hs7 진단 절). 남은 것은 놓기뿐입니다.
+  - 6D 행동이라 지금의 `distill.py`와 `real_controller.py`를 그대로 쓸 수 있습니다. 4D(pbt2–pbt4)는 둘 다 고쳐야 합니다.
+  - 놓기 쪽만 바꿔 추가 학습합니다.
+    - 들어 올린 뒤에만 바닥 접촉에 작은 비용을 줍니다(hs8 V는 모든 진행을 반환해 얼어붙었으므로 반환이 아닌 작은 고정 비용으로).
+    - 5단계는 목표 위에서 느릴 때만 셉니다(hs8 U).
+    - 6단계 열기는 올리면서 열 때 더 높게 합니다(hs7 W).
+- **E2. Go-Explore 재시작을 다시 켭니다.** 3–5단계 저장 상태 비중을 높여 성공을 실제로 보게 합니다. 커리큘럼은 교수님 답변에서 허용됩니다. 평가는 그대로 준비 자세에서 시작합니다.
+- **E3. 탐색 하한을 둡니다.** `ent_coef` 고정(예: 0.05) 또는 α 하한을 둡니다. gSDE를 쓰면 `log_std_init`를 −3보다 크게(예: −1) 하거나 gSDE를 끕니다. α 붕괴(이 PC)와 α 폭주(다른 PC)를 같이 막는 쪽은 고정 `ent_coef`입니다.
+- **E4. pbt 계열을 이어 간다면:** 924e8f5(이탈 부트스트랩)를 넣고 E2·E3를 함께 씁니다. 0단계 밀기 비용은 집게 사이 직전 구간(예: 3 cm 안)에서 줄여, 마지막 접근을 막지 않게 합니다.
+- **시간:** 시험(12/21)까지 증류·실물 점검에 3–4일이 필요하므로, 교사 실험은 이 PC 기준 하룻밤 2 run × 약 7번 남았습니다. 이후 실험은 E1(+E2, E3)을 우선합니다.
+
+### 준비 자세 A (사용자 결정 2026-12-09, `pure_rl/action.py` `READY_QPOS_A`, config `task.ready_qpos`)
+- 관절 [0, −1.70, 1.40, 1.35, +π/2, 0.2] rad입니다. SO-101 접힌 휴식 자세(사용자가 준 사진 `docs/스크린샷 2026-12-08 235726.png`)에서 손목만 +90° 돌렸습니다.
+  - 사진 그대로(lift −1.74, elbow 1.69)는 집게가 보드 아래 13–25 mm에 들어가서, elbow 1.40, 손가락 기울기 30°로 폈습니다.
+  - lift는 관절 한계에서 2.5° 떨어진 −1.70입니다.
+  - 팔의 가장 낮은 부분은 보드 위 33 mm이고, gripperframe은 x 0.161 m, 높이 42 mm입니다.
+- PDF는 "빈 그리퍼로 물체와 접촉하지 않은 준비 자세"만 요구하고 관절값은 정하지 않습니다.
+- `task.ready_qpos`가 없는 config는 기존 준비 자세 그대로입니다. 이 자세에서 큐브까지 닿는지 확인했습니다: side4 단순 제어로 DEV 100–109 모두 46–77 step에 1 cm 안, IK 거부·바닥 접촉 0.
+- **실물 실행 (`pure_rl/real_controller.py --real`):**
+  1. A로 이동한 뒤 10 ms마다 A 명령을 보내 유지합니다(arm_driver 300 ms 타임아웃).
+  2. Enter를 누르면 바로 정책이 시작하고, 30초도 그때부터 잽니다.
+  3. 회차가 끝나면 A로 돌아가 다음 Enter를 기다립니다.
+  - `--trials N`으로 회차 수를 정하고, `q`로 끝냅니다. `--no-wait`는 예전처럼 한 번만 바로 시작합니다.
+  - `--env-config`로 정책을 학습한 config를 넘겨야 준비 자세가 맞습니다.
+  - 실물 제어기는 아직 6D 행동·학생 관측 기준이라 4D 교사는 실물에서 돌릴 수 없습니다.
+- `tests/test_ready_pose_a.py` 5개.
 
 ## 실험 pbt4 — pbt3 + 0단계 "집게 사이" 점수 + 큐브 밀기 비용 + 이탈 부트스트랩 (`reward-hs11-post-lift-potential`, 다른 PC)
 

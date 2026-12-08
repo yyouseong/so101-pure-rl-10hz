@@ -1,0 +1,44 @@
+task:
+  model_xml: models_pick_place/pick_place_scene.xml
+  gripper_force_limit_nm: 0.5  # hs6 (user decision 2026-12-06): MJCF STS3215 gripper 3.35 N*m squeezed the cube out; 0.5 holds a squeeze
+  floor_touch_steps: 5  # hs13 (user decision 2026-12-08, option 2): robot floor contact fails only after more than 5 consecutive control steps (0.25 s); the PDF has no floor rule
+  floor_depth_mm: 3.0  # hs13: ... or deeper than 3 mm (z = -1 presses stop at <= 1.3 mm)
+  action_mode: xyz_grip4  # pbt2 (user decision 2026-12-08): 4D action, gripperframe xyz change + absolute gripper; wrist_flex by the finger-tilt rule, wrist_roll 0 (pure_rl/action.py)
+  robot_contact_ends: false  # pbt1 (user decision 2026-12-08): robot floor contact and collisions no longer end an episode; a success after them gets no bonus. Only the cube leaving the workspace fails
+
+reward_version: pbt2  # pbt1's reward (potential-based shaping + stage-weighted time cost, +100 clean success, -100 cube out) with a 4D action, starts always at the ready pose and [256, 256] networks (pure_rl/reward_pbt2.py). Train with --config pure_rl/config_pbt2_net128.yaml (pbt2 with [128, 128] networks)
+
+training:
+  total_timesteps: 3000000  # Redesign plan E2, per teacher seed
+  seed: 20000  # Redesign plan E4, training seeds start at 20000
+  teacher_runs: 3  # Redesign plan E2 (three base seeds), run together on the 128-core / 755 GB server (E4)
+  device: cpu  # CPU only (week11 setup; pure_rl hides CUDA). [128, 128] SAC updates are faster on CPU here
+  n_envs: 12  # Redesign plan E4, environments per run; gradient steps, not envs, bound the speed
+  threads: 1  # Redesign plan E4, learner torch threads (server: 1 thread 5.8 ms/update vs 4 threads 7.1 ms)
+  pin_env_workers: true  # Redesign plan E4, one fixed core per env worker (12-env step 17 -> 12 ms)
+  learning_rate: 0.0003  # week11 config.yaml training.learning_rate
+  learning_starts: 5000  # week11 config.yaml training.learning_starts
+  batch_size: 256        # week11 config.yaml training.batch_size
+  gamma: 0.998           # pbt1 (user decision 2026-12-08): a 600-step task; also used by the shaping
+  tau: 0.005             # week11 config.yaml training.tau
+  ent_coef: auto_0.1      # week11 config.yaml training.ent_coef
+  train_freq: 1          # week11 config.yaml training.train_freq
+  use_sde: true          # pbt1 (user decision 2026-12-08): gSDE exploration
+  sde_sample_freq: 16    # pbt1: new exploration matrix every 16 steps (0.8 s)
+  network_architecture: [128, 128]  # pbt2-net128 (user decision 2026-12-08, i7-12700 PC): week11 size instead of the SB3 default [256, 256]
+  eval_workers: 4        # Redesign plan E4, validation workers per run (about 20 s per validation)
+  log_interval: 20
+  progress_interval: 10000
+  checkpoint_frequency: 50000
+  validation_interval: 50000  # DEV validation cadence (user decision 2026-12-03)
+  # Training resets may restart from states the policy itself first reached in a stage
+  # (Go-Explore); evaluation always starts from the PDF ready pose.
+  visited_state_resets: false  # pbt2 (user decision 2026-12-08): every training episode starts at the ready pose
+  confirm_grasp_at_archive: true  # Stage 2 snapshots must still have both jaws on the cube at the saved pose
+
+evaluation:
+  eval_workers: 6  # Standalone evaluation workers (about 650 MB each)
+
+distill:
+  n_envs: 4        # DAgger rollout workers (spawn, about 650 MB each)
+  eval_workers: 2  # DAgger DEV evaluation workers, alive alongside the rollout workers
