@@ -19,6 +19,7 @@ def _phi(pot, judge, s):
 def test_config_is_pbt3_with_the_new_reward() -> None:
     pbt4, pbt3 = load_config(PACKAGE_DIR / "config_pbt4.yaml"), load_config(PACKAGE_DIR / "config_pbt3.yaml")
     assert pbt4.pop("reward_version") == "pbt4" and pbt3.pop("reward_version") == "pbt3"
+    assert pbt4["task"].pop("cube_out_bootstraps") is True and "cube_out_bootstraps" not in pbt3["task"]
     assert pbt4 == pbt3
 
 
@@ -70,5 +71,21 @@ def test_env_charges_the_push_term() -> None:
             assert t["push"] == pytest.approx(-P4.PUSH_COST_PER_M * env._potential.push_m)
             if terminated or truncated:
                 break
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("config, bootstraps", [("config_pbt4.yaml", True), ("config_pbt3.yaml", False)])
+def test_cube_out_is_a_truncation_in_pbt4(config, bootstraps) -> None:
+    import mujoco
+    env = PureRLPickPlace20HzEnv(config_path=PACKAGE_DIR / config, dr_config=DRConfig.clean(), obs_mode="privileged")
+    try:
+        env.reset(seed=101)
+        adr = env.mon.cube_qadr
+        env.data.qpos[adr:adr + 2] = [0.30, 0.20]  # past |y| = 0.13
+        mujoco.mj_forward(env.model, env.data)
+        obs, reward, terminated, truncated, info = env.step(np.zeros(4, np.float32))
+        assert info["failure_reason"] == "out_of_workspace" and info["reward_terms"]["failure"] == -100.0
+        assert (terminated, truncated) == ((False, True) if bootstraps else (True, False))
     finally:
         env.close()
