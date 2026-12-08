@@ -5,6 +5,7 @@ task:
   floor_depth_mm: 3.0  # hs13: ... or deeper than 3 mm (z = -1 presses stop at <= 1.3 mm)
   action_mode: side4  # pbt3 (user decision 2026-12-08): side-grasp 4D action, gripperframe xyz change + absolute gripper (closed .. 1.0 rad); fingers 75 degrees from vertical, wrist_roll +90 degrees (pure_rl/action.py)
   robot_contact_ends: false  # pbt1 (user decision 2026-12-08): robot floor contact and collisions no longer end an episode; a success after them gets no bonus. Only the cube leaving the workspace fails
+  cube_out_bootstraps: true  # pbt4 (user decision 2026-12-08): the cube leaving the workspace still pays -100 and ends the episode, but as a truncation (bootstrapped). pbt3 (900k) ended episodes on purpose once alpha * |log pi| / (1 - gamma) exceeded 100
 
 reward_version: pbt4  # pbt3 with stage-0 credit for the cube between the open jaws (1/2 reach + 1/4 between + 1/4 between*closure) and -0.5 per cm the cube slides before a grasp (pure_rl/reward_pbt4.py). Train with --config pure_rl/config_pbt4.yaml
 

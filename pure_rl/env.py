@@ -115,6 +115,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._floor_depth_mm = None if depth is None else float(depth)
         # pbt1: robot floor contact and collisions are recorded but do not end the episode.
         self._contact_ends = bool(self.full_config["task"].get("robot_contact_ends", True))
+        # pbt4: a cube-out end is a truncation (bootstrapped), so ending the episode never escapes the entropy cost.
+        self._cube_out_bootstraps = bool(self.full_config["task"].get("cube_out_bootstraps", False))
         self.data = mujoco.MjData(self.model)
         # pbt2: task.action_mode xyz_grip4 = gripperframe xyz + absolute gripper, wrist by rule (action.py).
         self.action_interface = ActionInterface(self.model, mode=str(self.full_config["task"].get("action_mode", "joint6")))
@@ -711,7 +713,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             "reward_terms": terms,
             "potential_terms": potential.terms,
         }
-        return obs, reward, j.terminated, j.done and not j.terminated, info
+        terminated = j.terminated and not (self._cube_out_bootstraps and j.failure_reason == "out_of_workspace")
+        return obs, reward, terminated, j.done and not terminated, info
 
     def render_camera(self, camera_name: str = "top_view") -> np.ndarray | None:
         if self.render_mode != "rgb_array":
