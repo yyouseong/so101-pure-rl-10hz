@@ -40,9 +40,10 @@ from .reward_hs14 import HS14_VERSION, DenseStagePotential, dense_stage_reward
 from .reward_pbt1 import PBT1_VERSION, LevelPotential, pbt_reward
 from .reward_pbt2 import PBT2_VERSION
 from .reward_pbt3 import PBT3_VERSION, SideGraspPotential, pbt3_reward
+from .reward_pbt4 import PBT4_VERSION, PushAwarePotential, pbt4_reward
 from .reward_hs11 import LIFT_LEVEL as HS11_LIFT_LEVEL
 
-HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION, HS13_VERSION, HS14_VERSION, PBT1_VERSION, PBT2_VERSION, PBT3_VERSION)  # Hand-set staged rewards (HS1State interface)
+HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION, HS13_VERSION, HS14_VERSION, PBT1_VERSION, PBT2_VERSION, PBT3_VERSION, PBT4_VERSION)  # Hand-set staged rewards (HS1State interface)
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -282,7 +283,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
                              HS5_VERSION: ContactGraspPotential, HS6_VERSION: GripForcePotential,
                              HS7_VERSION: BestProgressPotential, HS8_VERSION: PlacePotential,
                              HS9_VERSION: CarryRefundPotential, HS10_VERSION: CarrySignalPotential,
-                             HS11_VERSION: PostLiftPotential, HS12_VERSION: HeldCubePotential, HS13_VERSION: HeldCubePotential, HS14_VERSION: DenseStagePotential, PBT1_VERSION: LevelPotential, PBT2_VERSION: LevelPotential, PBT3_VERSION: SideGraspPotential}.get(
+                             HS11_VERSION: PostLiftPotential, HS12_VERSION: HeldCubePotential, HS13_VERSION: HeldCubePotential, HS14_VERSION: DenseStagePotential, PBT1_VERSION: LevelPotential, PBT2_VERSION: LevelPotential, PBT3_VERSION: SideGraspPotential, PBT4_VERSION: PushAwarePotential}.get(
                 self.reward_version, HandSetPotential)
             self._potential = potential_cls(
                 self._step_contacts.board_top,
@@ -343,7 +344,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # v21 also needs the cube inside the jaw wedge at the pose the archive will restore;
             # hs3 - hs6 also accept the jaws straddling the cube (reward_hs3.cube_straddled).
             inside = self.mon.cube_between_jaws(self.data) or (
-                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION, HS13_VERSION, HS14_VERSION, PBT1_VERSION, PBT2_VERSION, PBT3_VERSION)
+                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION, HS13_VERSION, HS14_VERSION, PBT1_VERSION, PBT2_VERSION, PBT3_VERSION, PBT4_VERSION)
                 and cube_straddled(self._gripperframe(), self._moving_fingertip(), self._cube_pos()))
             return contacts["fixed"] and contacts["moving"] and inside
         return contacts["fixed"] and contacts["moving"]
@@ -418,7 +419,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             released=j.released,
             all_visible=j.retreated,
             hold_fraction=j.hold_fraction,
-            floor_touched=(min(1.0, j.floor_run / (self._floor_run_limit + 1)) if self.reward_version == PBT3_VERSION
+            floor_touched=(min(1.0, j.floor_run / (self._floor_run_limit + 1)) if self.reward_version in (PBT3_VERSION, PBT4_VERSION)
                            else 1.0 if not self._contact_ends and not j.clean  # pbt1: the bonus is lost
                            else self.judge.floor_run / (self._floor_run_limit + 1) if self._floor_run_limit is not None
                            else self._robot_floor),
@@ -559,7 +560,13 @@ class PureRLPickPlace20HzEnv(gym.Env):
         failed = bool(j.failure_reason) and j.failure_reason != "floor_contact"
         # pbt1: a success counts only without collisions and floor contact beyond the tolerance.
         success_ok = j.success and (self._contact_ends or j.clean)
-        if self.reward_version == PBT3_VERSION:
+        if self.reward_version == PBT4_VERSION:
+            # pbt4: pbt3 with between-the-jaws credit in stage 0 and a cost for sliding the cube (reward_pbt4.py).
+            reward, terms = pbt4_reward(prev_phi, self._phi, self.gamma, success=j.success, clean=j.clean,
+                                        failed=bool(j.failure_reason),
+                                        floor_stuck=self._floor_run_limit is not None and j.floor_run > self._floor_run_limit,
+                                        push_m=self._potential.push_m)
+        elif self.reward_version == PBT3_VERSION:
             # pbt3: pbt1's form on the five-stage side-grasp potential, plus a cost while stuck on the floor.
             reward, terms = pbt3_reward(prev_phi, self._phi, self.gamma, success=j.success, clean=j.clean,
                                         failed=bool(j.failure_reason),

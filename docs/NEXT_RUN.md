@@ -2,9 +2,38 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 pbt4 — pbt3 + 0단계 "집게 사이" 점수 + 큐브 밀기 비용 (`reward-hs11-post-lift-potential`, 다른 PC)
+
+행동(side4)·γ 0.998·gSDE·접촉 비종료·준비 자세 시작·[256, 256]·관측은 pbt3과 같습니다. 바뀌는 것은 0단계 potential과 스텝 비용 하나입니다(사용자 결정 2026-12-08).
+
+### 왜 (pbt3 s20060 700k–750k 진단)
+- 결정적 정책: DEV 101–108 8개 모두 0단계에서 600 스텝 시간 초과. 집게 중점이 큐브에서 9–17 cm 떨어진 곳을 맴돌고 큐브를 건드리지도 않습니다(750k, 101–104 추적).
+- pbt3 0단계는 ½·접근 + ½·[집게 사이]·χ라서, 열린 집게 사이에 큐브를 넣어도 닫기 전까지 0점입니다. 접근 항은 이미 집게 중점–큐브 거리입니다.
+- 큐브 이탈(학습 에피소드 5–11%, 별도 rollout 80번 중 3번)은 모두 잡기 전 0단계에서 생겼습니다. 옆으로 누운 집게가 큐브를 판 위로 쓸거나 끌어서 작업공간 가장자리(|y| > 0.13, x < 0.14)를 넘겼습니다. 운반 중에 놓쳐서 나간 경우는 없었습니다. pbt3에서는 큐브를 미는 데 비용이 없고 나갈 때만 −100입니다.
+
+### 변경 (`pure_rl/reward_pbt4.py`)
+1. **0단계 potential:** ½·0.09/(0.09 + d) + ¼·[집게 사이] + ¼·[집게 사이]·χ. 열린 집게 사이에 큐브가 들어오면 ¼, 닫으면 나머지 ¼. 최대값 1은 그대로라 0→1이 이어집니다. 1단계 이후는 pbt3과 같습니다.
+2. **밀기 비용:** 0단계로 끝나는 스텝마다 −50 × (큐브 xy 이동 m), 즉 1 cm당 −0.5. 쥔 뒤(1단계 이상)에는 0입니다. 손으로 짠 옆 잡기(진단 전용)도 잡으면서 큐브를 3–4 cm 밀었습니다(1.7–5.3 cm). 1 cm당 1점이면 잡기 한 번에 3–4점이 들어 큐브에 다가가는 것 자체를 꺼릴 수 있어서(hs8·hs12 바닥 벌점 교훈) 0.5로 정했습니다.
+3. 나머지 보상(100(γL' − L) − (100/600)(1 − L') + 100[깨끗한 성공] − 100[큐브 이탈] − 0.1[바닥 5 스텝 초과])은 pbt3과 같습니다.
+
+### 확인
+- `tests/test_pbt4_push.py` 4개: 설정이 보상 버전 말고 pbt3과 같음, 0단계 단조·연속(열린 집게 사이 0.75, 닫음 1.0, 쥠 1.0), 밀기 비용이 0단계에서만 붙음, 환경 보상 항 합. 전체 216개 통과.
+- 손으로 짠 옆 잡기(DEV 101–106): 성공 3/6, 성공한 경우 리턴 +144–146, 0단계 "집게 사이" 스텝 28–46.
+
+### 볼 것
+- 결정적 검증에서 0단계를 벗어나는지(pbt3 750k: 들기 17%/7%), "집게 사이" 도달 비율.
+- 큐브 이탈 비율(pbt3 5–11%)과 큐브에 다가가기를 피하는지(접근 L이 0.05 근처에 머무는지).
+
+### 실행
+```bash
+git fetch && git checkout reward-hs11-post-lift-potential && git pull
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt4.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt4_s20060 --val-offset 50000 --eval-workers 2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt4.yaml --obs-mode privileged --seed 20096 --run-name teacher_pbt4_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
+```
 
 ## 실험 pbt3 — 옆 잡기 4D 행동 + 이어지는 5단계 potential (`reward-hs11-post-lift-potential`)
 
