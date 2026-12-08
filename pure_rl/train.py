@@ -491,6 +491,9 @@ def main() -> None:
         train_freq=int(training["train_freq"]),
         gradient_steps=gradient_steps,
         policy_kwargs={"net_arch": net_arch},
+        # pbt1: generalized state-dependent exploration (Raffin et al. 2022), off unless configured.
+        use_sde=bool(training.get("use_sde", False)),
+        sde_sample_freq=int(training.get("sde_sample_freq", -1)),
         tensorboard_log=str(tensorboard),
         seed=seed,
         device=device,

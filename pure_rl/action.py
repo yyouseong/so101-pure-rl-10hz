@@ -50,6 +50,19 @@ READY_QPOS = np.array([0.0, -0.80, 0.60, 1.20, 0.0, 0.2], dtype=np.float64)
 DRIVER_MAX_VEL_RAD_S = np.array([1.0, 1.0, 1.0, 1.5, 2.0, 2.0], dtype=np.float64)
 DRIVER_CONTROL_HZ = 100.0
 
+# ---- pbt2 action mode (user decision 2026-12-08): 4D = gripperframe xyz change + absolute gripper ----
+ACTION_MODES = ("joint6", "xyz_grip4")
+# Finger tilt from vertical (outward along the radial direction) by target x, degrees. Measured in this
+# MJCF (pitch joints share one axis, so the finger pitch is pi/2 - (lift + elbow + wrist_flex)): the
+# least tilt reaching z 8-100 mm at |y| <= 120 mm with < 1 mm error is 0 up to x 0.300, 15-25 at 0.325-0.35
+# (z 8 mm / 30 mm), 30-35 at 0.35, 40-45 at 0.375 and 45-50 at 0.40; the table adds about 5 degrees.
+TILT_X_M = (0.300, 0.325, 0.350, 0.375, 0.400)
+TILT_DEG = (0.0, 20.0, 40.0, 50.0, 55.0)
+
+
+def tilt_rad(x: float) -> float:
+    return float(np.radians(np.interp(float(x), TILT_X_M, TILT_DEG)))
+
 
 @dataclass
 class ActionResult:
@@ -62,8 +75,12 @@ class ActionResult:
 class ActionInterface:
     """Maps a 6D policy action to joint targets with week11 IK and a simulator collision check."""
 
-    def __init__(self, model: mujoco.MjModel) -> None:
+    def __init__(self, model: mujoco.MjModel, mode: str = "joint6") -> None:
+        if mode not in ACTION_MODES:
+            raise ValueError(f"action mode must be one of {ACTION_MODES}, got {mode!r}")
         self.model = model
+        self.mode = mode
+        self.action_dim = ACTION_DIM if mode == "joint6" else 4
         self._ik_data = mujoco.MjData(model)
         self._col_data = mujoco.MjData(model)
         self.jid = [int(model.joint(n).id) for n in JOINT_NAMES]
@@ -127,6 +144,43 @@ class ActionInterface:
             d.qpos[ik_adr] = joint_target
         return joint_target.copy(), err_norm
 
+    def _solve_ik_tilt(self, qpos: np.ndarray, target_base: np.ndarray, tilt: float) -> tuple[np.ndarray, float]:
+        """pbt2: position IK over pan, lift and elbow with wrist_flex = pi/2 - tilt - lift - elbow (finger
+        tilt from vertical fixed by the rule), so the wrist column enters the lift and elbow columns."""
+        d = self._ik_data
+        d.qpos[:] = qpos
+        d.qvel[:] = 0.0
+        d.qpos[self.qadr[4]] = 0.0
+        pitch = 0.5 * np.pi - float(tilt)
+        q = d.qpos[self.qadr[:4]].copy()
+        wr = self.ranges[3]
+        q[3] = np.clip(pitch - q[1] - q[2], wr[0], wr[1])
+        d.qpos[self.qadr[:4]] = q
+        mujoco.mj_kinematics(self.model, d)
+        p, r = self._base_pose(d, self.sid_base)
+        target_world = p + r @ target_base
+        jac = np.zeros((3, self.model.nv), dtype=np.float64)
+        err_norm = float("inf")
+        for _ in range(IK_ITERATIONS):
+            mujoco.mj_kinematics(self.model, d)
+            mujoco.mj_comPos(self.model, d)
+            err = target_world - d.site_xpos[self.sid_eef]
+            err_norm = float(np.linalg.norm(err))
+            if err_norm < IK_CONVERGED_M:
+                break
+            jac[:] = 0.0
+            mujoco.mj_jacSite(self.model, d, jac, None, self.sid_eef)
+            j = jac[:, self.dadr[:4]]
+            # The wrist follows lift and elbow unless it sits at its limit (then it stays there).
+            free = wr[0] < pitch - q[1] - q[2] < wr[1]
+            red = np.stack([j[:, 0], j[:, 1] - j[:, 3], j[:, 2] - j[:, 3]], axis=1) if free else j[:, :3]
+            delta = red.T @ np.linalg.solve(red @ red.T + IK_DAMPING**2 * np.eye(3), err)
+            delta = np.clip(delta, -IK_ITER_STEP_CLIP_RAD, IK_ITER_STEP_CLIP_RAD)
+            q[:3] = np.clip(q[:3] + delta, self.ranges[:IK_JOINTS, 0], self.ranges[:IK_JOINTS, 1])
+            q[3] = np.clip(pitch - q[1] - q[2], wr[0], wr[1])
+            d.qpos[self.qadr[:4]] = q
+        return q.copy(), err_norm
+
     # ---- collision query -------------------------------------------------------------------
     def touches_environment(self, qpos: np.ndarray, q_target: np.ndarray) -> bool:
         """True if the robot at joint pose ``q_target`` (cube where it is now) touches any
@@ -177,6 +231,8 @@ class ActionInterface:
         to the current EEF, never to an accumulated command). The collision query replays the
         rate-limited driver ticks of the coming control step from ``q_meas``, which the simulator
         and the real controller share."""
+        if self.mode == "xyz_grip4":
+            return self._compute_target_4d(qpos, action, q_meas, eef_meas_base, q_prev_target)
         a = np.clip(np.asarray(action, dtype=np.float64).reshape(ACTION_DIM), -1.0, 1.0)
         q_meas = np.asarray(q_meas, dtype=np.float64).reshape(6)
         q_prev = q_meas.copy() if q_prev_target is None else np.asarray(q_prev_target, dtype=np.float64)
@@ -213,6 +269,56 @@ class ActionInterface:
                 return ActionResult(q_target=q_new, ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=not ik_rejected)
         # Keep the previous target when the driver can follow it without contact; otherwise hold
         # the measured pose.
+        fallback = q_meas if self.path_touches_environment(qpos, q_meas, q_prev) else q_prev
+        return ActionResult(q_target=fallback.copy(), ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=True)
+
+    def embed(self, action: np.ndarray) -> np.ndarray:
+        """The action in the 6D observation slots: xyz, wrist_flex, wrist_roll, gripper (4D: wrist slots 0)."""
+        a = np.clip(np.asarray(action, dtype=np.float64).reshape(self.action_dim), -1.0, 1.0)
+        if self.mode == "joint6":
+            return a
+        return np.array([a[0], a[1], a[2], 0.0, 0.0, a[3]])
+
+    def gripper_target(self, a_grip: float) -> float:
+        """pbt2: absolute gripper target, -1 = MJCF closed limit, +1 = open limit."""
+        lo, hi = self.ranges[5]
+        return float(lo + 0.5 * (float(a_grip) + 1.0) * (hi - lo))
+
+    def _compute_target_4d(self, qpos, action, q_meas, eef_meas_base, q_prev_target) -> ActionResult:
+        """pbt2: xyz as in joint6 (week11 relative move, workspace clip, retry scales, driver-path collision
+        query); wrist_flex from the tilt rule, wrist_roll 0, gripper toward the absolute target. Every
+        joint moves at most MAX_JOINT_DELTA_RAD per step (the gripper and the wrist as in joint6)."""
+        a = np.clip(np.asarray(action, dtype=np.float64).reshape(4), -1.0, 1.0)
+        q_meas = np.asarray(q_meas, dtype=np.float64).reshape(6)
+        q_prev = q_meas.copy() if q_prev_target is None else np.asarray(q_prev_target, dtype=np.float64)
+        eef = np.asarray(eef_meas_base, dtype=np.float64).reshape(3)
+        target = np.clip(eef + a[:3] * ACTION_SCALE_XYZ_M, EEF_LOW, EEF_HIGH)
+        requested = target - eef
+        g_move = np.clip(self.gripper_target(a[3]) - q_meas[5], -MAX_JOINT_DELTA_RAD, MAX_JOINT_DELTA_RAD)
+        lim = lambda q, k: np.clip(q, q_meas[k] - MAX_JOINT_DELTA_RAD, q_meas[k] + MAX_JOINT_DELTA_RAD)
+        roll = float(lim(0.0, 4))
+        ik_q = np.array(qpos, dtype=np.float64)
+        best_err = float("inf")
+        ik_rejected = True
+        for scale in IK_RETRY_SCALES:
+            goal = eef + scale * requested
+            ik_q[self.qadr] = q_meas
+            q4, err = self._solve_ik_tilt(ik_q, goal, tilt_rad(goal[0]))
+            best_err = min(best_err, err)
+            if err > IK_MAX_ACCEPTED_ERROR_M:
+                continue
+            ik_rejected = False
+            q_new = q_meas.copy()
+            q_new[:4] = lim(q4, slice(0, 4))
+            q_new[4] = roll
+            q_new[5] = q_meas[5] + scale * g_move
+            if not self.path_touches_environment(qpos, q_meas, q_new):
+                return ActionResult(q_target=q_new, ik_error_m=err, ik_rejected=False, collision_rejected=False)
+        for scale in IK_RETRY_SCALES:
+            q_new = q_meas.copy()
+            q_new[5] = q_meas[5] + scale * g_move
+            if not self.path_touches_environment(qpos, q_meas, q_new):
+                return ActionResult(q_target=q_new, ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=not ik_rejected)
         fallback = q_meas if self.path_touches_environment(qpos, q_meas, q_prev) else q_prev
         return ActionResult(q_target=fallback.copy(), ik_error_m=best_err, ik_rejected=ik_rejected, collision_rejected=True)
 

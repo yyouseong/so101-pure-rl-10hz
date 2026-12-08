@@ -185,7 +185,8 @@ def _run_episode(
                 injected = environment.inject_cube_displacement(float(cube_displacement_m), rng=inj_rng)
 
     n_d = len(sq_diffs)
-    rms_da = math.sqrt(sum(sq_diffs) / (ACTION_DIM * n_d)) if n_d > 0 else 0.0
+    dim = int(np.prod(environment.action_space.shape))  # 6, or 4 for pbt2's action mode
+    rms_da = math.sqrt(sum(sq_diffs) / (dim * n_d)) if n_d > 0 else 0.0
     col = bool(
         info.get("episode_collision", False)
         or info.get("episode_robot_floor", False)

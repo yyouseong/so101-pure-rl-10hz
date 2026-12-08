@@ -37,9 +37,11 @@ from .reward_hs11 import HS11_VERSION, PostLiftPotential, post_lift_reward
 from .reward_hs12 import HS12_VERSION, HeldCubePotential, held_cube_reward
 from .reward_hs13 import HS13_VERSION, lifted_floor_reward
 from .reward_hs14 import HS14_VERSION, DenseStagePotential, dense_stage_reward
+from .reward_pbt1 import PBT1_VERSION, LevelPotential, pbt_reward
+from .reward_pbt2 import PBT2_VERSION
 from .reward_hs11 import LIFT_LEVEL as HS11_LIFT_LEVEL
 
-HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION, HS13_VERSION, HS14_VERSION)  # Hand-set staged rewards (HS1State interface)
+HS_VERSIONS = (HS1_VERSION, HS2_VERSION, HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION, HS13_VERSION, HS14_VERSION, PBT1_VERSION, PBT2_VERSION)  # Hand-set staged rewards (HS1State interface)
 from .timing import CONTROL_HZ, DT, HOLD_STEPS_REQUIRED, MAX_STEPS
 from .vision import CubeObservation, cube_top_visible
 
@@ -109,8 +111,11 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._floor_run_limit = None if run_limit is None else int(run_limit)
         depth = self.full_config["task"].get("floor_depth_mm")
         self._floor_depth_mm = None if depth is None else float(depth)
+        # pbt1: robot floor contact and collisions are recorded but do not end the episode.
+        self._contact_ends = bool(self.full_config["task"].get("robot_contact_ends", True))
         self.data = mujoco.MjData(self.model)
-        self.action_interface = ActionInterface(self.model)
+        # pbt2: task.action_mode xyz_grip4 = gripperframe xyz + absolute gripper, wrist by rule (action.py).
+        self.action_interface = ActionInterface(self.model, mode=str(self.full_config["task"].get("action_mode", "joint6")))
         self.mon = SceneMonitor(self.model)
         self._step_contacts = SimStepContacts(self.mon)
         # Week11 lecture 3.3 identifies this site on the moving jaw as the observation reference.
@@ -132,7 +137,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             self.observation_space = spaces.Box(-1.0, 1.0, shape=(PRIVILEGED_OBS_SIZE,), dtype=np.float32)
         else:
             self.observation_space = self._obs_builder.space
-        self.action_space = spaces.Box(-1.0, 1.0, shape=(ACTION_DIM,), dtype=np.float32)
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(self.action_interface.action_dim,), dtype=np.float32)
         self._last_actor_obs = np.zeros(ACTOR_OBS_SIZE, dtype=np.float32)
 
         # Visited-state resets (Go-Explore, Ecoffet et al. 2021): training episodes may restart from
@@ -245,7 +250,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             raise RuntimeError("Ready pose must be clear of the cube and obstacles")
 
         self.q_target = self.q_ready.copy()
-        self.judge = PickPlaceJudge(floor_run_limit=self._floor_run_limit, floor_depth_mm=self._floor_depth_mm)
+        self.judge = PickPlaceJudge(floor_run_limit=self._floor_run_limit, floor_depth_mm=self._floor_depth_mm,
+                                    contact_ends=self._contact_ends)
         self._step_contacts.restart()
         self._robot_floor = self._monitor_hit = False
         self._min_monitor_clear_mm = self.mon.min_monitor_clearance_mm(self.data)
@@ -275,7 +281,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
                              HS5_VERSION: ContactGraspPotential, HS6_VERSION: GripForcePotential,
                              HS7_VERSION: BestProgressPotential, HS8_VERSION: PlacePotential,
                              HS9_VERSION: CarryRefundPotential, HS10_VERSION: CarrySignalPotential,
-                             HS11_VERSION: PostLiftPotential, HS12_VERSION: HeldCubePotential, HS13_VERSION: HeldCubePotential, HS14_VERSION: DenseStagePotential}.get(
+                             HS11_VERSION: PostLiftPotential, HS12_VERSION: HeldCubePotential, HS13_VERSION: HeldCubePotential, HS14_VERSION: DenseStagePotential, PBT1_VERSION: LevelPotential, PBT2_VERSION: LevelPotential}.get(
                 self.reward_version, HandSetPotential)
             self._potential = potential_cls(
                 self._step_contacts.board_top,
@@ -336,7 +342,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # v21 also needs the cube inside the jaw wedge at the pose the archive will restore;
             # hs3 - hs6 also accept the jaws straddling the cube (reward_hs3.cube_straddled).
             inside = self.mon.cube_between_jaws(self.data) or (
-                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION, HS13_VERSION, HS14_VERSION)
+                self.reward_version in (HS3_VERSION, HS4_VERSION, HS5_VERSION, HS6_VERSION, HS7_VERSION, HS8_VERSION, HS9_VERSION, HS10_VERSION, HS11_VERSION, HS12_VERSION, HS13_VERSION, HS14_VERSION, PBT1_VERSION, PBT2_VERSION)
                 and cube_straddled(self._gripperframe(), self._moving_fingertip(), self._cube_pos()))
             return contacts["fixed"] and contacts["moving"] and inside
         return contacts["fixed"] and contacts["moving"]
@@ -411,7 +417,8 @@ class PureRLPickPlace20HzEnv(gym.Env):
             released=j.released,
             all_visible=j.retreated,
             hold_fraction=j.hold_fraction,
-            floor_touched=(self.judge.floor_run / (self._floor_run_limit + 1) if self._floor_run_limit is not None
+            floor_touched=(1.0 if not self._contact_ends and not j.clean  # pbt1: the bonus is lost
+                           else self.judge.floor_run / (self._floor_run_limit + 1) if self._floor_run_limit is not None
                            else self._robot_floor),
             placed=self._grasp_penalties.has_placed,
             potential_refs=self._potential.references(),
@@ -448,7 +455,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             self._remember_cube(visible)
 
     def step(self, action: np.ndarray):
-        a = np.asarray(action, dtype=np.float64).reshape(ACTION_DIM)
+        a = np.asarray(action, dtype=np.float64).reshape(self.action_interface.action_dim)
         if not np.all(np.isfinite(a)):
             raise ValueError("action contains NaN or infinity")
         a = np.clip(a, -1.0, 1.0)
@@ -460,6 +467,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         q_meas = self.get_q_meas()
         interface = self.action_interface
         res = interface.compute_target(self.data.qpos, a, q_meas, interface.eef_base(self.data), self.q_target)
+        a6 = interface.embed(a)  # observation and potential see the 6D slots (pbt2: wrist slots 0)
         self.q_target = res.q_target
 
         self._capture_observation(0)
@@ -482,7 +490,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._monitor_hit |= facts.robot_monitor
         clearance_mm = self.mon.min_monitor_clearance_mm(self.data)
         self._min_monitor_clear_mm = min(self._min_monitor_clear_mm, clearance_mm)
-        self._prev_action = a
+        self._prev_action = a6
 
         cube = self._cube_pos()
         moving_fingertip = self._moving_fingertip()
@@ -518,7 +526,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
                 robot_cube=facts.robot_cube,
                 n_visible=self.n_visible,
                 monitor_clear_mm=clearance_mm,
-                action=a,
+                action=a6,
                 prev_action=a_prev,
                 jaw_pivot=self._jaw_pivot().copy(),
                 pair_distance=float(self._pair_distance()),
@@ -547,7 +555,13 @@ class PureRLPickPlace20HzEnv(gym.Env):
         # ending early already loses the rest of the stream. v12 with -100 against about +5 of
         # approach progress kept the teacher ~100 mm from the cube.
         failed = bool(j.failure_reason) and j.failure_reason != "floor_contact"
-        if self.reward_version == HS14_VERSION:
+        # pbt1: a success counts only without collisions and floor contact beyond the tolerance.
+        success_ok = j.success and (self._contact_ends or j.clean)
+        if self.reward_version in (PBT1_VERSION, PBT2_VERSION):
+            # pbt1: potential-based shaping + stage-weighted time cost; only the cube leaving fails (reward_pbt1.py).
+            reward, terms = pbt_reward(prev_phi, self._phi, self.gamma, success=j.success, clean=j.clean,
+                                       failed=bool(j.failure_reason))
+        elif self.reward_version == HS14_VERSION:
             # hs14: Markov per-step pay of the current stage and progress, convex by stage (reward_hs14.py).
             reward, terms = dense_stage_reward(self._potential.step_pay(self._phi, failed=bool(j.failure_reason)),
                                                success=j.success, failed=failed, floor_touched=self._robot_floor)
@@ -612,6 +626,7 @@ class PureRLPickPlace20HzEnv(gym.Env):
             # A start must still allow a valid success: no floor contact so far, and time left for
             # at least the PDF 2 s hold.
             and not self._robot_floor
+            and not j.collision  # pbt1: collisions no longer end the episode
             and j.floor_run == 0  # hs13: a restart never starts inside a floor-contact run
             and MAX_STEPS - j.n_steps >= HOLD_STEPS_REQUIRED
             and (potential.stage not in self._potential.grasp_stages or not self.confirm_grasp_at_archive
@@ -623,8 +638,9 @@ class PureRLPickPlace20HzEnv(gym.Env):
 
         info = {
             **self._scene_info(),
-            "is_success": j.success,
-            "is_success_rule": j.success,
+            "is_success": success_ok,
+            "is_success_rule": success_ok,
+            "task_done": j.success,  # pbt1: also a success after a collision or floor contact
             "failure_reason": j.failure_reason,
             "has_lifted": j.lifted,
             "lift_reset_count": j.lift_reset_count,

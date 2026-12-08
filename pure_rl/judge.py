@@ -59,7 +59,11 @@ class StepFacts:
 class PickPlaceJudge:
     """State machine for the PDF's lift, release and hold rules."""
 
-    def __init__(self, floor_run_limit: int | None = None, floor_depth_mm: float | None = None) -> None:
+    def __init__(self, floor_run_limit: int | None = None, floor_depth_mm: float | None = None,
+                 contact_ends: bool = True) -> None:
+        # pbt1: with contact_ends False, collisions and floor contact are recorded (collision, floor_contact)
+        # but do not end the episode; only the cube leaving the workspace fails it.
+        self.contact_ends = contact_ends
         # hs13 (user decision 2026-12-08): with floor_run_limit set, robot floor contact fails the episode
         # only after more than floor_run_limit consecutive control steps of contact, or deeper than
         # floor_depth_mm; shorter touches (grazing while grasping or releasing) are allowed. The PDF has
@@ -105,9 +109,9 @@ class PickPlaceJudge:
             self.floor_contact |= self.floor_run > self.floor_run_limit or (
                 self.floor_depth_mm is not None and facts.robot_floor_depth_mm > self.floor_depth_mm)
         self.out_of_workspace |= facts.out_of_workspace
-        if self.collision:
+        if self.collision and self.contact_ends:
             self.failure_reason = "collision"
-        elif self.floor_contact:
+        elif self.floor_contact and self.contact_ends:
             self.failure_reason = "floor_contact"
         elif self.out_of_workspace:
             self.failure_reason = "out_of_workspace"
@@ -149,6 +153,11 @@ class PickPlaceJudge:
     @property
     def max_hold_steps(self) -> int:
         return self.max_hold_substeps // FRAME_SKIP
+
+    @property
+    def clean(self) -> bool:
+        """No collision and no floor contact beyond the tolerance so far (pbt1's success needs it)."""
+        return not self.collision and not self.floor_contact
 
     @property
     def terminated(self) -> bool:

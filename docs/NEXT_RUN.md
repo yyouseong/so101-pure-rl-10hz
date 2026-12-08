@@ -2,9 +2,73 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`로 씁니다. 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 pbt2 — pbt1 + 참고 구현의 나머지 설계(4D 행동, 항상 준비 자세에서 시작, [256, 256]) (`reward-hs11-post-lift-potential`, 다른 PC)
+
+보상·종료·γ 0.998·gSDE는 pbt1과 같습니다(`pure_rl/reward_pbt2.py`는 pbt1 보상을 그대로 씁니다). 바뀌는 것은 사용자 결정(2026-12-08, "다른 것들도 적용")에 따른 세 가지입니다.
+
+### 변경
+4. **4D 행동 (`task.action_mode: xyz_grip4`, `pure_rl/action.py`):** `[dx, dy, dz, g]`.
+   - xyz: 지금과 같음(gripperframe 상대 이동 8/8/5 mm, 작업공간 clip, 재시도 배율, 드라이버 경로 충돌 검사).
+   - 그리퍼: 절대 목표 각도. −1 = MJCF 닫힘 한계(−0.175), +1 = 열림 한계(1.745). 스텝당 0.22 rad 제한은 그대로.
+   - wrist_flex: 손가락 기울기 규칙. 이 모델은 세 피치 관절 축이 평행해서 손가락 축이 연직에서 π/2 − (lift + elbow + wrist_flex)만큼 기웁니다(측정, 오차 0.05 안). IK가 wrist_flex = π/2 − tilt(x) − lift − elbow로 묶어 한 번에 풉니다.
+   - tilt(x): x 0.300까지 0°, 0.325 20°, 0.35 40°, 0.375 50°, 0.40 55°(선형 보간). z 8–100 mm, |y| ≤ 120 mm에서 1 mm 안에 닿는 최소 기울기(0.325 15–25°, 0.35 30–35°, 0.375 40–45°, 0.40 45–50°)보다 약 5° 큽니다. 높이 올리면(x 0.30 근처, z ≥ 60 mm) wrist_flex가 한계(1.658)에 걸려 최대 15° 더 기웁니다. 잡는 높이(z ≤ 30 mm)에서는 규칙대로입니다.
+   - wrist_roll: 0 고정(참고 구현과 같음). 큐브 yaw는 정책이 밀어 돌리거나 그대로 쥐어야 합니다.
+   - 관측의 행동 슬롯 6개는 유지하고 `[dx, dy, dz, 0, 0, g]`로 채웁니다.
+5. **항상 준비 자세에서 시작 (`visited_state_resets: false`).** archive 재시작이 없습니다.
+6. **[256, 256]** (SB3 SAC 기본값, 참고 구현과 같음).
+
+### 확인
+- `tests/test_pbt2_action.py` 4개: x 0.175–0.40, y ±0.12, z 8–100 mm 격자에서 IK 오차 < 1 mm, 기울기 규칙(한계가 아니면 정확히), 손가락 축 = 피치 합, 그리퍼 절대 매핑, env에서 roll 0·기울기·그리퍼 열림/닫힘, archive 없음. 전체 208개 통과.
+- 손으로 짠 진단 제어(학습에 쓰지 않음, 집게 중점을 큐브로, 반쯤 연 뒤 닫고 들기)로 DEV 10개 중 2개를 들었습니다. 이 인터페이스로 잡아 들 수 있다는 확인입니다.
+- 6k 스텝 smoke: 행동 4D, gSDE, γ 0.998, [256, 256]으로 저장됨.
+
+### 볼 것
+- 처음부터만 시작하므로 들기까지 걸리는 스텝(이 PC의 pbt1은 archive를 씁니다).
+- 큐브 yaw가 45° 가까울 때 잡는지(roll 고정의 영향), `max_floor_run`, `out_of_workspace`.
+- DAgger 학생(`distill.py`)은 6D 행동 기준이라 pbt2 교사를 쓰려면 고쳐야 합니다.
+
+### 다른 PC 실행
+```bash
+git fetch && git checkout reward-hs11-post-lift-potential && git pull
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt2.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt2_s20060 --val-offset 50000 --eval-workers 2
+# 두 번째 seed를 함께 돌리면:
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt2.yaml --obs-mode privileged --seed 20096 --run-name teacher_pbt2_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
+```
+
+## 실험 pbt1 — 정석 PBRS + 단계별 시간 비용, 로봇 접촉은 종료 조건에서 제외 (`reward-hs11-post-lift-potential`)
+
+버전 이름은 여기서 새로 시작합니다(pbt = potential-based shaping + time cost).
+
+### 왜 (hs13 1.16M 상태, 참고 구현과 비교)
+- hs13 s20060의 학습 에피소드 99.9%가 바닥 접촉으로 끝났고, 연속 접촉 길이가 모두 6 스텝(허용 5 + 1)이었습니다. 3단계 진척을 받은 뒤 바닥을 눌러 끝내는 것입니다.
+- v10–hs14의 세 국소 최적(받고 끝내기, 얼어붙기, 눌러앉기)은 모두 정책이 고를 수 있는 종료(로봇 바닥 접촉, 충돌) 또는 머무는 동안의 양수 보상에서 나옵니다.
+- 같은 과제를 시뮬 88/100으로 푼 참고 구현(SAC)은 큐브 이탈만 실패로 끝내고, 종료 시 Φ' = 0인 PBRS와 단계가 높을수록 작은 시간 비용을 씁니다. pbt1은 이 설계 원리만 우리 코드로 옮깁니다(행동 6D는 그대로).
+
+### 변경 (사용자 결정 2026-12-08: 1~3만)
+1. **종료:** `task.robot_contact_ends: false`. 로봇 바닥 접촉·충돌은 기록만 하고 에피소드를 끝내지 않습니다. 실패 종료는 큐브의 작업공간 이탈뿐입니다. 접촉 뒤의 성공(hs13 허용 범위를 넘은 바닥 접촉 또는 충돌)은 에피소드를 끝내지만 보너스가 없고, `is_success`에도 들어가지 않습니다(`task_done`에만 기록). 관측의 바닥 슬롯은 보너스를 잃으면 1입니다.
+2. **보상 (`pure_rl/reward_pbt1.py`):** `r = 100(γL' − L) − (100/600)(1 − L') + 100[깨끗한 성공] − 100[큐브 이탈]`. L은 hs14의 (단계 + 진척)/7 (현재 상태, Markov), 큐브 이탈 스텝은 L' = 0.
+   - shaping은 할인 합이 γ^T·100·L_T − 100·L_0으로 경로와 무관해서 진척을 챙겨 끝낼 수 없습니다. 이탈은 쌓은 100·L을 반납합니다.
+   - 시간 비용은 매 스텝 음수라 어디에 머물러도 손해이고, 같은 시작에서 한 단계 높이 머물수록 가치가 약 12.6 높습니다(테스트). v9의 PBRS 신호 소실(B5)을 이 항이 막습니다.
+3. **γ 0.998, gSDE (`use_sde: true`, `sde_sample_freq: 16`).** 300 스텝 뒤 성공의 현재 가치가 0.05 → 0.55배가 됩니다.
+
+### 확인
+- `tests/test_pbt1_reward.py` 4개: 항 값, shaping 소거(무작위 경로), 들고 이탈 < 들고 머물기, 단계별 머물기 가치 증가, judge가 접촉을 기록만 함, env에서 접촉 뒤에도 계속 진행·관측 슬롯·보관 상태 깨끗함. 전체 테스트 통과.
+- 8k 스텝 smoke(2 env): gSDE·γ 0.998로 저장되고, 바닥 접촉 에피소드가 600 스텝까지 이어집니다(무작위 정책 리턴 약 −97).
+
+### 위험
+- 엔트로피 비용(α·log π, hs11에서 스텝당 약 0.047)까지 더하면 0단계에 계속 머무는 가치(약 −107)가 큐브 이탈(−100)보다 낮습니다. 다만 큐브까지 가면 접근 진척(최대 1/7, 반납 14)이 생겨 이탈이 −114로 더 나빠집니다. `out_of_workspace` 비율을 봅니다.
+- 접촉이 끝나지 않으므로 바닥에 대고 미는 행동이 길어질 수 있습니다. `floor_touch_steps`, `max_floor_run`, VAL collision을 봅니다.
+
+### 실행 (이 PC, hs13을 1.38M에서 멈추고 2026-12-08 16:41 시작)
+```bash
+cd ~/so101-pure-rl-10hz-hs7
+PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_pbt1.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt1_s20060 --val-offset 50000 --eval-workers 2 > outputs/teacher_pbt1_s20060.log 2>&1 &
+PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_pbt1.yaml --obs-mode privileged --seed 20096 --run-name teacher_pbt1_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4 > outputs/teacher_pbt1_s20096.log 2>&1 &
+```
 
 ## 실험 hs14 — 현재 상태만으로 정하는 매 스텝 보상, 단계별로 가파르게 증가 (`reward-hs11-post-lift-potential`)
 
