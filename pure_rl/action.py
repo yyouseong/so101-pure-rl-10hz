@@ -51,7 +51,7 @@ DRIVER_MAX_VEL_RAD_S = np.array([1.0, 1.0, 1.0, 1.5, 2.0, 2.0], dtype=np.float64
 DRIVER_CONTROL_HZ = 100.0
 
 # ---- pbt2 action mode (user decision 2026-12-08): 4D = gripperframe xyz change + absolute gripper ----
-ACTION_MODES = ("joint6", "xyz_grip4")
+ACTION_MODES = ("joint6", "xyz_grip4", "side4")
 # Finger tilt from vertical (outward along the radial direction) by target x, degrees. Measured in this
 # MJCF (pitch joints share one axis, so the finger pitch is pi/2 - (lift + elbow + wrist_flex)): the
 # least tilt reaching z 8-100 mm at |y| <= 120 mm with < 1 mm error is 0 up to x 0.300, 15-25 at 0.325-0.35
@@ -62,6 +62,16 @@ TILT_DEG = (0.0, 20.0, 40.0, 50.0, 55.0)
 
 def tilt_rad(x: float) -> float:
     return float(np.radians(np.interp(float(x), TILT_X_M, TILT_DEG)))
+
+
+# ---- pbt3 side grasp (user decision 2026-12-08): fingers 75 degrees from vertical, wrist_roll +90 degrees ----
+# Measured in this MJCF (fixed joint targets, DEV seeds 101-112): jaw midpoint on the cube centre with the
+# gripperframe held at the 8 mm workspace floor, close, lift 50 mm: 11 / 12 lifted, any cube yaw. Tilt 90
+# puts the wrist on its limit and the jaws on the floor; tilt 60 touches the floor. The pose reaches x 0.25-0.41,
+# |y| <= 80 mm, 8-70 mm (171 / 180 exactly, the rest x <= 0.27 low with 68-73 degrees, wrist at its limit).
+SIDE_TILT_RAD = float(np.radians(75.0))
+SIDE_ROLL_RAD = float(np.pi / 2)
+SIDE_GRIP_OPEN_RAD = 1.0  # jaw gap 94 mm (25 mm cube: closed on it at 0.11 rad, 28 mm); the MJCF limit 1.745 gives 136 mm
 
 
 @dataclass
@@ -144,13 +154,14 @@ class ActionInterface:
             d.qpos[ik_adr] = joint_target
         return joint_target.copy(), err_norm
 
-    def _solve_ik_tilt(self, qpos: np.ndarray, target_base: np.ndarray, tilt: float) -> tuple[np.ndarray, float]:
+    def _solve_ik_tilt(self, qpos: np.ndarray, target_base: np.ndarray, tilt: float,
+                       roll: float = 0.0) -> tuple[np.ndarray, float]:
         """pbt2: position IK over pan, lift and elbow with wrist_flex = pi/2 - tilt - lift - elbow (finger
         tilt from vertical fixed by the rule), so the wrist column enters the lift and elbow columns."""
         d = self._ik_data
         d.qpos[:] = qpos
         d.qvel[:] = 0.0
-        d.qpos[self.qadr[4]] = 0.0
+        d.qpos[self.qadr[4]] = float(roll)
         pitch = 0.5 * np.pi - float(tilt)
         q = d.qpos[self.qadr[:4]].copy()
         wr = self.ranges[3]
@@ -231,7 +242,7 @@ class ActionInterface:
         to the current EEF, never to an accumulated command). The collision query replays the
         rate-limited driver ticks of the coming control step from ``q_meas``, which the simulator
         and the real controller share."""
-        if self.mode == "xyz_grip4":
+        if self.mode != "joint6":
             return self._compute_target_4d(qpos, action, q_meas, eef_meas_base, q_prev_target)
         a = np.clip(np.asarray(action, dtype=np.float64).reshape(ACTION_DIM), -1.0, 1.0)
         q_meas = np.asarray(q_meas, dtype=np.float64).reshape(6)
@@ -282,6 +293,8 @@ class ActionInterface:
     def gripper_target(self, a_grip: float) -> float:
         """pbt2: absolute gripper target, -1 = MJCF closed limit, +1 = open limit."""
         lo, hi = self.ranges[5]
+        if self.mode == "side4":
+            hi = SIDE_GRIP_OPEN_RAD
         return float(lo + 0.5 * (float(a_grip) + 1.0) * (hi - lo))
 
     def _compute_target_4d(self, qpos, action, q_meas, eef_meas_base, q_prev_target) -> ActionResult:
@@ -296,14 +309,23 @@ class ActionInterface:
         requested = target - eef
         g_move = np.clip(self.gripper_target(a[3]) - q_meas[5], -MAX_JOINT_DELTA_RAD, MAX_JOINT_DELTA_RAD)
         lim = lambda q, k: np.clip(q, q_meas[k] - MAX_JOINT_DELTA_RAD, q_meas[k] + MAX_JOINT_DELTA_RAD)
-        roll = float(lim(0.0, 4))
+        side = self.mode == "side4"
+        roll = float(lim(SIDE_ROLL_RAD if side else 0.0, 4))  # commanded this step (the joint limit per step)
         ik_q = np.array(qpos, dtype=np.float64)
         best_err = float("inf")
         ik_rejected = True
+        # side4: the finger tilt moves toward 75 degrees by at most one joint step per control step (from the
+        # ready pose, 33 degrees, the side pose is out of reach); where 75 is unreachable the current tilt is kept.
+        # The commanded tilt (previous target), not the measured one: the joints lag the driver by a few degrees.
+        tilt_now = 0.5 * np.pi - float(q_prev[1] + q_prev[2] + q_prev[3])
+        side_tilts = (float(np.clip(SIDE_TILT_RAD, tilt_now - MAX_JOINT_DELTA_RAD, tilt_now + MAX_JOINT_DELTA_RAD)), tilt_now)
         for scale in IK_RETRY_SCALES:
             goal = eef + scale * requested
-            ik_q[self.qadr] = q_meas
-            q4, err = self._solve_ik_tilt(ik_q, goal, tilt_rad(goal[0]))
+            for tilt in (side_tilts if side else (tilt_rad(goal[0]),)):
+                ik_q[self.qadr] = q_meas
+                q4, err = self._solve_ik_tilt(ik_q, goal, tilt, roll)
+                if err <= IK_MAX_ACCEPTED_ERROR_M:
+                    break
             best_err = min(best_err, err)
             if err > IK_MAX_ACCEPTED_ERROR_M:
                 continue

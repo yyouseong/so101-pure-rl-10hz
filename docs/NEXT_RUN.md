@@ -2,9 +2,49 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 pbt3 — 옆 잡기 4D 행동 + 이어지는 5단계 potential (`reward-hs11-post-lift-potential`)
+
+pbt2(γ 0.998, gSDE, 접촉 비종료, 항상 준비 자세에서 시작, [256, 256])에 아래를 바꿉니다(사용자 결정 2026-12-08).
+
+### 왜 (pbt1 60만 진단, real_truth 비교)
+- pbt1 정책은 큐브에서 11~16 cm 떨어진 곳에서 손목을 −2.7 rad 돌려 움직이는 집게를 바닥에 대고 600 스텝을 보냈습니다. 바닥에 닿은 자세에서는 행동 필터가 무작위 행동의 85%를 거부해 팔이 굳고, critic은 그 상태(−103)를 준비 자세 근처(−125~−137)보다 높게 봤습니다.
+- hs7/hs14 level의 0단계는 reach·centre·tilt·yaw·gap 다섯 항의 평균이라 15 cm 다가가도 1.5/100점이고, tilt·yaw는 손목만 돌려도 올라갑니다. 집게가 큐브를 감싸는 순간 +24점이 한 번에 뜁니다.
+- real_truth의 Φ는 거리 하나로 접근을 끌고(15 cm에 약 6점), 단계 경계가 이어지며, 손목은 규칙으로 고정입니다.
+
+### 변경
+1. **옆 잡기 4D 행동 (`task.action_mode: side4`, `pure_rl/action.py` SIDE_*):** `[dx, dy, dz, g]`.
+   - 손가락 기울기 75° 고정, wrist_roll +90° 고정(집게가 좌우로 닫혀 큐브 옆면을 잡음). 기울기는 이전 지령 기울기에서 스텝당 0.22 rad씩 75°로 옮깁니다(준비 자세 x 0.22, z 0.11에서는 75°가 닿지 않음). 75°가 안 닿는 곳에서는 지금 기울기를 유지합니다.
+   - 그리퍼 절대값: −1 = 닫힘 한계(−0.175), +1 = 1.0 rad(집게 간격 94 mm). 큐브를 쥐면 0.11 rad, 28 mm.
+   - 측정(관절 목표 직접, DEV 101–112): 집게 중점을 큐브 위에, gripperframe을 작업공간 하한 8 mm에 두고 닫아 들기 12개 중 11개 성공(큐브 yaw 무관). 90°는 손목 한계·바닥 접촉, 60°는 바닥 접촉. x 0.25–0.41, |y| ≤ 80 mm, 8–70 mm 180곳 중 171곳에서 정확히 75°(나머지 x ≤ 0.27 낮은 곳 68–73°).
+   - 실제 행동 인터페이스로 손으로 짠 순서(진단 전용)를 돌리면 DEV 10개 중 4개 성공, Φ가 0 → 1 → 2 → 4 → 5로 오르고 리턴은 +148(실패 −46).
+2. **potential (`pure_rl/reward_pbt3.py`), Φ ∈ [0, 5], L = Φ/5:**
+   - 0 접근: ½·0.09/(0.09 + d) + ½·[집게 사이]·χ. d = 집게 중점–큐브 중심, χ = 집게 간격 94 → 28 mm 닫힘 정도.
+   - 1 쥠: 1 + min(1, u/12.5 mm). 쥠 = 두 집게 접촉 ∧ (집게 사이 ∨ 들림).
+   - 2 운반(쥔 채 12.5 mm 이상 든 적 있음, 래치): 2 + ½·far + ½·near. e = 큐브–목표 중심 xy, dz = max(0, u − e), far = max(0, 1 − (e + dz)/0.15), near = 0.025/(0.025 + hypot(e, u)).
+   - 3 놓음(목표 안에 놓임, 로봇 접촉 없음): 3 + min(1, (간격 − 28 mm)/10.4 mm).
+   - 4 유지: 4 + 유지 비율(2 s).
+   - 0→1(d = 0, 다 닫힘), 2→3(목표 위, u = 0)은 이어지고, 1→2만 목표에 가까울수록 최대 +1. 손목 항은 없습니다.
+3. **보상:** pbt1과 같은 `100(γL' − L) − (100/600)(1 − L') + 100[깨끗한 성공] − 100[큐브 이탈]`에 **로봇이 바닥에 5 스텝 넘게 연속으로 닿아 있는 동안 −0.1/스텝**(종료 아님, 들기 전 짧은 접촉엔 0).
+4. **관측(Markov):** 바닥 슬롯 = 연속 접촉 길이/6(최대 1), 참조 슬롯 = [운반 래치, 들어 올린 최고 높이, 보너스 잃음 ±1, 0].
+
+### 확인
+- `tests/test_pbt3_side.py` 4개: Φ 단계 연속성(0→1, 2→3), 접근·운반·내리기에서 Φ 증가, 놓친 뒤 Φ 반납, floor_stuck 항, side4가 준비 자세에서 75°·roll +90°로 가고 IK 거부 없음, 관측 슬롯. 전체 212개 통과.
+- 6k smoke: 저장·로그 정상.
+
+### 볼 것
+- 처음부터 시작한 에피소드의 0단계 L(0.05 → 0.2)과 1단계 도달, 바닥 연속 접촉, 큐브 이탈.
+- DAgger 학생(`distill.py`)은 6D 기준이라 pbt3 교사에 맞게 고쳐야 합니다.
+
+### 실행
+```bash
+git fetch && git checkout reward-hs11-post-lift-potential && git pull
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt3.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt3_s20060 --val-offset 50000 --eval-workers 2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt3.yaml --obs-mode privileged --seed 20096 --run-name teacher_pbt3_s20096 --val-offset 50000 --eval-workers 2 --core-offset 4
+```
 
 ## 실험 pbt2 — pbt1 + 참고 구현의 나머지 설계(4D 행동, 항상 준비 자세에서 시작, [256, 256]) (`reward-hs11-post-lift-potential`, 다른 PC)
 
