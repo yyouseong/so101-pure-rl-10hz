@@ -45,6 +45,12 @@ EEF_HIGH = np.array([0.40, 0.14, np.inf], dtype=np.float64)
 # roll 0) with the week11 initial gripper 0.2 rad. The gripper starts 106 mm above the board with
 # the fingers pointing down; the week11 initial_qpos (push task) starts the TCP at cube height.
 READY_QPOS = np.array([0.0, -0.80, 0.60, 1.20, 0.0, 0.2], dtype=np.float64)
+# Ready pose A (user decision 2026-12-09, config task.ready_qpos): the SO-101 folded rest pose (upper arm back,
+# forearm folded over it, fingers down) with wrist_roll +90 deg. The photo pose (lift -1.74, elbow 1.69) puts the
+# jaws 13-25 mm into the board, so the elbow opens to 1.40 and the fingers tilt 30 deg forward (wrist_flex =
+# pi/2 - 30 deg - lift - elbow); lift -1.70 keeps 2.5 deg from the joint limit. The lowest arm geom is 33 mm above
+# the board, the gripperframe at x 0.161 m, 42 mm high. The PDF only asks for an empty gripper clear of objects.
+READY_QPOS_A = np.array([0.0, -1.70, 1.40, 1.35, 0.5 * np.pi, 0.2], dtype=np.float64)
 # week6 arm_driver (lecture.md 1.2 / real_deploy.yaml driver.profiles.arm_driver.max_vel_rad_s):
 # joint speed limit and 100 Hz control loop. The simulator applies the same rate limit.
 DRIVER_MAX_VEL_RAD_S = np.array([1.0, 1.0, 1.0, 1.5, 2.0, 2.0], dtype=np.float64)

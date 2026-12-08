@@ -11,6 +11,7 @@ import argparse
 import math
 import signal
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -444,6 +445,21 @@ class PureRLRealController:
                 return
         raise SafetyViolationError("Ready pose was not reached")
 
+    def move_to_ready(self, backend: Any) -> None:
+        """Real robot, torque on: drive to the ready pose (config task.ready_qpos, e.g. ready pose A) unless the
+        encoders are already there."""
+        q = np.asarray(backend.get_joint_positions(), dtype=np.float64).reshape(6)
+        if np.any(np.abs(q - self.q_ready) > ENCODER_STEP_RAD):
+            self._move_to_ready(backend, q)
+
+    def hold_ready(self, backend: Any, stop: threading.Event) -> None:
+        """Keep publishing the ready setpoint until ``stop`` is set (arm_driver drops a target older than
+        300 ms, so the pose is held by a steady command stream while the operator places the cube)."""
+        self._check_target(self.q_ready)
+        while not stop.is_set():
+            backend.check_watchdog()
+            self._publish(backend, self.q_ready, deadline=time.monotonic() + self.config.tick_dt_s, is_dry=False)
+
     def _detect(self, backend: Any, frame: Optional[np.ndarray]) -> VisionDetection:
         if frame is None:
             return VisionDetection(detected=False, mode_used="no_frame")
@@ -649,6 +665,7 @@ def run_sim_loopback(args: argparse.Namespace) -> int:
         override_max_vel_rad_s=tuple(args.max_vel) if args.max_vel else None,
     )
     backend = PureRLLoopbackBackend(
+        config_path=args.env_config,
         dr_config=DRConfig.clean() if args.clean_sensors else DRConfig.latency(),
         color=args.color or "green",
     )
@@ -657,6 +674,7 @@ def run_sim_loopback(args: argparse.Namespace) -> int:
         vision=backend.vision,
         policy_path=policy_path,
         config=cfg,
+        config_path=args.env_config,
         logger=lambda m: print(m, flush=True),
     )
     n_ok = 0
@@ -675,6 +693,16 @@ def run_sim_loopback(args: argparse.Namespace) -> int:
         backend.close()
     print(f"[SimLoopback] {n_ok}/{len(seeds)} success", flush=True)
     return 0 if n_ok == len(seeds) else 1
+
+
+def _print_real_result(res: PureRLEpisodeResult, trial: Optional[int] = None) -> None:
+    tag = "[Real]" if trial is None else f"[Real trial {trial}]"
+    print(
+        f"{tag} success={res.success} reason={res.reason} elapsed={res.elapsed_time_s:.2f}s "
+        f"collision_rejected={res.collision_rejected_steps} ik_rejected={res.ik_rejected_steps} "
+        f"overruns={res.deadline_overruns} margin={res.vision_margin_mm:+.1f}mm rms_da={res.rms_da:.3f}",
+        flush=True,
+    )
 
 
 def run_real(args: argparse.Namespace) -> int:
@@ -734,6 +762,7 @@ def run_real(args: argparse.Namespace) -> int:
         vision=vision,
         policy_path=_resolve_policy(args),
         config=cfg,
+        config_path=args.env_config,
         logger=lambda m: print(m, flush=True),
     )
     backend = ROS2RobotBackend(
@@ -754,15 +783,37 @@ def run_real(args: argparse.Namespace) -> int:
         backend.wait_for_ready(timeout_s=8.0, require_camera=True)
         if not cfg.dry_run:
             backend.enable_torque()
-        backend.reset_clock()
-        res = ctrl.run_episode(backend, dry_run=cfg.dry_run)
-        print(
-            f"[Real] success={res.success} reason={res.reason} elapsed={res.elapsed_time_s:.2f}s "
-            f"collision_rejected={res.collision_rejected_steps} ik_rejected={res.ik_rejected_steps} "
-            f"overruns={res.deadline_overruns} margin={res.vision_margin_mm:+.1f}mm rms_da={res.rms_da:.3f}",
-            flush=True,
-        )
-        return 0 if res.success else 1
+        if cfg.dry_run or args.no_wait:
+            backend.reset_clock()
+            res = ctrl.run_episode(backend, dry_run=cfg.dry_run)
+            _print_real_result(res)
+            return 0 if res.success else 1
+        # Trials: drive to the ready pose, hold it until Enter, then run the policy at once (episode clock
+        # starts at Enter). After each trial the arm returns to the ready pose for the next one.
+        n_ok = trial = 0
+        while args.trials <= 0 or trial < args.trials:
+            ctrl.move_to_ready(backend)
+            stop = threading.Event()
+            holder = threading.Thread(target=ctrl.hold_ready, args=(backend, stop), daemon=True)
+            holder.start()
+            try:
+                answer = input(f"[Ready] Ready pose reached. Place the cube, then Enter = trial {trial + 1}, q = quit: ")
+            except EOFError:
+                answer = "q"
+            finally:
+                stop.set()
+                holder.join()
+            if answer.strip().lower() in ("q", "quit", "exit"):
+                break
+            trial += 1
+            backend.reset_clock()
+            res = ctrl.run_episode(backend, dry_run=False)
+            n_ok += int(res.success)
+            _print_real_result(res, trial)
+            if res.reason.startswith("aborted:"):
+                break  # torque was disabled by the abort
+        print(f"[Real] {n_ok}/{trial} success", flush=True)
+        return 0 if trial and n_ok == trial else 1
     except KeyboardInterrupt:
         return 130
     finally:
@@ -788,6 +839,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_YAML))
     p.add_argument("--homography", type=Path, default=None, help="Override the configured camera homography")
     p.add_argument("--vision-mode", choices=("", "hybrid", "hsv_only"), default="")
+    p.add_argument("--env-config", type=str, default=None,
+                   help="training config of the policy (ready pose task.ready_qpos, action mode); default pure_rl/config.yaml")
+    p.add_argument("--trials", type=int, default=0, help="--real: number of Enter-started trials (0 = until q)")
+    p.add_argument("--no-wait", action="store_true", help="--real: start one episode at once, without the Enter prompt")
     return p
 
 

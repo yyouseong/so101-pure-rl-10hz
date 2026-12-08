@@ -126,6 +126,14 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self._jaw_faces = JawFaceDistances(self.model, self.mon)
         self.act_ids = np.array([self.model.actuator(name).id for name in JOINT_NAMES])
         self.q_ready = READY_QPOS.copy()
+        # Optional ready pose (task.ready_qpos, 6 joint angles in rad; ready pose A 2026-12-09, action.READY_QPOS_A).
+        ready = self.full_config["task"].get("ready_qpos")
+        if ready is not None:
+            q = np.asarray(ready, dtype=np.float64)
+            lo, hi = self.action_interface.ranges[:, 0], self.action_interface.ranges[:, 1]
+            if q.shape != (6,) or not np.all(np.isfinite(q)) or np.any(q < lo) or np.any(q > hi):
+                raise ValueError(f"task.ready_qpos must be 6 finite joint angles inside the joint ranges, got {ready}")
+            self.q_ready = q
         self._timestep = float(self.model.opt.timestep)
         self._driver_dt = 1.0 / DRIVER_CONTROL_HZ
         self._driver_substeps = round(self._driver_dt / self._timestep)
