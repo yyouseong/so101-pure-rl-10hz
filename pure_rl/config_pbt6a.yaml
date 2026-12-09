@@ -8,7 +8,7 @@ task:
   collision_rejection: false  # pbt5 (user decision 2026-12-09): no environment collision query, as ~/real_degraded; only the EEF_LOW/EEF_HIGH workspace box limits the target
   robot_contact_ends: false  # pbt1 (user decision 2026-12-08): robot floor contact and collisions no longer end an episode; a success after them gets no bonus. Only the cube leaving the workspace fails
 
-reward_version: pbt6a  # pbt5 with the floor term -1.0 x (robot floor drag of the step, mm) from stage 1 on (pure_rl/reward_pbt6.py; user decision 2026-12-09: pbt6a 1.0, pbt6b 3.0 per mm). Train with --config pure_rl/config_pbt6a.yaml
+reward_version: pbt6a  # pbt5 with the floor term -1.0 x (robot floor drag of the step, mm) from stage 1 on, and in stage 0 after the environment's first successful episode (pure_rl/reward_pbt6.py; user decision 2026-12-09: pbt6a 1.0, pbt6b 3.0 per mm). Train with --config pure_rl/config_pbt6a.yaml
 
 training:
   total_timesteps: 4000000  # pbt5 (user decision 2026-12-09): 4M

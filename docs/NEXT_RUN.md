@@ -10,7 +10,7 @@
 
 사용자 결정(2026-12-09): 끌린 거리를 거의 0으로. 비용 값을 측정으로 정하고 처음부터 4M, 다른 PC에서 두 값을 돌린다. pbt5에서 바닥 항만 바꿨다(`pure_rl/reward_pbt6.py`, `pure_rl/config_pbt6a.yaml`, `pure_rl/config_pbt6b.yaml`).
 
-- 바닥 항: 단계 1 이상에서 step마다 -c × (그 step에 로봇이 바닥 위를 미끄러진 거리, mm). 물리 표본마다 바닥에 닿은 로봇 geom 중 가장 빠른 수평 속도 × dt를 더한다(`SceneMonitor.robot_floor_drag_mm`). 허용 오차 없음. 단계 0은 pbt5처럼 무료.
+- 바닥 항: 단계 1 이상에서 step마다 -c × (그 step에 로봇이 바닥 위를 미끄러진 거리, mm). 물리 표본마다 바닥에 닿은 로봇 geom 중 가장 빠른 수평 속도 × dt를 더한다(`SceneMonitor.robot_floor_drag_mm`). 허용 오차 없음. 단계 0은 그 환경에서 첫 성공 에피소드가 나오기 전까지 무료이고, 그 뒤로는 단계 0에도 같은 비용을 매긴다(사용자 결정 2026-12-09; 환경별 표시, reset해도 유지). 근거: pbt5 2.7M에서 잡기 전 접촉이 접촉 표본 203개 중 81개, 한 에피소드는 단계 0에서 114 ms·15.6 mm 끌림.
 - pbt6a c = 1.0 /mm, pbt6b c = 3.0 /mm.
 - 근거(pbt5 s20060 체크포인트, 학습 때처럼 확률적 행동, 40회씩): 잡은 뒤 끌린 거리는 1.4M에서 가장 컸다(평균 3.5, p90 6.4, 최대 7.9 mm). 단계 1 진입 +20 ÷ 6.4 = 상한 3.1 /mm. 끌림을 피하는 2–3 step 시간 비용 ≈ 0.5 ÷ 중앙값 1.3 mm = 하한 약 0.4 /mm(추정). pbt6a는 가운데, pbt6b는 상한 근처.
 - pbt5 2.1M(결정적, 60회): 바닥 닿은 에피소드 60 %, 끌린 거리 중앙값 1.3 / 최대 5.6 mm, 이때 pbt5 바닥 항은 에피소드당 약 0.3.
@@ -24,7 +24,7 @@ PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_pbt6a.yaml --
 PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_pbt6b.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt6b_s20060 --val-offset 50000 --eval-workers 2 > outputs/teacher_pbt6b_s20060.log 2>&1 &
 ```
 
-볼 것: pbt6b가 1–1.5M에서 잡기를 꺼리는지(lift 비율, 단계 1 진입), 끌린 거리, 단계 0 접촉(무료).
+볼 것: pbt6b가 1–1.5M에서 잡기를 꺼리는지(lift 비율, 단계 1 진입), 첫 성공 뒤 단계 0 비용 때문에 큐브에 다가가기를 꺼리는지(pbt5 1.2M 확률적 정책의 단계 0 끌림은 에피소드당 평균 5.5 mm, 최대 38 mm → pbt6b 평균 약 -16), 끌린 거리.
 
 ## 실험 pbt5 — 접힌 준비자세 + 충돌 거부 끔 + 잡은 뒤 바닥 접촉 비용 + 조기 종료 없음 (`reward-hs11-post-lift-potential`, 이 PC)
 

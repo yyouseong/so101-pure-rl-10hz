@@ -99,6 +99,9 @@ class PureRLPickPlace20HzEnv(gym.Env):
         self.model_xml_path = Path(model_xml_path or PROJECT_ROOT / xml).resolve()
 
         self.eval_mode = bool(eval_mode)
+        # pbt6 (user decision 2026-12-09): latched by this environment's first successful episode, never reset;
+        # from then on the floor drag cost applies in stage 0 too (reward_pbt6.py).
+        self._succeeded_once = False
         self.dr_config = dr_config if dr_config is not None else (
             DRConfig.clean() if self.eval_mode else DRConfig.latency()
         )
@@ -572,7 +575,9 @@ class PureRLPickPlace20HzEnv(gym.Env):
             reward, terms = pbt6_reward(self.reward_version, prev_phi, self._phi, self.gamma, success=j.success,
                                         clean=j.clean, failed=bool(j.failure_reason),
                                         floor_stuck=self._floor_run_limit is not None and j.floor_run > self._floor_run_limit,
-                                        drag_mm=facts.robot_floor_drag_mm, stage=potential.stage)
+                                        drag_mm=facts.robot_floor_drag_mm, stage=potential.stage,
+                                        succeeded_before=self._succeeded_once)
+            self._succeeded_once |= bool(j.success)
         elif self.reward_version == PBT5_VERSION:
             # pbt5: pbt3 plus a cost for robot floor contact from stage 1 on (reward_pbt5.py).
             reward, terms = pbt5_reward(prev_phi, self._phi, self.gamma, success=j.success, clean=j.clean,

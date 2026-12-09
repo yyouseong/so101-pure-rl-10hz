@@ -24,10 +24,12 @@ def test_drag_cost_per_mm_from_stage_1() -> None:
     assert P6.DRAG_COST_PER_MM == {"pbt6a": 1.0, "pbt6b": 3.0}
     kw = dict(success=False, clean=True, failed=False, floor_stuck=False)
     for version, c in P6.DRAG_COST_PER_MM.items():
-        _, t0 = P6.pbt6_reward(version, 0.1, 0.1, 0.998, drag_mm=5.0, stage=0, **kw)
-        assert t0["floor"] == 0.0  # no cost before the grasp (hs8 / hs12 froze in stage 0)
-        for stage in (1, 2, 3, 4):
-            r, t = P6.pbt6_reward(version, 0.3, 0.32, 0.998, drag_mm=1.7, stage=stage, **kw)
+        _, t0 = P6.pbt6_reward(version, 0.1, 0.1, 0.998, drag_mm=5.0, stage=0, succeeded_before=False, **kw)
+        assert t0["floor"] == 0.0  # no cost before the grasp until the first success (hs8 / hs12 froze in stage 0)
+        _, t0 = P6.pbt6_reward(version, 0.1, 0.1, 0.998, drag_mm=5.0, stage=0, succeeded_before=True, **kw)
+        assert t0["floor"] == pytest.approx(-c * 5.0)  # after the first success stage 0 is charged too
+        for stage, before in ((1, False), (2, False), (3, True), (4, True)):
+            r, t = P6.pbt6_reward(version, 0.3, 0.32, 0.998, drag_mm=1.7, stage=stage, succeeded_before=before, **kw)
             assert t["floor"] == pytest.approx(-c * 1.7)
             base, _ = pbt3_reward(0.3, 0.32, 0.998, **kw)
             assert r == pytest.approx(base - c * 1.7)
@@ -87,3 +89,21 @@ def test_no_drag_without_floor_contact(env) -> None:
     _, r, *_, info = env.step(np.zeros(4))
     terms = info["reward_terms"]
     assert terms["floor"] == 0.0 and r == pytest.approx(sum(terms.values()))
+
+
+def test_first_success_latch_survives_resets(env, monkeypatch) -> None:
+    import pure_rl.env as E
+    seen = []
+    real = E.pbt6_reward
+    monkeypatch.setattr(E, "pbt6_reward", lambda *a, **k: (seen.append(k["succeeded_before"]), real(*a, **k))[1])
+    env._succeeded_once = False
+    env.reset(seed=100)
+    env.step(np.zeros(4))
+    assert seen[-1] is False
+    env._succeeded_once = True  # as after a successful episode
+    env.reset(seed=101)
+    assert env._succeeded_once is True  # reset keeps it
+    env.step(np.zeros(4))
+    assert seen[-1] is True
+    assert "_succeeded_once" not in E._EPISODE_ATTRS
+    env._succeeded_once = False
