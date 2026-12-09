@@ -65,6 +65,21 @@ def _worker_core(seed_offset: int) -> int | None:
     return cores[seed_offset % len(cores)]
 
 
+def _parse_cores(spec: str) -> set[int]:
+    """'40-47' / '12,13,20-23' -> core set."""
+    cores: set[int] = set()
+    for part in spec.split(","):
+        lo, _, hi = part.strip().partition("-")
+        cores.update(range(int(lo), int(hi or lo) + 1))
+    return cores
+
+
+def _pin_process(cores: set[int]) -> None:
+    """Pin every thread of this process; threads started later (the torch pool) inherit it from the main thread."""
+    for tid in os.listdir("/proc/self/task"):
+        os.sched_setaffinity(int(tid), cores)
+
+
 def _make_worker(
     config_path: str | None,
     seed_offset: int,
@@ -129,6 +144,10 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--core-offset", type=int, default=0,
                         help="Shift the pinned env-worker cores (seed + rank + offset); the seeds stay the same")
+    parser.add_argument("--learner-cores", default=None,
+                        help="Pin the learner (main process) to these cores after the env workers have picked theirs, "
+                             "e.g. 40-47 or 12,13,14,15. Use physical cores outside the workers' (EPYC server: 8 threads "
+                             "on 8 physical cores 5.7 ms/update vs 9.8 ms unpinned). Validation workers inherit them.")
     args = parser.parse_args()
 
     if args.steps is not None and args.steps <= 0:
@@ -268,6 +287,13 @@ def main() -> None:
         # (about 500 MB per worker with SB3's default forkserver). Nothing has touched CUDA or a
         # torch thread pool yet, and the main process holds no MuJoCo model at this point.
         vec_raw = SubprocVecEnv(fns, start_method="fork")
+        if args.learner_cores:
+            learner = _parse_cores(args.learner_cores)
+            workers = {c for c in (_worker_core(seed + rank + args.core_offset) for rank in range(n_envs)) if c is not None} if pin else set()
+            if learner & workers:
+                print(f"WARNING: learner cores {sorted(learner & workers)} are also env-worker cores", flush=True)
+            _pin_process(learner)
+            print(f"Learner pinned to cores {sorted(learner)} (env workers: {sorted(workers) or 'unpinned'})", flush=True)
         environment = VecMonitor(
             vec_raw,
             filename=str(run_directory / "training.monitor.csv"),
@@ -303,6 +329,18 @@ def main() -> None:
                     self.logger.record(f"stage/{name}_rate", float(np.mean([
                         info[key] for info in self.completed
                     ])))
+                # Episode diagnostics (env.py episode_*): peak cube height while grasped, robot floor drag, and the
+                # per-episode sum of each reward term, so a collapse like pbt7's shows in the log, not only in probes.
+                done_infos = [info for info in self.completed if "episode_terms" in info]
+                if done_infos:
+                    heights = [info["episode_h_peak_mm"] for info in done_infos]
+                    self.logger.record("episode/h_peak_mm_mean", float(np.mean(heights)))
+                    self.logger.record("episode/h_peak_ge40_rate", float(np.mean([h >= 40.0 for h in heights])))
+                    self.logger.record("episode/drag_mm_mean", float(np.mean([info["episode_drag_mm"] for info in done_infos])))
+                    for key in sorted({k for info in done_infos for k in info["episode_terms"]}):
+                        self.logger.record(f"episode/r_{key}", float(np.mean([
+                            info["episode_terms"].get(key, 0.0) for info in done_infos
+                        ])))
             return True
 
     class ProgressCallback(BaseCallback):

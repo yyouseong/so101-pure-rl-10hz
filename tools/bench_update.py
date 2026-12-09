@@ -6,7 +6,14 @@ config's network, batch size and gSDE setting; no checkpoint is needed.
 
   PYTHONPATH=. python tools/bench_update.py --config pure_rl/config_pbt8.yaml --threads 1 2 4 8
 
-Measured: i7-12700 / WSL2 1 -> 12.3, 2 -> 8.5, 4 -> 7.3 ms; 128-thread server 1 -> 5.8, 4 -> 7.1 ms.
+Measured with the pbt8 network ([256, 256], gSDE), ms/update by thread count:
+  i7-12700 / WSL2          1: 12.3  2: 8.5  4: 7.3
+  EPYC 9554 server          1: 12.2  2: 11.5  4: 11.8  8: 9.8 unpinned;
+                           pinned to physical cores  2: 8.3  4: 7.8  8: 5.7 (best)  12: 8.4  16: 9.1;
+                           8 threads on 4 cores + SMT siblings 7.5 -> train with --threads 8 --learner-cores <8 physical>
+  12-thread PC              1: 9.11  2: 6.21  4: 6.24  8: 6.49 -> --threads 2
+(The 5.8 / 7.1 ms server figures recorded earlier were the old [128, 128] network.)
+Pin with --cpus to test pinned learners; train.py --learner-cores does the same for a run.
 Each thread count runs in its own process (torch fixes the thread pool at first use).
 """
 

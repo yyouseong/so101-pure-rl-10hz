@@ -20,9 +20,10 @@ def within_time(elapsed_s: float) -> bool:
     return elapsed_s <= EPISODE_TIME_LIMIT_S + 1e-9  # Simulation clock roundoff
 
 
-def cube_xy_in_workspace(xy: np.ndarray) -> bool:
+def cube_xy_in_workspace(xy: np.ndarray, x_max: float | None = None) -> bool:
+    """Cube-out test. x_max overrides CUBE_X[1] (pbt9: task.cube_out_x_max, past the target's far edge)."""
     x, y = xy
-    return bool(CUBE_X[0] <= x <= CUBE_X[1] and CUBE_Y[0] <= y <= CUBE_Y[1])
+    return bool(CUBE_X[0] <= x <= (CUBE_X[1] if x_max is None else x_max) and CUBE_Y[0] <= y <= CUBE_Y[1])
 
 
 @dataclass
@@ -175,6 +176,7 @@ class SimStepContacts:
 
     def __init__(self, scene: SceneMonitor) -> None:
         self.scene = scene
+        self.cube_x_max: float | None = None    # cube-out x limit override (env sets it from task.cube_out_x_max)
         # Top of the MJCF floor box (the workspace board).
         self.board_top = scene.model.geom_pos[scene.floor_gid, 2] + scene.model.geom_size[scene.floor_gid, 2]
         self.clear()
@@ -190,7 +192,7 @@ class SimStepContacts:
 
     def _outside(self, data: mujoco.MjData) -> bool:
         cube = data.xpos[self.scene.cube_bid]
-        return not cube_xy_in_workspace(cube[:2]) or bool(cube[2] < self.board_top)
+        return not cube_xy_in_workspace(cube[:2], self.cube_x_max) or bool(cube[2] < self.board_top)
 
     def observe_substep(self, data: mujoco.MjData) -> None:
         c = self.scene.contacts(data)

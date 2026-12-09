@@ -2,9 +2,38 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(pbt8, pbt7, pbt6a/pbt6b, pbt5, pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`, pbt5는 `pure_rl/config_pbt5.yaml`, pbt6a/pbt6b는 `pure_rl/config_pbt6a.yaml`/`pure_rl/config_pbt6b.yaml`, pbt7은 `pure_rl/config_pbt7.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(pbt9, pbt8, pbt7, pbt6a/pbt6b, pbt5, pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`, pbt5는 `pure_rl/config_pbt5.yaml`, pbt6a/pbt6b는 `pure_rl/config_pbt6a.yaml`/`pure_rl/config_pbt6b.yaml`, pbt7은 `pure_rl/config_pbt7.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 pbt9 — pbt8 + 단계 0 끌림 0.3/mm + 큐브 이탈 부트스트랩 + 이탈 x 경계 0.44 (`reward-hs11-post-lift-potential`)
+
+사용자 결정(2026-12-10, pbt7/pbt8 외부 검토를 반영). `pure_rl/reward_pbt9.py`, `pure_rl/config_pbt9.yaml`(= pbt8 config + task 두 줄).
+- 단계 0 바닥 끌림: 첫 성공 이후 1.0 → 0.3 /mm. 첫 성공 latch는 관측에 없어 worker마다 보상이 바뀌고, pbt5 1.2M은 단계 0에서 평균 5.5 mm(최대 38 mm)를 끌었다. 단계 1 이상은 1.0 /mm 그대로.
+- `task.cube_out_bootstraps: true` (pbt4와 같음): 큐브 이탈 -100은 그대로, 학습에서는 truncation으로 다음 상태 가치를 이어 받는다. pbt5–pbt8 config에는 빠져 있었다.
+- `task.cube_out_x_max: 0.44`: 목표 뒤쪽 끝 0.415보다 안쪽이던 week11 경계 0.41을 넘긴다(바닥판은 x 0.57까지). 관측 정규화(`CUBE_X`)와 스폰 범위는 그대로.
+- potential은 pbt8과 같다(pbt3 + 40 mm까지 선형 높이 점수, Φ/6).
+
+pbt8 사전 점검(pbt5 체크포인트를 pbt5·pbt8 보상으로 같은 궤적 30/30 재채점, 확률 행동, seed 1000–1029):
+
+| 체크포인트 | 결과 | n | pbt5 return | pbt8 return | 차이의 주 원인 |
+|---|---|---|---|---|---|
+| 0.65M | 못 잡음 | 16 | -96.6 | -97.1 | |
+| 0.65M | 잡고 운반 전 | 7 | -94.0 | -95.0 | 끌림 -0.4 |
+| 0.65M | 운반 이상 (h_peak 중앙 19 mm) | 7 | -108.8 | -111.9 | 끌림 -2.7 (pbt5 -0.3) |
+| 1.1M | 운반 이상 (h_peak 중앙 22 mm, 성공 2) | 20 | -83.3 | -85.6 | 끌림 -1.0 |
+
+pbt5와 순서는 같다(1.1M에서 운반 > 잡기 > 못 잡음). 끌림 비용이 운반 에피소드를 2–3점 더 깎는다. 20 mm 높이 정도로는 높이 점수의 이득이 Φ/6로 줄어든 다른 단계 점수와 거의 상쇄된다. 40 mm에 일찍 닿아야 이득이 커진다.
+
+학습 로그에 `episode/` 지표를 더했다(`h_peak_mm_mean`, `h_peak_ge40_rate`, `drag_mm_mean`, `r_<항목>` 에피소드 합 평균). pbt7 같은 붕괴는 `stage/grasp_rate`와 `episode/r_*`로 바로 보인다.
+`--learner-cores 40-47`: env worker가 코어를 고른 뒤 학습기만 고정한다. `taskset -c ... python -m pure_rl.train`으로 띄우면 worker도 그 코어 안에서 고르므로 겹친다. 같은 기계에 같은 seed run이 둘이면 `--core-offset`으로 worker 코어를 나눈다.
+
+```bash
+# 12스레드 PC (bench: 2스레드 6.2 ms)
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt9.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt9_s20060 --val-offset 50000 --eval-workers 2 --threads 2
+# EPYC 서버 (bench: 물리 코어 8개 고정 8스레드 5.7 ms; pbt7b와 같은 seed면 --core-offset으로 worker 코어를 나눔)
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt9.yaml --obs-mode privileged --seed 20096 --run-name teacher_pbt9_s20096 --val-offset 50000 --eval-workers 2 --threads 8 --learner-cores 40-47
+```
 
 ## 실험 pbt8 — pbt3 점수 그대로 + 40 mm까지 선형 높이 점수 (`reward-hs11-post-lift-potential`)
 
