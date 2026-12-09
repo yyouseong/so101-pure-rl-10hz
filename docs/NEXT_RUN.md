@@ -28,11 +28,13 @@ pbt5와 순서는 같다(1.1M에서 운반 > 잡기 > 못 잡음). 끌림 비용
 학습 로그에 `episode/` 지표를 더했다(`h_peak_mm_mean`, `h_peak_ge40_rate`, `drag_mm_mean`, `r_<항목>` 에피소드 합 평균). pbt7 같은 붕괴는 `stage/grasp_rate`와 `episode/r_*`로 바로 보인다.
 `--learner-cores 40-47`: env worker가 코어를 고른 뒤 학습기만 고정한다. `taskset -c ... python -m pure_rl.train`으로 띄우면 worker도 그 코어 안에서 고르므로 겹친다. 같은 기계에 같은 seed run이 둘이면 `--core-offset`으로 worker 코어를 나눈다.
 
+검증 작업자 6개(사용자 결정 2026-12-10, 다음 run부터): 검증 동안 학습이 멈춰 코어가 비고, 병렬 검증은 순차와 결과가 같다. i7-12700에서 검증이 시간의 약 15%(50k마다 약 70초)였다. 작업자 하나에 약 650 MB가 들므로 메모리를 확인한다. 이 PC의 teacher_pbt9_s20060(2026-12-10 03:00 시작)은 `--eval-workers 2`로 돌고 있고 그대로 둔다. 다른 PC는 s20060과 겹치지 않는 seed를 쓴다.
+
 ```bash
 # 12스레드 PC (bench: 2스레드 6.2 ms)
-PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt9.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt9_s20060 --val-offset 50000 --eval-workers 2 --threads 2
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt9.yaml --obs-mode privileged --seed 20132 --run-name teacher_pbt9_s20132 --val-offset 50000 --eval-workers 6 --threads 2
 # EPYC 서버 (bench: 물리 코어 8개 고정 8스레드 5.7 ms; pbt7b와 같은 seed면 --core-offset으로 worker 코어를 나눔)
-PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt9.yaml --obs-mode privileged --seed 20096 --run-name teacher_pbt9_s20096 --val-offset 50000 --eval-workers 2 --threads 8 --learner-cores 40-47
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt9.yaml --obs-mode privileged --seed 20096 --run-name teacher_pbt9_s20096 --val-offset 50000 --eval-workers 6 --threads 8 --learner-cores 40-47
 ```
 
 ## 실험 pbt8 — pbt3 점수 그대로 + 40 mm까지 선형 높이 점수 (`reward-hs11-post-lift-potential`)
