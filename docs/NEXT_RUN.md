@@ -2,9 +2,30 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(pbt6a/pbt6b, pbt5, pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`, pbt5는 `pure_rl/config_pbt5.yaml`, pbt6a/pbt6b는 `pure_rl/config_pbt6a.yaml`/`pure_rl/config_pbt6b.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(pbt7, pbt6a/pbt6b, pbt5, pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`, pbt5는 `pure_rl/config_pbt5.yaml`, pbt6a/pbt6b는 `pure_rl/config_pbt6a.yaml`/`pure_rl/config_pbt6b.yaml`, pbt7은 `pure_rl/config_pbt7.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 pbt7 — pbt6a + 처음 자리에서 40 mm 들기 + 학습 스레드 4 (`reward-hs11-post-lift-potential`, 이 PC, pbt5와 동시)
+
+사용자 결정(2026-12-09). 원인: pbt5 2.90M(clean seed 1000–1039, 40/40 성공)은 큐브를 목표에서 95 mm(중앙값) 떨어진 곳에서 잡고, 바닥에 댄 채 70 mm를 끌고 간 뒤, 목표 8.7 mm 앞에서 한 step만 12.5–19 mm(중앙값 14.6) 들었다 내려놓았다. pbt3 potential의 단계 1은 높이만 보고(끌어도 손해 없음), 단계 2는 목표 가까이에서 시작할수록 높고, 12.5 mm만 넘으면 들기로 인정된다. 그 정책의 로봇-바닥 접촉도 대부분 이 끄는 구간에서 생겼다.
+
+pbt6a에서 바꾼 것(`pure_rl/reward_pbt7.py`, `pure_rl/config_pbt7.yaml`):
+
+1. 들기 인정(carried): 잡은 채로 큐브 바닥 40 mm 이상, 그때 큐브가 에피소드 첫 step의 자리(스폰)에서 10 mm 안. 단계 2–4는 이것이 필요하다.
+2. 단계 1: 1 + min(1, u / 40 mm) × 10 mm / (10 mm + 스폰에서 벗어난 거리).
+3. +100 성공 보상은 이 에피소드에서 제자리 들기가 인정됐을 때만. judge 성공(평가)은 그대로이고 info `lifted_in_place`로 따로 본다. potential만으로는 최적 행동이 거의 바뀌지 않아서(합이 상쇄됨) 실제 보상에 넣었다.
+4. 바닥 끌림 비용 1.0 /mm(pbt6a와 같음), 첫 성공 뒤에는 단계 0도.
+5. 관측: 스폰에서 벗어난 xy는 rel_at_lift 칸, 제자리 들기 표시는 grip_at_place 칸(pbt3에서 쓰지 않던 칸).
+6. `training.threads: 4`: 이 PC에서 update 1회 12.3 → 7.3 ms(1 → 4 스레드). 학습 프로세스만 코어에 고정하는 것은 효과가 없었다(12.2–12.3 ms).
+
+확인: pbt5 2.90M 정책을 pbt7 환경에서 돌리면 6/6 실패(관측이 달라짐, 제자리 들기 없음). 추가 학습 대신 처음부터 4M.
+
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt7.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt7_s20060 --val-offset 50000 --eval-workers 2 --core-offset 12
+```
+
+`--core-offset 12`: pbt5(seed 20060)의 env 작업자가 코어 0–11을 쓰므로 12부터 고정한다. 볼 것: 단계 1 진입 뒤 40 mm까지 드는지(lifted_in_place 비율), 첫 성공 시점, 바닥 끌림.
 
 ## 실험 pbt6a / pbt6b — pbt5 + 바닥 비용을 끌린 거리(mm)에 비례 (`reward-hs11-post-lift-potential`, 다른 PC에서 두 개 동시)
 
