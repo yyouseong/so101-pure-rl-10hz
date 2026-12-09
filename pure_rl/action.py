@@ -85,11 +85,14 @@ class ActionResult:
 class ActionInterface:
     """Maps a 6D policy action to joint targets with week11 IK and a simulator collision check."""
 
-    def __init__(self, model: mujoco.MjModel, mode: str = "joint6") -> None:
+    def __init__(self, model: mujoco.MjModel, mode: str = "joint6", collision_rejection: bool = True) -> None:
         if mode not in ACTION_MODES:
             raise ValueError(f"action mode must be one of {ACTION_MODES}, got {mode!r}")
         self.model = model
         self.mode = mode
+        # pbt5 (user decision 2026-12-09): off = the ~/real_degraded way, no environment collision query;
+        # only the workspace box (EEF_LOW / EEF_HIGH) limits the target.
+        self.collision_rejection = bool(collision_rejection)
         self.action_dim = ACTION_DIM if mode == "joint6" else 4
         self._ik_data = mujoco.MjData(model)
         self._col_data = mujoco.MjData(model)
@@ -218,6 +221,8 @@ class ActionInterface:
         The driver rate-limits each joint separately, so the commanded path leaves the straight
         IK path and can dip below a contact-free target.
         """
+        if not self.collision_rejection:
+            return False
         if self.touches_environment(qpos, q_target):
             return True
         command = np.asarray(q_command, dtype=np.float64)

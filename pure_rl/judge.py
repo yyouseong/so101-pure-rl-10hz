@@ -44,6 +44,7 @@ class StepFacts:
     robot_obstacle: bool | None = None
     robot_floor: bool = False
     robot_floor_depth_mm: float = 0.0  # deepest robot-floor penetration over the step (hs13)
+    robot_floor_substeps: int = 0  # physics samples of the step with robot-floor contact (pbt5)
     robot_monitor: bool = False
     other_obstacle: bool = False
     floor_outside: bool = False
@@ -209,6 +210,7 @@ class SimStepContacts:
         f.robot_cube |= c["robot_cube"]
         f.robot_obstacle |= c["robot_obstacle"]
         f.robot_floor |= c["robot_floor"]
+        f.robot_floor_substeps += int(c["robot_floor"])
         if c["robot_floor"]:
             f.robot_floor_depth_mm = max(f.robot_floor_depth_mm, self.scene.robot_floor_depth_mm(data))
         f.robot_monitor |= c["monitor_hit"]

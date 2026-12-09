@@ -159,6 +159,8 @@ def main() -> None:
     env_version = expected_version_for_obs_mode(obs_mode, reward_version)
 
     total_steps = int(args.steps or training["total_timesteps"])
+    # pbt5 (user decision 2026-12-09): training.early_stop false trains every step even after a 30/30 validation.
+    early_stop = bool(training.get("early_stop", True))
     seed = int(training["seed"] if args.seed is None else args.seed)
     if seed < TRAIN_SEED_MIN:
         parser.error(f"training seeds must be >= {TRAIN_SEED_MIN}")
@@ -456,7 +458,7 @@ def main() -> None:
                 self.csv_path.with_name("go_no_go.flag").write_text(flag + "\n", encoding="utf-8")
                 print(f"  {flag}", flush=True)
 
-            if all(result["successes"] == result["episodes"] == len(DEV_SEEDS) for result in results.values()):
+            if early_stop and all(result["successes"] == result["episodes"] == len(DEV_SEEDS) for result in results.values()):
                 self.stop_step = self.num_timesteps
                 self.model.save(str(run_directory / "policy_converged"))
                 print(f"  [EARLY STOP] Both conditions passed {len(DEV_SEEDS)}/{len(DEV_SEEDS)}.", flush=True)
