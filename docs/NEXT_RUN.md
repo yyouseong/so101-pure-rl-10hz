@@ -2,9 +2,27 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(pbt7, pbt6a/pbt6b, pbt5, pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`, pbt5는 `pure_rl/config_pbt5.yaml`, pbt6a/pbt6b는 `pure_rl/config_pbt6a.yaml`/`pure_rl/config_pbt6b.yaml`, pbt7은 `pure_rl/config_pbt7.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(pbt8, pbt7, pbt6a/pbt6b, pbt5, pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`, pbt5는 `pure_rl/config_pbt5.yaml`, pbt6a/pbt6b는 `pure_rl/config_pbt6a.yaml`/`pure_rl/config_pbt6b.yaml`, pbt7은 `pure_rl/config_pbt7.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 pbt8 — pbt3 점수 그대로 + 40 mm까지 선형 높이 점수 (`reward-hs11-post-lift-potential`)
+
+사용자 결정(2026-12-10). 원인: pbt7(이 PC, 4 스레드)은 0.66M에 grasp_rate 0.52까지 올랐다가 0.94M에 0.04로 잡기를 그만뒀다.
+0.65M 체크포인트 확률 행동 24 에피소드(seed 1000–1023): 잡은 에피소드 return -104(시간 -89.4, 큐브 이탈 -7.7, 끌림 -2.4, shaping -4.5),
+안 잡은 에피소드 -98. 40 mm 제자리 들기 전에는 운반 단계와 성공 보너스가 닫혀 있어서, 잡아도 얻는 것은 시간 비용 몇 스텝뿐이었다.
+
+pbt8(`pure_rl/reward_pbt8.py`, `pure_rl/config_pbt8.yaml` = pbt7 config에서 reward_version만 다름, 학습 스레드 4):
+- pbt3 potential을 그대로 둔다: 12.5 mm 들기 점수, 어디서든 12.5 mm면 운반 단계, 성공 보너스(들기 조건 없음).
+- 단계 1–4에 높이 점수 `min(1, h_peak / 40 mm)`를 단계 하나 분량으로 더하고 potential을 6으로 나눈다(L ≤ 1, 단계당 16.7).
+  h_peak는 잡은 동안의 최고 높이: 내려놓아도 유지, 떨어뜨리면 0.
+- 바닥 끌림 비용은 pbt7과 같다: 1.0 /mm, 단계 1 이상 또는 환경의 첫 성공 이후 단계 0.
+
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt8.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt8_s20060 --val-offset 50000 --eval-workers 2
+```
+
+새 PC에서는 먼저 학습 스레드 수를 잰다(1분): `PYTHONPATH=. python tools/bench_update.py --threads 1 2 4 8`. 가장 빠른 값을 `--threads N`으로 준다.
 
 ## 실험 pbt7 — pbt6a + 처음 자리에서 40 mm 들기 + 학습 스레드 4 (`reward-hs11-post-lift-potential`, 이 PC, pbt5와 동시)
 
