@@ -25,9 +25,17 @@ pbt6a에서 바꾼 것(`pure_rl/reward_pbt7.py`, `pure_rl/config_pbt7.yaml`):
 PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt7.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt7_s20060 --val-offset 50000 --eval-workers 2 --core-offset 12
 ```
 
-`--core-offset 12`: pbt5(seed 20060)의 env 작업자가 코어 0–11을 쓰므로 12부터 고정한다. 볼 것: 단계 1 진입 뒤 40 mm까지 드는지(lifted_in_place 비율), 첫 성공 시점, 바닥 끌림.
+`--core-offset 12`: pbt5(seed 20060)의 env 작업자가 코어 0–11을 쓰므로 12부터 고정한다.
 
-## 실험 pbt6a / pbt6b — pbt5 + 바닥 비용을 끌린 거리(mm)에 비례 (`reward-hs11-post-lift-potential`, 다른 PC에서 두 개 동시)
+**pbt7b (다른 PC, pbt6a/pbt6b 대신; 사용자 결정 2026-12-09):** pbt7에서 바닥 끌림 비용만 3.0 /mm(`pure_rl/config_pbt7b.yaml`). 학습 스레드 4는 이 PC 측정값이므로 다른 PC에서는 다시 재고 정한다(`--threads N`으로 덮어쓸 수 있다).
+
+```bash
+PYTHONPATH=. python -m pure_rl.train --config pure_rl/config_pbt7b.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt7b_s20060 --val-offset 50000 --eval-workers 2
+```
+
+**pbt5 중단 (사용자 결정 2026-12-09):** 3.26M에서 멈췄다(마지막 체크포인트 3.25M). pbt3/pbt5는 끌고 가서 살짝 드는 정책이라 4M까지 돌릴 의미가 없다고 판단했다. pbt3 1.85M도 같았다(seed 1000–1019: 잡은 뒤 바닥에서 93 mm 끌기, 최대 13.9 mm). 볼 것: 단계 1 진입 뒤 40 mm까지 드는지(lifted_in_place 비율), 첫 성공 시점, 바닥 끌림.
+
+## 실험 pbt6a / pbt6b — pbt5 + 바닥 비용을 끌린 거리(mm)에 비례 (`reward-hs11-post-lift-potential`; 돌리지 않음, pbt7/pbt7b로 대체)
 
 사용자 결정(2026-12-09): 끌린 거리를 거의 0으로. 비용 값을 측정으로 정하고 처음부터 4M, 다른 PC에서 두 값을 돌린다. pbt5에서 바닥 항만 바꿨다(`pure_rl/reward_pbt6.py`, `pure_rl/config_pbt6a.yaml`, `pure_rl/config_pbt6b.yaml`).
 

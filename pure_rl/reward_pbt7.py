@@ -16,7 +16,8 @@ success) with
   carried   latched when grasped with u >= LIFT_H and s <= IN_PLACE_M (10 mm); stages 2-4 need it, as in pbt3
   success   the +100 clean success bonus needs a carried latch in this episode (lifted_in_place); the judge's
             success (evaluation) is unchanged
-  floor     -DRAG_COST_PER_MM * robot floor drag mm, stage >= 1 or after the environment's first success (pbt6a)
+  floor     -DRAG_COST_PER_MM[version] * robot floor drag mm, stage >= 1 or after the environment's first success
+            (pbt7 1.0 per mm as pbt6a, pbt7b 3.0 per mm as pbt6b)
 
 Potential shaping alone hardly changes the optimal policy (its sum telescopes), so the rule that must hold is put
 in the success bonus. The spawn point, not the grasp point, is the reference: pushing the cube to the target and
@@ -38,12 +39,14 @@ from .reward_pbt3 import (APPROACH_D0_M, CARRY_E_MAX_M, GAP_CUBE_M, GAP_OPEN_M, 
 from .reward_pbt5 import FLOOR_COST_FROM_STAGE
 
 PBT7_VERSION = "pbt7"
+PBT7B_VERSION = "pbt7b"     # user decision 2026-12-09: pbt7 with pbt6b's 3.0 per mm, in place of pbt6a / pbt6b
+PBT7_VERSIONS = (PBT7_VERSION, PBT7B_VERSION)
 
 # ---- Hand-set constants (pbt7) ----------------------------------------------------------------
 LIFT_H_M = 0.040            # user decision 2026-12-09: lift the cube bottom 40 mm
 IN_PLACE_M = 0.010          # the lift counts only within 10 mm of the spawn
 IN_PLACE_W_M = 0.010        # stage-1 lift credit halves 10 mm off the spawn
-DRAG_COST_PER_MM = 1.0      # pbt6a's floor drag cost
+DRAG_COST_PER_MM = {PBT7_VERSION: 1.0, PBT7B_VERSION: 3.0}   # pbt6a's and pbt6b's floor drag costs
 
 
 class LiftInPlacePotential(SideGraspPotential):
@@ -100,11 +103,11 @@ class LiftInPlacePotential(SideGraspPotential):
         return Potential(0, {"reach": reach, "close": chi}, level=(0.5 * reach + 0.5 * chi) / N_LEVELS)
 
 
-def pbt7_reward(level_prev: float, level: float, gamma: float, *, success: bool, clean: bool, failed: bool,
+def pbt7_reward(version: str, level_prev: float, level: float, gamma: float, *, success: bool, clean: bool, failed: bool,
                 floor_stuck: bool, lifted_in_place: bool, drag_mm: float, stage: int,
                 succeeded_before: bool) -> tuple[float, dict[str, float]]:
     _, terms = pbt3_reward(level_prev, level, gamma, success=success and lifted_in_place, clean=clean,
                            failed=failed, floor_stuck=floor_stuck)
     charged = stage >= FLOOR_COST_FROM_STAGE or succeeded_before
-    terms["floor"] = -DRAG_COST_PER_MM * float(drag_mm) if charged else 0.0
+    terms["floor"] = -DRAG_COST_PER_MM[version] * float(drag_mm) if charged else 0.0
     return sum(terms.values()), terms

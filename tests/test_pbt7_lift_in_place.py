@@ -70,10 +70,10 @@ def test_observation_slots_carry_the_offset_and_the_latch() -> None:
 
 def test_success_bonus_needs_the_lift_in_place() -> None:
     kw = dict(clean=True, failed=False, floor_stuck=False, drag_mm=0.0, stage=4, succeeded_before=False)
-    _, t_no = P7.pbt7_reward(0.9, 1.0, 0.998, success=True, lifted_in_place=False, **kw)
-    _, t_ok = P7.pbt7_reward(0.9, 1.0, 0.998, success=True, lifted_in_place=True, **kw)
+    _, t_no = P7.pbt7_reward("pbt7", 0.9, 1.0, 0.998, success=True, lifted_in_place=False, **kw)
+    _, t_ok = P7.pbt7_reward("pbt7", 0.9, 1.0, 0.998, success=True, lifted_in_place=True, **kw)
     assert t_no["success"] == 0.0 and t_ok["success"] == 100.0
-    r, t = P7.pbt7_reward(0.3, 0.3, 0.998, success=False, lifted_in_place=False, clean=True, failed=False,
+    r, t = P7.pbt7_reward("pbt7", 0.3, 0.3, 0.998, success=False, lifted_in_place=False, clean=True, failed=False,
                           floor_stuck=False, drag_mm=2.0, stage=0, succeeded_before=True)
     assert t["floor"] == pytest.approx(-2.0) and r == pytest.approx(pbt3_reward(0.3, 0.3, 0.998, success=False, clean=True, failed=False, floor_stuck=False)[0] - 2.0)
 
@@ -85,3 +85,13 @@ def test_env_runs_and_reports_the_latch() -> None:
     assert info["lifted_in_place"] is False and "floor" in info["reward_terms"]
     assert np.allclose(e._potential.spawn_xy, e.data.xpos[e.mon.cube_bid][:2], atol=1e-3)
     e.close()
+
+
+def test_pbt7b_is_pbt7_with_3_per_mm() -> None:
+    assert P7.DRAG_COST_PER_MM == {"pbt7": 1.0, "pbt7b": 3.0}
+    b, a = load_config(PACKAGE_DIR / "config_pbt7b.yaml"), load_config(PACKAGE_DIR / "config_pbt7.yaml")
+    assert b.pop("reward_version") == "pbt7b" and a.pop("reward_version") == "pbt7"
+    assert a == b
+    kw = dict(success=False, clean=True, failed=False, floor_stuck=False, lifted_in_place=False, stage=1, succeeded_before=False)
+    _, t = P7.pbt7_reward("pbt7b", 0.3, 0.3, 0.998, drag_mm=2.0, **kw)
+    assert t["floor"] == pytest.approx(-6.0)
