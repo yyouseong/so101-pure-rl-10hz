@@ -2,9 +2,29 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(pbt6a/pbt6b, pbt5, pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`, pbt5는 `pure_rl/config_pbt5.yaml`, pbt6a/pbt6b는 `pure_rl/config_pbt6a.yaml`/`pure_rl/config_pbt6b.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 pbt6a / pbt6b — pbt5 + 바닥 비용을 끌린 거리(mm)에 비례 (`reward-hs11-post-lift-potential`, 다른 PC에서 두 개 동시)
+
+사용자 결정(2026-12-09): 끌린 거리를 거의 0으로. 비용 값을 측정으로 정하고 처음부터 4M, 다른 PC에서 두 값을 돌린다. pbt5에서 바닥 항만 바꿨다(`pure_rl/reward_pbt6.py`, `pure_rl/config_pbt6a.yaml`, `pure_rl/config_pbt6b.yaml`).
+
+- 바닥 항: 단계 1 이상에서 step마다 -c × (그 step에 로봇이 바닥 위를 미끄러진 거리, mm). 물리 표본마다 바닥에 닿은 로봇 geom 중 가장 빠른 수평 속도 × dt를 더한다(`SceneMonitor.robot_floor_drag_mm`). 허용 오차 없음. 단계 0은 pbt5처럼 무료.
+- pbt6a c = 1.0 /mm, pbt6b c = 3.0 /mm.
+- 근거(pbt5 s20060 체크포인트, 학습 때처럼 확률적 행동, 40회씩): 잡은 뒤 끌린 거리는 1.4M에서 가장 컸다(평균 3.5, p90 6.4, 최대 7.9 mm). 단계 1 진입 +20 ÷ 6.4 = 상한 3.1 /mm. 끌림을 피하는 2–3 step 시간 비용 ≈ 0.5 ÷ 중앙값 1.3 mm = 하한 약 0.4 /mm(추정). pbt6a는 가운데, pbt6b는 상한 근처.
+- pbt5 2.1M(결정적, 60회): 바닥 닿은 에피소드 60 %, 끌린 거리 중앙값 1.3 / 최대 5.6 mm, 이때 pbt5 바닥 항은 에피소드당 약 0.3.
+- 확인: 무작위 행동 30회에서 바닥 항 외 보상 항은 pbt5와 같다.
+
+다른 PC(같은 seed라도 PC·라이브러리·n_envs가 다르면 결과는 이 PC와 다르다. 이 PC 버전: mujoco 3.11.0, stable-baselines3 2.9.2, torch 2.9.1, numpy 1.26.4):
+
+```bash
+git clone https://github.com/yyouseong/so101-pure-rl-10hz.git && cd so101-pure-rl-10hz && git checkout reward-hs11-post-lift-potential
+PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_pbt6a.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt6a_s20060 --val-offset 50000 --eval-workers 2 > outputs/teacher_pbt6a_s20060.log 2>&1 &
+PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_pbt6b.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt6b_s20060 --val-offset 50000 --eval-workers 2 > outputs/teacher_pbt6b_s20060.log 2>&1 &
+```
+
+볼 것: pbt6b가 1–1.5M에서 잡기를 꺼리는지(lift 비율, 단계 1 진입), 끌린 거리, 단계 0 접촉(무료).
 
 ## 실험 pbt5 — 접힌 준비자세 + 충돌 거부 끔 + 잡은 뒤 바닥 접촉 비용 + 조기 종료 없음 (`reward-hs11-post-lift-potential`, 이 PC)
 

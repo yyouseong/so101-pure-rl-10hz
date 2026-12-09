@@ -249,6 +249,21 @@ class SceneMonitor:
         mask = ((g[:, 0] == self.floor_gid) & self.is_robot[g[:, 1]]) | ((g[:, 1] == self.floor_gid) & self.is_robot[g[:, 0]])
         return float(max(0.0, -1000.0 * dist[mask].min())) if mask.any() else 0.0
 
+    def robot_floor_drag_mm(self, data: mujoco.MjData) -> float:
+        """Robot drag on the floor in this sample, mm: largest horizontal speed of a robot geom touching the floor x timestep."""
+        n = int(data.ncon)
+        if n == 0:
+            return 0.0
+        g = data.contact.geom[:n]
+        a, b = g[:, 0], g[:, 1]
+        gids = set(b[(a == self.floor_gid) & self.is_robot[b]].tolist()) | set(a[(b == self.floor_gid) & self.is_robot[a]].tolist())
+        v6 = np.zeros(6)
+        speed = 0.0
+        for gid in gids:
+            mujoco.mj_objectVelocity(self.model, data, mujoco.mjtObj.mjOBJ_GEOM, int(gid), v6, 0)
+            speed = max(speed, float(np.hypot(v6[3], v6[4])))
+        return 1000.0 * speed * float(self.model.opt.timestep)
+
     def target_margin_mm(self, data: mujoco.MjData) -> float:
         b = self.cube_bottom_corners(data)
         mx = TARGET_HALF - np.abs(b[:, 0] - TARGET_XY[0])
