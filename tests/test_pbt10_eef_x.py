@@ -35,3 +35,10 @@ def test_gripperframe_passes_040() -> None:
             break
     assert env.action_interface.eef_base(env.data)[0] > 0.41
     env.close()
+
+
+def test_config_128_is_pbt10_with_small_network() -> None:
+    a, b = load_config(PACKAGE_DIR / "config_pbt10_128.yaml"), load_config(PACKAGE_DIR / "config_pbt10.yaml")
+    assert a["training"].pop("network_architecture") == [128, 128]
+    assert b["training"].pop("network_architecture") == [256, 256]
+    assert a == b

@@ -20,7 +20,18 @@ pbt5 2.90M은 6–19 mm 얕게 잡고 손끝을 0.400–0.401에 붙여 성공�
   두 replay buffer(4M, 각 약 2.8 GB)로 12 GB WSL 메모리가 2.5M 전후 스왑에 들어갈 수 있다.
 - run을 멈출 때는 검증 작업자(spawn_main, ppid 1)가 남으니 함께 정리한다(한 번에 18개, 약 10 GB가 남아 있었다).
 
-다른 PC는 pbt10(손끝 상한만 바꾼 대조군)을 돌린다. 두 결과를 비교하면 손끝 상한만으로 풀리는지, 운반 범위·엔트로피가 필요한지 알 수 있다.
+다른 PC는 pbt10을 [128, 128] 신경망으로 돌린다(`pure_rl/config_pbt10_128.yaml`, 사용자 결정 2026-12-10). 이 PC의 pbt10 [256, 256]과 신경망 크기만 다르다.
+
+```bash
+git pull
+# 12스레드 PC
+PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_pbt10_128.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt10_128_s20060 --val-offset 50000 --eval-workers 6 --threads 2 > outputs/teacher_pbt10_128_s20060.log 2>&1 &
+# EPYC 서버
+PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_pbt10_128.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt10_128_s20060 --val-offset 50000 --eval-workers 6 --threads 8 --learner-cores 40-47 > outputs/teacher_pbt10_128_s20060.log 2>&1 &
+```
+[128, 128]은 업데이트가 가벼워 스레드 최적값이 달라질 수 있다. 먼저 `PYTHONPATH=. python tools/bench_update.py --config pure_rl/config_pbt10_128.yaml --threads 1 2 4 8`로 잰다.
+
+(이전 안내, [256, 256]) 다른 PC는 pbt10(손끝 상한만 바꾼 대조군)을 돌린다. 두 결과를 비교하면 손끝 상한만으로 풀리는지, 운반 범위·엔트로피가 필요한지 알 수 있다.
 
 ```bash
 git pull
