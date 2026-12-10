@@ -53,6 +53,7 @@ class SideGraspPotential:
     """The pbt3 potential (module docstring). Latch: carried (u >= H reached while grasped), in the observation."""
 
     grasp_stages = (1, 2)
+    carry_e_max = CARRY_E_MAX_M   # pbt11 widens it (reward_pbt11.py)
 
     def __init__(self, board_top: float, grip_upper: float, grip_lower: float) -> None:
         self.board_top = board_top
@@ -90,7 +91,7 @@ class SideGraspPotential:
             return Potential(4, {"hold": hold}, level=(4.0 + hold) / N_LEVELS)
         if grasped and self.carried:
             dz = max(0.0, u - e)
-            far = max(0.0, 1.0 - (e + dz) / CARRY_E_MAX_M)
+            far = max(0.0, 1.0 - (e + dz) / self.carry_e_max)
             near = TARGET_W_M / (TARGET_W_M + float(np.hypot(e, u)))
             return Potential(2, {"far": far, "near": near}, level=(2.0 + 0.5 * far + 0.5 * near) / N_LEVELS)
         if grasped:

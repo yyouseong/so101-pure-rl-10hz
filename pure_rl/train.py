@@ -528,6 +528,8 @@ def main() -> None:
         gamma=effective_gamma,
         tau=float(training["tau"]),
         ent_coef=ent_coef_cfg,
+        # pbt11: optional target entropy (SB3 default -action_dim)
+        **({"target_entropy": float(training["target_entropy"])} if training.get("target_entropy") is not None else {}),
         train_freq=int(training["train_freq"]),
         gradient_steps=gradient_steps,
         policy_kwargs={"net_arch": net_arch},

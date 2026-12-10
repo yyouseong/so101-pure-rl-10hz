@@ -12,7 +12,7 @@ from .kinematics import (  # noqa: F401  (geometry re-exported for callers and t
 from .vision import N_VISIBILITY_RAYS
 
 REWARD_VERSION = "v21"  # Fallback when a config names no reward version
-REWARD_VERSIONS = ("v18", "v19", "v20", "v20-fit", REWARD_VERSION, "v21-fit", "v21-fit-align", "hs1", "hs2", "hs3", "hs4", "hs5", "hs6", "hs7", "hs8", "hs9", "hs10", "hs11", "hs12", "hs13", "hs14", "pbt1", "pbt2", "pbt3", "pbt4", "pbt5", "pbt6a", "pbt6b", "pbt7", "pbt7b", "pbt8", "pbt9")  # hs1..hs14: reward_hs1.py .. reward_hs14.py; pbt1-pbt4: reward_pbt1.py .. reward_pbt4.py
+REWARD_VERSIONS = ("v18", "v19", "v20", "v20-fit", REWARD_VERSION, "v21-fit", "v21-fit-align", "hs1", "hs2", "hs3", "hs4", "hs5", "hs6", "hs7", "hs8", "hs9", "hs10", "hs11", "hs12", "hs13", "hs14", "pbt1", "pbt2", "pbt3", "pbt4", "pbt5", "pbt6a", "pbt6b", "pbt7", "pbt7b", "pbt8", "pbt9", "pbt10", "pbt11")  # hs1..hs14: reward_hs1.py .. reward_hs14.py; pbt1-pbt4: reward_pbt1.py .. reward_pbt4.py
 SAME_SAMPLE_VERSIONS = ("v21", "v21-fit", "v21-fit-align")  # Pre-lift hold counted per physics sample
 SUCCESS_BONUS = 100.0  # week11 config.yaml task.reward_common.success_bonus
 FAILURE_PENALTY = 100.0  # week11 config.yaml task.reward_common.failure_penalty

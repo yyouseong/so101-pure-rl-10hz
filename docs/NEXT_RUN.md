@@ -2,9 +2,33 @@
 
 학습 실행 메모입니다. 설계 전체는 `docs/redesign_plan.md`를 봅니다.
 
-맨 위 절부터 최근 실험입니다(pbt9, pbt8, pbt7, pbt6a/pbt6b, pbt5, pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`, pbt5는 `pure_rl/config_pbt5.yaml`, pbt6a/pbt6b는 `pure_rl/config_pbt6a.yaml`/`pure_rl/config_pbt6b.yaml`, pbt7은 `pure_rl/config_pbt7.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
+맨 위 절부터 최근 실험입니다(pbt11, pbt10, pbt9, pbt8, pbt7, pbt6a/pbt6b, pbt5, pbt4, pbt3, pbt2, pbt1, hs14, hs13, hs12(3M 결과·원인 포함), hs11(1.85M 중단·원인 포함), hs10(3M 결과·원인 포함), hs9(3M 결과·진단 포함), hs8(1.6M 중단·진단 포함), hs7(3M 결과·진단 포함), hs6(3M 결과·진단 포함), hs5(3M 결과·진단 포함), hs4, hs3(3M 결과·진단 포함), hs2, hs1, v21-fit-align, v21-fit, v21 순). 그 아래 절(v20, v19, v17, v16, 이전 실행)은 당시 기록이며, "현재"·"기본값"·"학습 중" 같은 표현은 그때 기준입니다. 지금 기본 보상은 `pure_rl/config.yaml`의 `reward_version: v21-fit-align`이고, 설정에 보상 버전이 없을 때 쓰는 `reward.py`의 `REWARD_VERSION`은 v21입니다. hs1은 `pure_rl/config_hs1.yaml`, hs2는 `pure_rl/config_hs2.yaml`, hs3는 `pure_rl/config_hs3.yaml`, hs4는 `pure_rl/config_hs4.yaml`, hs5는 `pure_rl/config_hs5.yaml`, hs6는 `pure_rl/config_hs6.yaml`, hs7은 `pure_rl/config_hs7.yaml`, hs8은 `pure_rl/config_hs8.yaml`, hs9는 `pure_rl/config_hs9.yaml`, hs10은 `pure_rl/config_hs10.yaml`, hs11은 `pure_rl/config_hs11.yaml`, hs12는 `pure_rl/config_hs12.yaml`, hs13은 `pure_rl/config_hs13.yaml`, hs14는 `pure_rl/config_hs14.yaml`, pbt1은 `pure_rl/config_pbt1.yaml`, pbt2는 `pure_rl/config_pbt2.yaml`, pbt3은 `pure_rl/config_pbt3.yaml`, pbt4는 `pure_rl/config_pbt4.yaml`, pbt5는 `pure_rl/config_pbt5.yaml`, pbt6a/pbt6b는 `pure_rl/config_pbt6a.yaml`/`pure_rl/config_pbt6b.yaml`, pbt7은 `pure_rl/config_pbt7.yaml`로 씁니다. pbt1부터 버전 이름을 새로 붙입니다(사용자 결정, 2026-12-08). 학습은 CPU로만 합니다.
 
 > **학습 길이 (사용자 결정, 2026-12-04):** 앞으로 모든 교사 학습은 3M step(`config.yaml`의 `training.total_timesteps: 3000000`, `--steps` 생략)까지 진행한다. 300k pilot은 따로 돌리지 않는다. 아래 예전 절의 `--steps 300000` 명령과 "300k 판단"은 기록으로만 남긴다. 300k 등 중간 시점의 비교는 50k마다 남는 검증 기록(`history.csv`)과 체크포인트로 한다.
+
+## 실험 pbt11 / pbt10 — 손끝 x 상한 0.45 (+ pbt11은 운반 범위 300 mm, 목표 엔트로피 -3) (`reward-hs11-post-lift-potential`)
+
+사용자 결정(2026-12-10). pbt9 s20060은 3.04M까지 성공 0으로 멈췄다(이 PC). 2.75M 체크포인트: 큐브를 55–84 mm까지 들었지만 손끝(gripperframe)
+기준 27–40 mm 깊게 잡아, `action.py` `EEF_HIGH` x 0.40(week11 밀기 과제의 상자) 때문에 큐브 중심이 목표 안 조건(x ≥ 0.3775)에 닿을 수 없었다.
+pbt5 2.90M은 6–19 mm 얕게 잡고 손끝을 0.400–0.401에 붙여 성공했다. 옆잡기 IK는 x 0.475까지 닿는다. 또 pbt9는 큐브를 목표에서 190–200 mm로
+끌고 가 높이 든 채 멈췄는데, 운반 단계 far 항이 150 mm 밖에서 0이라 돌아올 이유가 없었다(가능성, 미확인).
+
+- **pbt10** (`pure_rl/config_pbt10.yaml` = pbt9 + `task.eef_x_max: 0.45`): 손끝 x 상한만 0.45. 행동 상자와 관측 정규화 둘 다. 보상은 pbt9와 같다.
+- **pbt11** (`pure_rl/config_pbt11.yaml` = pbt10 + `training.target_entropy: -3`, `pure_rl/reward_pbt11.py`): 운반 far 항 범위 150 → 300 mm
+  (큐브가 있을 수 있는 가장 먼 곳 284 mm), 목표 엔트로피 -4 → -3(pbt9 std 0.045 → 0.013). 이 PC에서 `teacher_pbt11_s20060`으로 실행 중.
+
+다른 PC는 pbt10(손끝 상한만 바꾼 대조군)을 돌린다. 두 결과를 비교하면 손끝 상한만으로 풀리는지, 운반 범위·엔트로피가 필요한지 알 수 있다.
+
+```bash
+git pull
+# 12스레드 PC (bench: 2스레드 6.2 ms)
+PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_pbt10.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt10_s20060 --val-offset 50000 --eval-workers 6 --threads 2 > outputs/teacher_pbt10_s20060.log 2>&1 &
+# EPYC 서버 (bench: 물리 코어 8개 고정 8스레드 5.7 ms; 다른 run과 같은 seed면 --core-offset으로 worker 코어를 나눈다)
+PYTHONPATH=. nohup python -m pure_rl.train --config pure_rl/config_pbt10.yaml --obs-mode privileged --seed 20060 --run-name teacher_pbt10_s20060 --val-offset 50000 --eval-workers 6 --threads 8 --learner-cores 40-47 > outputs/teacher_pbt10_s20060.log 2>&1 &
+```
+
+seed 20060은 이 PC의 pbt11과 같은 seed다(설정 차이만 비교). 기계와 스레드 수가 달라 같은 seed라도 결과는 다르게 나온다. 다른 PC에서 pbt9를
+돌리고 있었다면 같은 문제(손끝 상한)로 성공할 수 없으니 멈추고 pbt10으로 바꾼다.
 
 ## 실험 pbt9 — pbt8 + 단계 0 끌림 0.3/mm + 큐브 이탈 부트스트랩 + 이탈 x 경계 0.44 (`reward-hs11-post-lift-potential`)
 

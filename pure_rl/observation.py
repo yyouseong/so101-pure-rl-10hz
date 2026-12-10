@@ -51,12 +51,14 @@ PBT6A_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_pbt6a"  # pbt6a: pbt5 with t
 PBT6B_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_pbt6b"  # pbt6b: pbt5 with the floor cost 3.0 per mm of drag
 PBT7_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_pbt7"  # pbt7: pbt6a + 40 mm lift in place; spawn offset and lift latch in unused slots
 PBT7B_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_pbt7b"  # pbt7b: pbt7 with the floor drag cost 3.0 per mm
+PBT11_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_pbt11"  # pbt11: pbt10 with the carry range 300 mm
+PBT10_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_pbt10"  # pbt10: pbt9 with the gripperframe x bound 0.45 (action box and its normalisation)
 PBT9_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_pbt9"  # pbt9: pbt8 with stage-0 drag 0.3/mm, cube-out bootstrap, cube-out x 0.44
 PBT8_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_pbt8"  # pbt8: pbt3's observation; pbt3 potential + height credit to 40 mm, drag cost
 PBT5_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_pbt5"  # pbt5: pbt3's observation; rest ready pose, no collision query, floor cost
 PBT2_TEACHER_ENV_VERSION = TEACHER_ENV_VERSION + "_pbt2"  # pbt2: pbt1's observation; action slots hold the 4D action (wrist slots 0)
 _HS_TEACHER_VERSIONS = {
-    "hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION, "hs4": HS4_TEACHER_ENV_VERSION, "hs5": HS5_TEACHER_ENV_VERSION, "hs6": HS6_TEACHER_ENV_VERSION, "hs7": HS7_TEACHER_ENV_VERSION, "hs8": HS8_TEACHER_ENV_VERSION, "hs9": HS9_TEACHER_ENV_VERSION, "hs10": HS10_TEACHER_ENV_VERSION, "hs11": HS11_TEACHER_ENV_VERSION, "hs12": HS12_TEACHER_ENV_VERSION, "hs13": HS13_TEACHER_ENV_VERSION, "hs14": HS14_TEACHER_ENV_VERSION, "pbt1": PBT1_TEACHER_ENV_VERSION, "pbt2": PBT2_TEACHER_ENV_VERSION, "pbt3": PBT3_TEACHER_ENV_VERSION, "pbt4": PBT4_TEACHER_ENV_VERSION, "pbt5": PBT5_TEACHER_ENV_VERSION, "pbt6a": PBT6A_TEACHER_ENV_VERSION, "pbt6b": PBT6B_TEACHER_ENV_VERSION, "pbt7": PBT7_TEACHER_ENV_VERSION, "pbt7b": PBT7B_TEACHER_ENV_VERSION, "pbt8": PBT8_TEACHER_ENV_VERSION, "pbt9": PBT9_TEACHER_ENV_VERSION,
+    "hs1": HS1_TEACHER_ENV_VERSION, "hs2": HS2_TEACHER_ENV_VERSION, "hs3": HS3_TEACHER_ENV_VERSION, "hs4": HS4_TEACHER_ENV_VERSION, "hs5": HS5_TEACHER_ENV_VERSION, "hs6": HS6_TEACHER_ENV_VERSION, "hs7": HS7_TEACHER_ENV_VERSION, "hs8": HS8_TEACHER_ENV_VERSION, "hs9": HS9_TEACHER_ENV_VERSION, "hs10": HS10_TEACHER_ENV_VERSION, "hs11": HS11_TEACHER_ENV_VERSION, "hs12": HS12_TEACHER_ENV_VERSION, "hs13": HS13_TEACHER_ENV_VERSION, "hs14": HS14_TEACHER_ENV_VERSION, "pbt1": PBT1_TEACHER_ENV_VERSION, "pbt2": PBT2_TEACHER_ENV_VERSION, "pbt3": PBT3_TEACHER_ENV_VERSION, "pbt4": PBT4_TEACHER_ENV_VERSION, "pbt5": PBT5_TEACHER_ENV_VERSION, "pbt6a": PBT6A_TEACHER_ENV_VERSION, "pbt6b": PBT6B_TEACHER_ENV_VERSION, "pbt7": PBT7_TEACHER_ENV_VERSION, "pbt7b": PBT7B_TEACHER_ENV_VERSION, "pbt8": PBT8_TEACHER_ENV_VERSION, "pbt9": PBT9_TEACHER_ENV_VERSION, "pbt10": PBT10_TEACHER_ENV_VERSION, "pbt11": PBT11_TEACHER_ENV_VERSION,
 }
 OBS_MODES = ("actor", "privileged")
 _CUBE_XY_LOW = np.array([CUBE_X[0], CUBE_Y[0]])
@@ -92,9 +94,11 @@ def flag(value: bool) -> float:
 
 
 class ObservationBuilder:
-    def __init__(self, model: mujoco.MjModel, joint_ranges: np.ndarray) -> None:
+    def __init__(self, model: mujoco.MjModel, joint_ranges: np.ndarray, eef_x_max: float | None = None) -> None:
         self.joint_low, self.joint_high = joint_ranges.T
         self.eef_high = EEF_HIGH.copy()
+        if eef_x_max is not None:  # pbt10: the gripperframe can pass the week11 0.40; normalise over the wider box
+            self.eef_high[0] = float(eef_x_max)
         # top_view is a fixed world camera and baseframe is the world origin in this MJCF.
         self.eef_high[2] = model.camera("top_view").pos[2]
         self.workspace_span = self.eef_high - EEF_LOW

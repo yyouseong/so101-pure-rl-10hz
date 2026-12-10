@@ -19,6 +19,7 @@ from .reward_pbt5 import FLOOR_COST_FROM_STAGE
 from .reward_pbt8 import HeightCreditPotential  # noqa: F401  (pbt9's potential)
 
 PBT9_VERSION = "pbt9"
+PBT10_VERSION = "pbt10"  # pbt9's reward; config task.eef_x_max 0.45 (user decision 2026-12-10, config_pbt10.yaml)
 
 # ---- Hand-set constants (pbt9) ----------------------------------------------------------------
 DRAG_COST_PER_MM = 1.0          # stage >= 1, as pbt7 / pbt8

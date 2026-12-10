@@ -85,11 +85,18 @@ class ActionResult:
 class ActionInterface:
     """Maps a 6D policy action to joint targets with week11 IK and a simulator collision check."""
 
-    def __init__(self, model: mujoco.MjModel, mode: str = "joint6", collision_rejection: bool = True) -> None:
+    def __init__(self, model: mujoco.MjModel, mode: str = "joint6", collision_rejection: bool = True,
+                 eef_x_max: float | None = None) -> None:
         if mode not in ACTION_MODES:
             raise ValueError(f"action mode must be one of {ACTION_MODES}, got {mode!r}")
         self.model = model
         self.mode = mode
+        # pbt10 (user decision 2026-12-10): gripperframe x upper bound. The week11 0.40 was a push-task box; in the
+        # side grasp the cube sits up to ~40 mm inside the gripperframe, so 0.40 kept deep grasps off the target.
+        self.eef_low = EEF_LOW.copy()
+        self.eef_high = EEF_HIGH.copy()
+        if eef_x_max is not None:
+            self.eef_high[0] = float(eef_x_max)
         # pbt5 (user decision 2026-12-09): off = the ~/real_degraded way, no environment collision query;
         # only the workspace box (EEF_LOW / EEF_HIGH) limits the target.
         self.collision_rejection = bool(collision_rejection)
@@ -255,7 +262,7 @@ class ActionInterface:
 
         # Position: week11 target relative to the measured EEF, workspace clip.
         eef = np.asarray(eef_meas_base, dtype=np.float64).reshape(3)
-        target = np.clip(eef + a[:3] * ACTION_SCALE_XYZ_M, EEF_LOW, EEF_HIGH)
+        target = np.clip(eef + a[:3] * ACTION_SCALE_XYZ_M, self.eef_low, self.eef_high)
         requested = target - eef
         ik_q = np.array(qpos, dtype=np.float64)
         best_err = float("inf")
@@ -310,7 +317,7 @@ class ActionInterface:
         q_meas = np.asarray(q_meas, dtype=np.float64).reshape(6)
         q_prev = q_meas.copy() if q_prev_target is None else np.asarray(q_prev_target, dtype=np.float64)
         eef = np.asarray(eef_meas_base, dtype=np.float64).reshape(3)
-        target = np.clip(eef + a[:3] * ACTION_SCALE_XYZ_M, EEF_LOW, EEF_HIGH)
+        target = np.clip(eef + a[:3] * ACTION_SCALE_XYZ_M, self.eef_low, self.eef_high)
         requested = target - eef
         g_move = np.clip(self.gripper_target(a[3]) - q_meas[5], -MAX_JOINT_DELTA_RAD, MAX_JOINT_DELTA_RAD)
         lim = lambda q, k: np.clip(q, q_meas[k] - MAX_JOINT_DELTA_RAD, q_meas[k] + MAX_JOINT_DELTA_RAD)
