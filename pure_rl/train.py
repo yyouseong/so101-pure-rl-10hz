@@ -447,6 +447,10 @@ def main() -> None:
                 }
             finally:
                 tmp_zip.unlink(missing_ok=True)
+                # The spawn workers (about 500 MB each) idle ~85 % of the run between validations; release them.
+                # The pool respawns on the next validation (a few seconds); results do not depend on the pool.
+                if eval_pool is not None and bool(training.get("release_eval_workers", True)):
+                    eval_pool.close()
 
             score = _compute_validation_score(results["clean"], results["latency"])
             improved = score > self.best_score
