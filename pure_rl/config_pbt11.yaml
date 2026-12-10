@@ -32,7 +32,7 @@ training:
   target_entropy: -3.0  # pbt11 (user decision 2026-12-10): SB3 default -4 (-action_dim); pbt9's std fell 0.045 -> 0.013 by 3M
   use_sde: true          # pbt1 (user decision 2026-12-08): gSDE exploration
   sde_sample_freq: 16    # pbt1: new exploration matrix every 16 steps (0.8 s)
-  network_architecture: [256, 256]  # pbt2 (user decision 2026-12-08): the SB3 SAC default
+  network_architecture: [128, 128]  # pbt11 (user decision 2026-12-10): back to [128, 128] (pbt1's), about 1.5-2x faster updates; pbt10 keeps [256, 256]
   eval_workers: 4        # Redesign plan E4, validation workers per run (about 20 s per validation)
   log_interval: 20
   progress_interval: 10000

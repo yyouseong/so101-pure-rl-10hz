@@ -17,6 +17,7 @@ def test_config_is_pbt10_plus_entropy() -> None:
     a, b = load_config(PACKAGE_DIR / "config_pbt11.yaml"), load_config(PACKAGE_DIR / "config_pbt10.yaml")
     assert a.pop("reward_version") == "pbt11" and b.pop("reward_version") == "pbt10"
     assert a["training"].pop("target_entropy") == -3.0
+    assert a["training"].pop("network_architecture") == [128, 128] and b["training"].pop("network_architecture") == [256, 256]
     assert a == b
 
 
